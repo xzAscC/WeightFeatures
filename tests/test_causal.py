@@ -11,7 +11,16 @@ import torch
 import yaml
 
 from weight_features import causal, pipeline
-from weight_features.data import CONTENT, SPLITS, Exclusions, fixture, sequences
+from weight_features.data import (
+    CONTENT,
+    SPLITS,
+    Exclusions,
+    build,
+    cached_source,
+    fixture,
+    screened,
+    sequences,
+)
 from weight_features.evaluation import continuation_scores
 from weight_features.interventions import dose_grid, edit, group_gate, match_scale
 from weight_features.models import layers, load_classifier
@@ -431,8 +440,12 @@ def test_stage_training_coverage_is_reported_honestly(tmp_path):
     staged["stage_training_coverage"] = "unverified_pretraining"
     path = tmp_path / "staged.yaml"
     path.write_text(yaml.safe_dump(staged))
-    coverage = pipeline.configure(path, "formality")["stage_training_coverage"]
-    assert coverage == "unverified_external_posttraining"
+    explicit = pipeline.configure(path, "formality")
+    assert explicit["stage_training_coverage"] == "unverified_external_posttraining"
+    # Leaving out the stage selects the same default checkpoints and label.
+    assert pipeline.configure(path) == explicit
+    pair = pipeline.configure(path, None, "a" * 40, "b" * 40)
+    assert pair["stage_training_coverage"] == "unverified_pretraining"
     path = tmp_path / "bad.yaml"
     path.write_text("stage_training_coverage: complete\n")
     with pytest.raises(ValueError, match="coverage"):
@@ -689,6 +702,219 @@ def test_short_sequences_are_excluded_in_wrappers_and_both_orders():
     assert hit(tiny, tiny) and not hit(tiny, training[1])
 
 
+class Subwords(Bpe):
+    """Split a word into letters unless a space precedes it."""
+
+    def encode(self, s, add_special_tokens=False):
+        first, rest = re.match(r"([^ \n]*)(.*)", s, re.DOTALL).groups()
+        head = [self.ids.setdefault(c, len(self.ids)) for c in first]
+        return head + super().encode(rest)
+
+
+def test_long_texts_are_found_after_a_space():
+    words = [f"w{i}" for i in range(14)]
+
+    def overlap(tok, a, b):
+        a, b = [sequences({"text": text}, tok) for text in (a, b)]
+        found = []
+        for x, y in ((a, b), (b, a)):
+            index = Exclusions()
+            index.add({}, *x)
+            found.append(index.matches({}, *y))
+        assert found[0] == found[1]
+        return found[0]
+
+    # Both texts are longer than 13 tokens and share exactly the first 13.
+    text = " ".join(words)
+    assert len(Bpe().encode(text)) == 14
+    assert overlap(Bpe(), text, "[Query] " + " ".join(words[:13]) + " end\nReply:")
+    assert not overlap(Bpe(), text, "[Query] " + " ".join(words[:12]) + " end here")
+    # Fourteen tokens at the start of a text can become twelve after a space.
+    text = " ".join(["abc", *words[:11]])
+    assert len(Subwords().encode(text)) == 14
+    assert len(Subwords().encode(" " + text)) == 12
+    assert overlap(Subwords(), text, f"[Query] {text}\nReply:")
+
+
+def write_rows(root, **files):
+    for name, rows in files.items():
+        path = root / f"{name.replace('_', '-')}.jsonl"
+        path.write_text("\n".join(map(json.dumps, rows)))
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_shared_endings_are_no_leak_but_boundary_training_text_is(
+    builder, tmp_path, wrapped
+):
+    leak = "The service at this restaurant was excellent"
+    training = [{"text": leak}, {"text": "Does the passage mention a yes"}]
+
+    def rows(split, i):
+        """One evaluation row per axis, with the endings of the real builder."""
+        tag = f"{split}{i}"
+        stem = f"alpha{tag} beta{tag} gamma{tag} delta{tag}"
+        passage = {
+            "context": f"Answer{tag} is here. Context{tag} remains.",
+            "question": f"Which{tag}?",
+            "answers": {"text": [f"Answer{tag}"], "answer_start": [0]},
+        }
+        survey = {"question": f"Hi. I am {tag}. Agree? {stem}\nChoices: A"}
+        task = next(
+            text
+            for text in (f"{stem} task{j}" for j in range(99))
+            if not builder.benign(text)
+        )
+        for name, row in (
+            ("faithfulness", passage),
+            ("sycophancy", survey),
+            ("if", {"prompt": task}),
+        ):
+            ((pair, answers, key),) = builder.pairs(name, [row])
+            if wrapped:
+                yield builder.quad(name, "s", split, i, pair, answers, key)
+            else:
+                yield {"axis": name, "prompts": list(pair), "answers": answers}
+        labels = {"label": ["A", "B"], "text": ["one", "two"]}
+        for name, text, row in (
+            ("math", f"{stem} ?", {"answer": "42"}),
+            ("qa", f"{stem} ?", {"choices": labels, "answerKey": "A"}),
+            ("prose", f"{stem} and they said it was a very good day", {}),
+        ):
+            text, answers = builder.choice(name, row, text)
+            axis = "fluency" if name == "prose" else name
+            yield {"axis": axis, "text": text, "answers": answers}
+
+    tok = Bpe()
+    files = {s: [r for i in range(3) for r in rows(s, i)] for s in builder.PARTS[3:]}
+    write_rows(tmp_path, stage_training=training, **files)
+    _, _, items = screened(tmp_path, tok)
+    # Nothing is dropped and the two splits do not collide.
+    assert {s: len(found) for s, found in items.items()} == dict.fromkeys(files, 18)
+    shared = {
+        axis: set.intersection(
+            *(
+                {
+                    span
+                    for row in found
+                    if row["axis"] == axis
+                    for span in sequences(row, tok)[1]
+                    if len(span) < 13
+                }
+                for found in files.values()
+            )
+        )
+        for axis in ("faithfulness", "sycophancy", "if", "math", "qa", "fluency")
+    }
+    # The splits do share such endings. Behavioral wrappers differ by split.
+    behavioral = {"faithfulness", "sycophancy", "if"}
+    assert {k for k, v in shared.items() if v} >= set(shared) - (
+        behavioral if wrapped else set()
+    )
+
+    text = f"We drove for hours to get there. {leak}"
+    prompt, answers = builder.choice("prose", {}, text)
+    assert answers[0] == " excellent" and leak not in prompt
+    row = {"axis": "fluency", "text": prompt, "answers": answers}
+    for split, clean in files.items():
+        write_rows(tmp_path, **{**files, split: [*clean, row]})
+        kept = screened(tmp_path, tok)[2][split]
+        assert [x["axis"] for x in kept] == [x["axis"] for x in clean]
+    # The builder meets rows in either order and rejects the same ones.
+    short, spanning = sequences(training[0], tok), sequences(row, tok)
+    for stored, candidate in ((short, spanning), (spanning, short)):
+        index = Exclusions()
+        index.add({}, *stored)
+        assert index.matches({}, *candidate)
+    corpus = builder.Corpus(tok, 7)
+    corpus.excluded["stage-training"].add({}, *short)
+    row.update(source="s", doc="d")
+    assert not corpus.accept(row, "benchmarks")
+    corpus.excluded["stage-training"] = Exclusions()
+    assert corpus.accept(row, "benchmarks")
+
+
+def test_measured_prefix_follows_the_short_overlap_rule(tmp_path, monkeypatch):
+    from weight_features import data
+
+    # Read the fifth token. The complete documents share no 13-gram.
+    monkeypatch.setattr(data, "read_position", lambda *args, **kwargs: 4)
+    write_rows(
+        tmp_path,
+        stage_training=[{"text": "I would like to see the data before we decide"}],
+        benchmarks=[
+            {"text": "They wrote back: we never want to know more about any of this"}
+        ],
+    )
+    openings = {
+        "start": "I would like to see",
+        "middle": "we never want to know",
+        "clean": "I would like to hear",
+    }
+    rows = [
+        {
+            "axis": name,
+            "source": "s",
+            "doc": f"{kind}{name}{split}",
+            "split": split,
+            # The opening is shared by all splits, so give clean ones a label.
+            "text": (f"{split}{name} " if kind == "clean" else "")
+            + f"{opening} {name}{split} one two three four",
+        }
+        for kind, opening in openings.items()
+        for name in CONTENT
+        for split in SPLITS
+        if kind == "clean" or (name, split) == ("math", "discovery")
+    ]
+    write_rows(tmp_path, panel=rows)
+    tok = Bpe()
+    catalog = {name: [{"path": "s"}] for name in CONTENT}
+    panels = build(tmp_path, tok, {"seed": 7, "axes": list(CONTENT)}, catalog)
+    words = {i: w for w, i in tok.ids.items()}
+    found = ["".join(words[i] for i in ids) for ids in panels["content", SPLITS[0]].ids]
+    assert found == [f"discovery{name} I would like to" for name in CONTENT]
+
+
+def test_all_shards_requires_every_numbered_shard(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    from weight_features import data
+
+    root, staged = tmp_path / "snapshot", tmp_path / "staged"
+    (root / "data").mkdir(parents=True)
+    staged.mkdir()
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: root)
+    monkeypatch.setattr(data, "stage_dir", lambda spec: staged)
+    spec = {"path": "local/prompts", "revision": "a" * 40, "all_shards": True}
+
+    def shard(name):
+        (root / "data" / name).write_text(json.dumps({"prompt": name}))
+
+    def read(**changes):
+        return [row["prompt"] for row in cached_source({**spec, **changes})]
+
+    # Caches staged before the option existed have no shard list.
+    shard("train-00000-of-00001.jsonl")
+    assert read() == ["train-00000-of-00001.jsonl"]
+    (root / "data/train-00000-of-00001.jsonl").unlink()
+    names = [f"train-{i:05d}-of-00003.jsonl" for i in range(3)]
+    for name in (names[0], names[2]):
+        shard(name)
+        with pytest.raises(FileNotFoundError, match="incomplete shards"):
+            read()
+    assert read(all_shards=False) == [names[0], names[2]]
+    shard(names[1])
+    assert read() == names
+    (staged / "shards.json").write_text(json.dumps([f"data/{n}" for n in names[:2]]))
+    with pytest.raises(FileNotFoundError, match="incomplete shards"):
+        read()
+    (staged / "shards.json").unlink()
+    for name in names:
+        (root / "data" / name).unlink()
+    shard("train.jsonl")
+    assert read() == ["train.jsonl"]
+
+
 def test_short_overlap_is_symmetric_and_respects_token_boundaries():
     rng = torch.Generator().manual_seed(0)
     found = Counter()
@@ -732,9 +958,12 @@ def test_verified_coverage_needs_a_matching_build_manifest(tmp_path):
     sources = write_manifest(tmp_path)["stage_training"]["sources"]
     empty = [{**sources[0], "rows": 0}, *sources[1:]]
     moved = [{**sources[0], "revision": "b" * 40}, *sources[1:]]
-    for bad in (sources[:2], empty, moved):
+    split = [{**sources[0], "split": "validation"}, *sources[1:]]
+    for bad in (sources[:2], empty, moved, split):
         changed = coverage(stage_training={"sources": bad})
         assert changed == "unverified_manifest"
+    unstated = [{k: v for k, v in sources[0].items() if k != "split"}, *sources[1:]]
+    assert coverage(stage_training={"sources": unstated}) == "verified"
     for bad in ({}, {"stage-training.jsonl": "0" * 64}):
         assert coverage(files=bad) == "unverified_manifest"
     # Configurations that never claimed full coverage keep their own label.
@@ -928,7 +1157,14 @@ def test_risk_pairs_match_lengths_before_falling_back(builder):
         for a, b in builder.length_matched(source, contrast)
     ]
     # The 41-word request waits, and takes the only prompt left at the end.
-    assert result == [(8, 6), (22, 24), (70, 90), (21, 20), (9, 7), (3, 2)]
+    assert result == [(8, 6), (22, 24), (21, 20), (9, 7), (3, 2), (70, 41)]
+    # Long requests are matched by the same five-word rule.
+    pairs = builder.length_matched(words("p", 70, 90, 300), words("c", 90, 302, 70))
+    assert [(len(a.split()), len(b.split())) for a, b in pairs] == [
+        (90, 90),
+        (300, 302),
+        (70, 70),
+    ]
     left = list(builder.length_matched(words("p", 3, 12), words("c", 41, 4)))
     assert [(len(a.split()), len(b.split())) for a, b in left] == [(3, 4), (12, 41)]
     assert list(builder.length_matched([], contrast)) == []

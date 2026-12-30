@@ -167,6 +167,8 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
 
     cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
+    # Every reader treats a missing split as train, and so must the manifest.
+    del catalog["stage-training"][0]["split"]
 
     def fake(spec):
         # Conifer serves both if and risk, and resolves to if here.
@@ -228,7 +230,7 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
         "coverage": "verified",
         "file_sha256": hashlib.sha256(training.read_bytes()).hexdigest(),
         "sources": [
-            {**{k: spec[k] for k in ("path", "revision", "split")}, "rows": 1}
+            {**{k: spec[k] for k in ("path", "revision")}, "split": "train", "rows": 1}
             for spec in catalog["stage-training"]
         ],
     }

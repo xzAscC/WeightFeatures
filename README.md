@@ -78,9 +78,9 @@ configurations are `unverified_external_posttraining` or
 `unverified_pretraining`: overlap with their full training data has not been
 excluded. `prepare-data`, `track`, `shift` and `intervene` results report the
 label. They keep `verified` only if `manifest.json` in the data directory lists
-the hash of `stage-training.jsonl` and every pinned source with its rows, and
-report `unverified_manifest` otherwise. `associate` does not read the exclusion
-corpus and reports no label.
+the hash of `stage-training.jsonl` and every pinned source with its split and
+rows, and report `unverified_manifest` otherwise. `associate` does not read the
+exclusion corpus and reports no label.
 
 Dataset row numbers follow sorted shard paths in the configured split or glob.
 The loader streams files directly and ignores repository scripts. Use
@@ -128,8 +128,9 @@ directly, follow the same input schema.
 - `stage-training.jsonl`, `benchmarks.jsonl` and `gate.jsonl` contain `text` or `prompts`
   for exclusion. Two texts overlap if they share 13 consecutive tokens, or if
   one of 4 to 12 tokens occurs inside the other. Shorter texts only match as a
-  whole. Include document and cluster IDs when available.
-  Interventions require a separate screening set in `gate.jsonl`. Supply
+  whole. The rule also covers a short text that runs from a prompt into its
+  answer, and the truncated prefix on which a content row is measured. Include
+  document and cluster IDs when available. Interventions require a separate screening set in `gate.jsonl`. Supply
   it before running sanity. Keep documents, clusters and templates separate
   across splits. Training matches are removed from both sets. Scored rows
   have `axis` and two `answers`

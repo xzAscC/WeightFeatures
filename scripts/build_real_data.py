@@ -142,7 +142,7 @@ def length_matched(source, contrast):
     """
 
     def bucket(task):
-        return min(len(task.split()) // 5, 12)
+        return len(task.split()) // 5
 
     source = iter(source)
     waiting, unmatched = defaultdict(deque), []
@@ -526,7 +526,7 @@ def materialize(
             {
                 "path": spec["path"],
                 "revision": spec["revision"],
-                "split": spec["split"],
+                "split": spec.get("split", "train"),
                 "rows": counts[spec["path"]],
             }
             for spec in catalog[training["key"]]

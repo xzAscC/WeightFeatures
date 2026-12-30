@@ -164,7 +164,7 @@ def check_training(root, cfg, inputs):
     path = root / "manifest.json"
     manifest = json.loads(path.read_text()) if path.is_file() else {}
     rows = {
-        (s.get("path"), s.get("revision")): s.get("rows", 0)
+        (s.get("path"), s.get("revision"), s.get("split", "train")): s.get("rows", 0)
         for s in manifest.get("stage_training", {}).get("sources", ())
     }
     recorded = manifest.get("files", {}).get("stage-training.jsonl")
@@ -172,7 +172,7 @@ def check_training(root, cfg, inputs):
         recorded is None
         or recorded != inputs.get("stage-training")
         or not all(
-            rows.get((s["path"], s["revision"]), 0) > 0
+            rows.get((s["path"], s["revision"], s.get("split", "train")), 0) > 0
             for s in cfg["catalog"][training["key"]]
         )
     ):
@@ -188,7 +188,8 @@ def configure(path, stage=None, parent_revision=None, target_revision=None):
         raise ValueError("revision overrides require real checkpoints")
     if "parent" in cfg:
         cfg.setdefault("tokenizer", cfg["parent"].copy())
-    if stage or ("stages" in cfg and not pair):
+    staged = stage is not None or ("stages" in cfg and not pair)
+    if staged:
         cfg.update(cfg["stages"][stage or cfg["default_stage"]])
     elif "stages" in cfg:
         # An unqualified pair on the pilot follows the base pretraining repo.
@@ -205,7 +206,7 @@ def configure(path, stage=None, parent_revision=None, target_revision=None):
     if pair and "stages" in cfg and "step0" not in cfg:
         # The staged GRPO prompts say nothing about a pretraining pair.
         cfg["stage_training_coverage"] = "unverified_pretraining"
-    elif stage is not None and coverage != "verified":
+    elif staged and coverage != "verified":
         cfg["stage_training_coverage"] = "unverified_external_posttraining"
     return cfg
 
