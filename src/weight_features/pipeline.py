@@ -18,10 +18,20 @@ from . import experiments
 from .causal import fixture_score, intervene, scorer
 from .data import build, digest, fixture, records, screened, validate_revision
 from .evaluation import associate
-from .models import layers, load_checkpoint, snapshot, verify_parent, weight_files
+from .models import (
+    classifier_files,
+    layers,
+    load_checkpoint,
+    load_classifier,
+    snapshot,
+    verify_parent,
+    weight_files,
+)
 from .spectral import svd
 
 COMMANDS = ("sanity", "prepare-data", "track", "shift", "associate", "intervene")
+# Whether the exclusion corpus holds all training text between parent and target.
+COVERAGE = ("verified", "unverified_external_posttraining", "unverified_pretraining")
 
 
 def atomic(path, payload):
@@ -92,10 +102,45 @@ def validate_fixture(cfg):
     if not isinstance(enabled, bool) or (
         enabled
         and any(
-            key in cfg for key in ("parent", "initial", "target", "step0", "stages")
+            key in cfg
+            for key in (
+                "parent",
+                "initial",
+                "target",
+                "step0",
+                "stages",
+                "classifiers",
+            )
         )
     ):
         raise ValueError("fixture must be boolean and incompatible with checkpoints")
+
+
+def validate_classifiers(cfg):
+    """Pin each reward classifier, its label and its orientation explicitly."""
+    fields = {"repo", "revision", "positive_label", "negative_reward", "tokens"}
+    for name, spec in cfg.get("classifiers", {}).items():
+        if name not in cfg["axes"] or set(spec) != fields:
+            raise ValueError(f"invalid classifier for {name}")
+        validate_revision(spec)
+        if (
+            not isinstance(spec["positive_label"], str)
+            or not isinstance(spec["negative_reward"], bool)
+            or type(spec["tokens"]) is not int
+            or spec["tokens"] < 1
+        ):
+            raise ValueError(f"invalid classifier for {name}")
+
+
+def stage_training(cfg):
+    """Describe the exclusion corpus. Unstated coverage is never verified."""
+    coverage = cfg.get("stage_training_coverage", COVERAGE[1])
+    if coverage not in COVERAGE:
+        raise ValueError("unknown stage-training coverage")
+    return {
+        "key": cfg.get("stage_training_key", "stage-training"),
+        "coverage": coverage,
+    }
 
 
 def configure(path, stage=None, parent_revision=None, target_revision=None):
@@ -118,6 +163,11 @@ def configure(path, stage=None, parent_revision=None, target_revision=None):
             validate_revision({"revision": rev})
             cfg[key] = {**cfg[key], "revision": rev}
     validate_fixture(cfg)
+    validate_classifiers(cfg)
+    if pair and "stages" in cfg and "step0" not in cfg:
+        # The staged GRPO prompts say nothing about a pretraining pair.
+        cfg["stage_training_coverage"] = "unverified_pretraining"
+    stage_training(cfg)
     return cfg
 
 
@@ -141,6 +191,9 @@ def preflight(args, cfg):
         for path in [root / "config.json", *weight_files(root, spec["repo"])]:
             if not path.is_file():
                 raise FileNotFoundError(path)
+    if args.command == "intervene":
+        for spec in cfg.get("classifiers", {}).values():
+            classifier_files(spec)
 
 
 def checkpoints(cfg, device):
@@ -198,6 +251,11 @@ def resolve_inputs(args, cfg):
         if args.command == "intervene" or (args.data / "gate.jsonl").exists():
             names.append("gate")
         inputs = {name: file_hash(args.data / (name + ".jsonl")) for name in names}
+        if args.command == "intervene":
+            inputs["classifiers"] = {
+                name: {path.name: file_hash(path) for path in classifier_files(spec)}
+                for name, spec in cfg.get("classifiers", {}).items()
+            }
         tokenizer = AutoTokenizer.from_pretrained(
             snapshot(**cfg["tokenizer"], tokenizer=True),
             local_files_only=True,
@@ -285,8 +343,19 @@ def execute(args, cfg, out, key, resolved):
             score = partial(fixture_score, names=names)
             gate_score = partial(score, gate=True)
         else:
-            score = scorer(items["benchmarks"], tokenizer, names)
-            gate_score = scorer(items["gate"], tokenizer, names)
+            classifiers = {
+                name: (
+                    load_classifier(spec, device),
+                    {
+                        key: spec[key]
+                        for key in ("positive_label", "negative_reward", "tokens")
+                    },
+                )
+                for name, spec in cfg.get("classifiers", {}).items()
+                if name in names
+            }
+            score = scorer(items["benchmarks"], tokenizer, names, classifiers)
+            gate_score = scorer(items["gate"], tokenizer, names, classifiers)
         return intervene(
             parent,
             current,
@@ -370,8 +439,10 @@ def main(argv=None):
         inputs = resolved[0]
 
         def fingerprint(kind, mode, *, sanity=False):
-            config = cfg.copy()
+            config, sources = cfg.copy(), inputs
             if sanity:
+                # Sanity never scores text, so one gate serves every classifier.
+                sources = {k: v for k, v in inputs.items() if k != "classifiers"}
                 for field in (
                     "layer",
                     "plant_layer",
@@ -379,6 +450,8 @@ def main(argv=None):
                     "parent",
                     "step0",
                     "classifier",
+                    "classifiers",
+                    "stage_training_coverage",
                     "stages",
                     "default_stage",
                     "sft_parent",
@@ -387,7 +460,7 @@ def main(argv=None):
             dev = args.device
             if dev.startswith("cuda"):
                 dev = torch.device(dev).type
-            return digest([config, inputs, code, args.head, kind, mode, dev])
+            return digest([config, sources, code, args.head, kind, mode, dev])
 
         key = fingerprint(args.kind, args.mode, sanity=args.command == "sanity")
         folder = args.output / key
@@ -403,6 +476,8 @@ def main(argv=None):
 
         def compute():
             result = execute(args, cfg, folder, key, resolved)
+            if args.command != "sanity" and not cfg.get("fixture"):
+                result["stage_training"] = stage_training(cfg)
             if gate is not None:
                 result["calibration_gate"] = {
                     "fingerprint": gate_key,

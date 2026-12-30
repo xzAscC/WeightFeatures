@@ -238,6 +238,9 @@ def sequences(row, tokenizer):
             if answer in REFUSAL:
                 joint.difference_update(standalone)
             spans.update(joint)
+    # A classifier reads the model's own text after this prompt, never an answer.
+    if "continuation_prompt" in row:
+        ids.append(encode(tokenizer, row["continuation_prompt"]))
     return ids, spans
 
 

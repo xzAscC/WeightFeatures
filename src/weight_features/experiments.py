@@ -1150,7 +1150,7 @@ def shift(parent, current, index, panel, cfg, kind):
                     (bt - b0).expand_as(yt),
                 )
             pre_gain = (parts.read + parts.upstream) / rho
-            extras = 0
+            extras = torch.zeros_like(delta)
             if old.post:
                 parts, gain, scale = norm_split(
                     y0,
@@ -1177,6 +1177,9 @@ def shift(parent, current, index, panel, cfg, kind):
             stats[i]["write"] += (
                 ((parts.write + parts.bias) * delta).sum(dtype=torch.float64).item()
             )
+            # Changes of the post-norm gain and scale. Zero without a post-norm.
+            stats[i]["norm"] += (extras * delta).sum(dtype=torch.float64).item()
+            stats[i]["total"] += energy(delta)
             stats[i]["span"] += energy(pre_gain @ u)
             stats[i]["energy"] += energy(pre_gain)
     baseline = energies.pop("projected") / max(1e-30, energies.pop("parent"))
@@ -1184,6 +1187,8 @@ def shift(parent, current, index, panel, cfg, kind):
         {
             "write": r["write"] / count,
             "routed": r["routed"] / count,
+            "norm": r["norm"] / count,
+            "total": r["total"] / count,
             "parent_span": r["span"] / max(r["energy"], 1e-30),
         }
         for r in stats

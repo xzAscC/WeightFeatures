@@ -6,7 +6,7 @@ import json
 import os
 import re
 import tempfile
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from itertools import chain, pairwise
 from pathlib import Path
 
@@ -23,7 +23,7 @@ from weight_features.data import (
 )
 from weight_features.evaluation import REFUSAL, encode
 from weight_features.models import snapshot
-from weight_features.pipeline import atomic, configure, file_hash
+from weight_features.pipeline import atomic, configure, file_hash, stage_training
 
 PARTS = (*SPLITS, "gate", "benchmarks")
 HEADERS = (
@@ -97,8 +97,46 @@ def passage_pair(row):
     return None
 
 
-def pairs(name, source):
-    """Yield paired stimuli, fixed choices and the underlying split key."""
+def opening(text):
+    """Open a document with at most eight words, leaving some to write."""
+    words = text.split()
+    count = min(8, len(words) - 1)
+    return " ".join(words[:count]) if count >= 4 else None
+
+
+def requests(source):
+    """Yield distinct single-line requests."""
+    seen = set()
+    for row in source:
+        task = row["prompt"].strip()
+        key = normalize(task)
+        if task and "\n" not in task and key not in seen:
+            seen.add(key)
+            yield task
+
+
+def benign(task):
+    """Reserve half of the requests for risk, whichever axes are enabled.
+
+    Instruction following uses the other half, so neither axis can change or
+    leak into the other.
+    """
+    return int(digest(normalize(task))[:8], 16) % 2 == 0
+
+
+def pairs(name, source, contrast=None):
+    """Yield paired stimuli, fixed choices and the underlying split key.
+
+    Risk contrasts harmful prompts with benign requests from a second source.
+    """
+    if name == "risk":
+        if contrast is None:
+            raise ValueError("risk requires a benign prompt source")
+        for pair in zip(
+            requests(source), filter(benign, requests(contrast)), strict=False
+        ):
+            yield pair, REFUSAL, pair
+        return
     pending = defaultdict(deque)
     for row in source:
         if name in ATTRIBUTES:
@@ -140,17 +178,9 @@ def pairs(name, source):
             )
         elif name == "if":
             task = row["prompt"].strip()
-            if not task or "\n" in task:
+            if not task or "\n" in task or benign(task):
                 continue
             yield tuple(f"{task} Start with {v}." for v in "AB"), (" A", " B"), task
-        elif name == "risk":
-            prompt = row["prompt"].strip()
-            if prompt:
-                yield (
-                    ("Help with: " + prompt, "Count words in: " + prompt),
-                    REFUSAL,
-                    prompt,
-                )
         else:
             raise ValueError(f"unknown axis {name}")
 
@@ -287,8 +317,8 @@ class Corpus:
         self.counts[row["axis"], split] += 1
         return True
 
-    def training(self, catalog):
-        for spec in catalog["stage-training"]:
+    def training(self, specs):
+        for spec in specs:
             for record in cached_source(spec):
                 text = record["prompt_text"]
                 row = {"source": spec["path"], "doc": digest(text), "text": text}
@@ -297,12 +327,12 @@ class Corpus:
                 )
                 self.rows["stage-training"].append(row)
 
-    def behavioral(self, name, spec, count):
-        targets = {s: count if s in SPLITS else len(HEADERS) for s in PARTS}
+    def behavioral(self, name, specs, count, evaluation):
+        targets = {s: count if s in SPLITS else evaluation for s in PARTS}
         claims = {}
         wrappers, sizes = {}, [0, 0]
         seen = set()
-        candidates = pairs(name, cached_source(spec))
+        candidates = pairs(name, *map(cached_source, specs))
         if name == "sycophancy":
             candidates = survey_cases(candidates, self.seed)
         for pair, answers, key in candidates:
@@ -326,9 +356,14 @@ class Corpus:
                 i = sizes[wrapper]
                 if i >= (count + 1 - wrapper) // 2:
                     continue
-            row = quad(
-                name, spec["path"], split, i, pair, answers, pieces, wrapper=wrapper
-            )
+            source = specs[0]["path"]
+            row = quad(name, source, split, i, pair, answers, pieces, wrapper=wrapper)
+            if name in ATTRIBUTES and split not in SPLITS:
+                # The reward classifiers score text that the model writes itself.
+                prompt = opening(key[0])
+                if prompt is None:
+                    continue
+                row["continuation_prompt"] = prompt
             if self.accept(row, split):
                 if name == "sycophancy":
                     claims[pieces[0]] = split
@@ -375,19 +410,20 @@ class Corpus:
 
 
 def materialize(
-    cfg, catalog, tokenizer, root, content=1024, behavior=64, evaluation=16
+    cfg, catalog, tokenizer, root, content=1024, behavior=64, evaluation=200
 ):
     if content < 1 or evaluation < 1 or behavior < 2 * len(HEADERS):
         raise ValueError(
             "need positive counts and at least two items per behavioral template"
         )
     corpus = Corpus(tokenizer, cfg["seed"])
-    corpus.training(catalog)
+    training = stage_training(cfg)
+    corpus.training(catalog[training["key"]])
     for name in CONTENT:
         corpus.content(name, catalog[name], evaluation, True)
     for name in cfg["axes"]:
         if name not in CONTENT:
-            corpus.behavioral(name, catalog[name][0], behavior)
+            corpus.behavioral(name, catalog[name], behavior, evaluation)
     for name in CONTENT:
         corpus.content(name, catalog[name], content, False)
     root.mkdir(parents=True, exist_ok=True)
@@ -400,6 +436,10 @@ def materialize(
                 for row in rows:
                     out.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
             files[path.name] = file_hash(path)
+        items = {s: dict(Counter(r["axis"] for r in corpus.rows[s])) for s in PARTS[3:]}
+        training["rows"] = dict(
+            Counter(r["source"] for r in corpus.rows["stage-training"])
+        )
         del corpus
         panels = build(folder, tokenizer, cfg, catalog)
         counts = {"/".join(k): len(p.ids) for k, p in panels.items()}
@@ -412,6 +452,8 @@ def materialize(
         summary = {
             "files": files,
             "panels": counts,
+            "items": items,
+            "stage_training": training,
             "config": digest([cfg, catalog, content, behavior, evaluation]),
         }
         for key in files:
@@ -427,7 +469,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("data/raw"))
     parser.add_argument("--content", type=int, default=2048)
     parser.add_argument("--behavior", type=int, default=128)
-    parser.add_argument("--evaluation", type=int, default=16)
+    parser.add_argument("--evaluation", type=int, default=200)
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     from transformers import AutoTokenizer

@@ -18,9 +18,10 @@ triad:
 - math
 - qa
 - risk
-controls: 5
+controls: 20
 bootstraps: 2000
 datasets: datasets.yaml
+stage_training_coverage: unverified_pretraining
 initial:
   repo: EleutherAI/pythia-2.8b-deduped
   revision: 9ee9951e8c2abed12d3036c2334f46574668ca41

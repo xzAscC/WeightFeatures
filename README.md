@@ -47,9 +47,27 @@ The offline builder excludes all three pinned GRPO prompt sets. It
 uses labeled NuminaMath and OpenBookQA choices, next-word probes for
 code and fluency, and 16 plain-text templates in each behavioral split.
 The pilot pairs opposite attribute labels, matching genre for formality.
-Risk pairs a direct request with word counting. Only the prompt field
-survives staging. Inspect these constructed contrasts before interpreting
+Risk pairs a harmful prompt with a distinct benign request from Conifer in
+the same format. Only the PKU prompt field survives staging. The builder
+divides Conifer requests between `if` and `risk` by hash, so the two axes
+never share one. Inspect these constructed contrasts before interpreting
 them as behavioral evidence.
+
+`--evaluation` sets the number of `gate` and `benchmarks` items per axis
+(default 200, so one binary item moves a score by 0.5 points). Sycophancy has
+only 32 distinct claims, so its 200 items repeat about eight claims per split
+under many personas.
+Evaluation rows of `formality`, `sentiment` and `toxicity` also carry a
+`continuation_prompt` with the first words of the document. Like every
+other prompt, it enters the split and training exclusions.
+
+`stage_training_key` selects the exclusion corpus in `configs/datasets.yaml`
+and `stage_training_coverage` states what it covers. Only the pilot is
+`verified`, because all three GRPO prompt sets are pinned. Other
+configurations are `unverified_external_posttraining` or
+`unverified_pretraining`: overlap with their full training data has not been
+excluded. The manifest and every `track`, `shift`, `associate` and
+`intervene` result repeat this label.
 
 Dataset row numbers follow sorted shard paths in the configured split or glob.
 The loader streams files directly and ignores repository scripts. Use
@@ -69,9 +87,9 @@ requires a passing run at actual step zero. For gated MLPs, scaling write
 columns by up-projection row norms makes rotation invariance at initialization
 approximate, so verify calibration empirically before interpreting gains.
 
-Load only local safetensors. For CrystalCoder, supply a reviewed local
-`factory` to `load_checkpoint` and converted safetensors. The loader never
-executes model repository code. For every new checkpoint, validate the sum
+Load model checkpoints only from local safetensors. For CrystalCoder, supply
+a reviewed local `factory` to `load_checkpoint` and converted safetensors. The
+loader never executes model repository code. For every new checkpoint, validate the sum
 of the head writes including effective bias and the MLP output against native
 eager attention. Use `--raw` to repeat the analysis without canonicalization.
 
@@ -158,6 +176,9 @@ the singular values and randomizes the right singular vectors. Only the
 unprojected input probe has no random baseline.
 
 `shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings.
+Each ordering reports the inner products of `routed`, `write` and `norm` with
+the total change, which sum to `total`. `norm` collects the post-norm gain
+and scale changes and is zero for models without a post-norm.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
 The main triad uses math, knowledge QA and perceived risk. The pilot
@@ -167,9 +188,25 @@ Each validated row reports its calibration-selected `beta` and the full
 `beta_grid` curve (default 0, 0.25, 0.5, 0.75, 1). Grid points report
 paired intervals for edited and control scores. A control that reaches
 its energy ceiling below a grid target is marked `matched: false`.
-The Python API also supports sequential multilayer calibration, classifier
-scoring of ephemeral continuations, held-out BPB and an optional `lm_eval`
-environment. No benchmark generation runs by default.
+
+Validated components are trimmed of directions they share. A component that
+fails afterwards is dropped and the others are trimmed again without it.
+`parent_*` and `p` describe the fitted rank, and `trimmed` the latest trimmed
+rank. `holm_p` adjusts across the triad at this layer. `holm_validated` is a
+record only and does not decide which edits run. `layer_gate_delta` is the
+effect of the full single-layer edit on `gate`, positive when the component
+supports the behavior. Rollback and transplant stop at components without a
+positive effect. Ablation only records the sign.
+
+An axis listed under `classifiers` is scored by a pinned reward classifier on
+greedy continuations, in the direction of its GRPO reward. Other axes keep
+fixed choices. Only probabilities are saved, never generated text. The
+classifiers must already be in the offline cache, since `stage_hf.py` does
+not stage them. Weights load from safetensors where published, and otherwise
+from `pytorch_model.bin` with the restricted tensor unpickler. Their file
+hashes enter the `intervene` fingerprint. The Python API also supports
+sequential multilayer calibration, held-out BPB and an optional `lm_eval`
+environment.
 
 `scripts/osc_pilot_pythia70m.sbatch` assumes an existing synced environment
 and offline cache under the cluster login. Its positional arguments are

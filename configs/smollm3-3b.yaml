@@ -18,9 +18,10 @@ triad:
 - math
 - qa
 - risk
-controls: 5
+controls: 20
 bootstraps: 2000
 datasets: datasets.yaml
+stage_training_coverage: unverified_external_posttraining
 # The first public pretraining checkpoint cannot certify step zero.
 initial_step: 40000
 initial:

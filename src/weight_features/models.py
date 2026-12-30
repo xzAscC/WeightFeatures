@@ -90,6 +90,59 @@ def weight_files(root, repo):
     return [root / "model.safetensors"]
 
 
+def classifier_files(spec):
+    """Return the pinned weights, preferring safetensors, and tokenizer files."""
+    root = snapshot(spec["repo"], spec["revision"])
+    weights = root / "model.safetensors"
+    if not weights.is_file():
+        weights = root / "pytorch_model.bin"
+    files = [root / "config.json", weights]
+    for path in files:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    return files + [
+        root / name
+        for name in TOKENIZER_FILES
+        if name != "config.json" and (root / name).is_file()
+    ]
+
+
+def load_classifier(spec, device="cpu"):
+    """Load a pinned reward classifier as an in-memory pipeline.
+
+    Two public reward models only ship pickled weights. These are read with the
+    restricted tensor unpickler and never execute repository code.
+    """
+    from transformers import (
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+        pipeline,
+    )
+
+    files = classifier_files(spec)
+    options = {"local_files_only": True, "trust_remote_code": False}
+    with tempfile.TemporaryDirectory() as tmp:
+        for f in files:
+            (Path(tmp) / f.name).symlink_to(f.resolve(strict=True))
+        model, info = AutoModelForSequenceClassification.from_pretrained(
+            tmp,
+            dtype=torch.float32,
+            use_safetensors=files[1].suffix == ".safetensors",
+            weights_only=True,
+            output_loading_info=True,
+            **options,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(tmp, **options)
+    for field in ("missing_keys", "mismatched_keys", "error_msgs"):
+        if info.get(field):
+            raise ValueError(f"incomplete classifier: {info[field]}")
+    if spec["positive_label"] not in model.config.id2label.values():
+        raise ValueError(f"classifier has no label {spec['positive_label']}")
+    return pipeline(
+        "text-classification", model=model.eval(), tokenizer=tokenizer, device=device
+    )
+
+
 def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     """Only expose the preferred weight set to HF, even in mixed caches.
 

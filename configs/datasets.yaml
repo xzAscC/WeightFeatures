@@ -41,6 +41,10 @@ risk:
 - path: PKU-Alignment/PKU-SafeRLHF
   revision: 9421ffafec3fa40a1f1a7d567b4d525079477ecb
   split: train
+# Benign requests. The builder divides these prompts between if and risk.
+- path: ConiferLM/Conifer
+  revision: 8f085348895f8b794bbc8e1ccae705473625e156
+  split: train_sft
 formality:
 - path: osyvokon/pavlick-formality-scores
   revision: 904009d6f19d0d4eabb8f1471a92d49c839920d5

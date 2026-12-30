@@ -143,9 +143,10 @@ def match_scale(energy, target, *, maximum=128.0, grid=None):
         return 0.0
     if grid is None:
         grid = dose_grid(energy, maximum)
-    # No crossing is possible above the achievable sampled ceiling.
+    # No crossing is possible above the achievable sampled ceiling. At the
+    # ceiling, bisection would only return a rounded copy of the peak dose.
     peak, ceiling = max(grid, key=lambda pair: pair[1])
-    if target > ceiling:
+    if target >= ceiling or ceiling - target <= max(1e-12, 1e-6 * target):
         return peak
     lo = 0.0
     for hi, value in grid:
