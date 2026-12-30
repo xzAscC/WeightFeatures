@@ -1,0 +1,32 @@
+src/weight_features/pipeline.py
+  s_4823ed1f482d29::t_ad3554a59ebaeb 167,175,191-192,209
+src/weight_features/data.py
+  s_4823ed1f482d29::t_86cd6cd0b4c208 259-260
+  s_4823ed1f482d29::t_ad3554a59ebaeb 72-87,123-124,220,228-229,244,258,266-267,276-279,283-285,292-294,298-302,305-307,396-399,407
+  s_4823ed1f482d29::t_5016a583a50daa 408
+scripts/build_real_data.py
+  s_4823ed1f482d29::t_ad3554a59ebaeb 145,529
+README.md
+  s_4823ed1f482d29::t_86cd6cd0b4c208 81-83,131-133
+tests/test_staging.py
+  s_4823ed1f482d29::t_86cd6cd0b4c208 170-171,233
+tests/test_causal.py
+  s_4823ed1f482d29::t_86cd6cd0b4c208 14-23,443-448,705-817,822-917,961-962,965-966,1160-1167
+  s_4823ed1f482d29::t_308f50ad38d052 818-821
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d68f443ad4e6b4a0db3be13c81e5297cc94ab7b",
+  "prompts": {},
+  "sessions": {
+    "s_4823ed1f482d29": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c87b-d7ce-774a-8d1a-2e8312e55319",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
