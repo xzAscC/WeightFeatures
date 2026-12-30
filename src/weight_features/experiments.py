@@ -7,7 +7,7 @@ import torch
 from .capture import capture
 from .data import CONTENT, SPLITS, Panel, digest
 from .models import bias, layers
-from .readout import Discovery, contrast, heldout, nested_readout
+from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
     Calibration,
     Scores,
@@ -136,15 +136,28 @@ def rotation_score(samples, draw, name, n):
 def pack(pair):
     if pair is None:
         return None
-    return [[x.value.tolist(), x.eligible.tolist()] for x in pair]
+    return [
+        [
+            x.value.tolist(),
+            x.eligible.tolist(),
+            x.stat.tolist() if x.stat is not None else None,
+        ]
+        for x in pair
+    ]
 
 
 def unpack(pair):
     if pair is None:
         return None
     return tuple(
-        Scores(torch.tensor(x, dtype=torch.double), torch.tensor(ok), None, None)
-        for x, ok in pair
+        Scores(
+            torch.tensor(x, dtype=torch.double),
+            torch.tensor(ok),
+            None,
+            None,
+            stat=torch.tensor(stat, dtype=torch.double) if stat is not None else None,
+        )
+        for x, ok, stat in pair
     )
 
 
@@ -157,7 +170,16 @@ def matched_pool(pool, rank):
         return x.reshape(2, -1)[:, :rank].contiguous().flatten()
 
     return [
-        tuple(Scores(first(s.value), first(s.eligible), None, None) for s in pair)
+        tuple(
+            Scores(
+                first(s.value),
+                first(s.eligible),
+                None,
+                None,
+                stat=first(s.stat) if s.stat is not None else None,
+            )
+            for s in pair
+        )
         for pair in pool
     ]
 
@@ -330,6 +352,8 @@ def measure(
                 }
                 if scores.rare_source is not None:
                     row[split]["rare_source"] = scores.rare_source.tolist()
+                if scores.stat is not None:
+                    row[split]["stat"] = scores.stat.tolist()
             row["discovery"]["p"] = result.p.tolist() if result.decided else None
             row["replication"]["replicated"] = result.replicated.tolist()
             y = observed[0][1][0] * spec.s.cpu()
@@ -400,7 +424,14 @@ def measure(
                 )
                 if sanity:
                     row["estimator_plant"] = estimator_plant(
-                        samples, [src for _, src in observed[0]], name, k, n, seed
+                        samples,
+                        [src for _, src in observed[0]],
+                        name,
+                        k,
+                        n,
+                        seed,
+                        ref_draws=ref,
+                        actual_refs=pools[name][:ref],
                     )
             report[name] = row
     return report, gates
@@ -413,55 +444,115 @@ def recovery(hits, trials):
 
 
 def split_calibration(cal):
-    if cal.templates is None:
-        return tuple(Panel(cal.ids[i::2], cal.domains[i::2]) for i in (0, 1))
-    groups = cal.templates.unique(sorted=True)
-    if len(groups) < 2:
-        fit = torch.arange(len(cal.templates)) < len(cal.templates) // 2
-    else:
-        fit = cal.templates < groups[len(groups) // 2]
-    return tuple(
-        Panel(
-            [
-                cal.ids[i]
-                for i in mask.repeat_interleave(4).nonzero().flatten().tolist()
-            ],
-            templates=cal.templates[mask],
+    """Keep whole clusters and, for behaviors, whole wrappers and templates."""
+    behavioral = cal.domains is None
+    count = len(cal.ids) // 4 if behavioral else len(cal.ids)
+    clusters = cal.clusters if cal.clusters is not None else torch.arange(count)
+    if behavioral and cal.templates is None:
+        return Panel([]), Panel([])
+
+    # A shared template or wrapper joins all of its clusters transitively.
+    parent = list(range(count))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for keys in (clusters, cal.templates, cal.wrappers):
+        if keys is not None:
+            owners = {}
+            for i, key in enumerate(keys.tolist()):
+                parent[root(i)] = root(owners.setdefault(key, i))
+    groups = defaultdict(list)
+    for i in range(count):
+        groups[root(i)].append(i)
+    components = list(groups.values())
+    if len(components) < 2:
+        return Panel([]), Panel([])
+    if behavioral:
+        components.sort(key=lambda rows: cal.templates[rows].min().item())
+    # Place large components first, balancing content within each domain.
+    domains = [0] * count if behavioral else cal.domains.tolist()
+    balance = defaultdict(int)
+    fit = torch.zeros(count, dtype=torch.bool)
+    for rows in sorted(components, key=len, reverse=True):
+        choose_fit = sum(balance[domains[i]] for i in rows) <= 0
+        fit[rows] = choose_fit
+        for i in rows:
+            balance[domains[i]] += 1 if choose_fit else -1
+
+    def subset(mask):
+        selected = mask.repeat_interleave(4) if behavioral else mask
+        return Panel(
+            [cal.ids[i] for i in selected.nonzero().flatten().tolist()],
+            domains=None if behavioral else cal.domains[mask],
+            templates=cal.templates[mask] if behavioral else None,
+            clusters=clusters[mask],
+            wrappers=cal.wrappers[mask] if cal.wrappers is not None else None,
         )
-        for mask in (fit, ~fit)
-    )
+
+    return subset(fit), subset(~fit)
+
+
+def calibration_support(axis, n):
+    if axis.tokens is None:
+        return len(axis.label) >= n
+    kept = len(axis.label) if axis.keep is None else int(axis.keep.sum())
+    return kept >= n and all(c.any() for c, _ in axis.content_contrasts())
 
 
 def fit_signal(model, layer, basis, sample, name, cfg, head):
-    """Stream the fit contrast and all kept token sums, including one-sided tokens."""
-    axis = sample.axis(name)
-    labels = contrast(axis).to(basis)
+    """Stream a contrast and remove token and OV source means jointly."""
+    source = None
+    if head is not None and name in CONTENT:
+        # Resolve source groups before accumulating their moments. No raw
+        # activations need to survive a batch, even for a large OV panel.
+        _, source = project(model, layer, sample, basis[:, :0], cfg, head)
+        if source is None:
+            return None
+    axis = sample.axis(name, source)
+    if not calibration_support(axis, cfg.get("n", 1)):
+        return None
+    labels = contrast(axis)
     signal = basis.new_zeros(len(basis))
-    if not labels.any():
-        return signal
+    moments = []
     if name in CONTENT:
-        # Accumulate in row order on CPU to avoid nondeterministic CUDA atomics.
         keep = axis.keep
-        _, index, counts = torch.unique(
-            axis.tokens[keep], return_inverse=True, return_counts=True
-        )
-        groups = torch.zeros_like(axis.tokens)
-        groups[keep] = index
-        totals = torch.zeros(len(counts), len(basis), dtype=torch.float32)
+        if source is not None:
+            labels[keep] = list(axis.content_contrasts())[-1][0].float()
+        for key in (axis.tokens, source):
+            if key is None:
+                continue
+            _, index, counts = torch.unique(
+                key[keep], return_inverse=True, return_counts=True
+            )
+            groups = torch.zeros_like(key)
+            groups[keep] = index
+            totals = torch.zeros(len(counts), len(basis), dtype=torch.float32)
+            moments.append((groups, counts, totals))
+    labels = labels.to(basis)
 
     def add(offset, z):
         rows = slice(offset, offset + len(z))
         signal.add_(labels[rows] @ z)
-        if name in CONTENT:
+        if moments:
+            # Row order on CPU avoids nondeterministic CUDA atomics.
             valid = keep[rows]
-            totals.index_add_(0, groups[rows][valid], z.cpu()[valid])
+            values = z.cpu()[valid]
+            for groups, _, totals in moments:
+                totals.index_add_(0, groups[rows][valid], values)
 
     project(model, layer, sample, basis[:, :0], cfg, head, moments=add)
-    if name in CONTENT:
-        totals = totals.to(basis)
-        counts = counts.to(basis)[:, None]
-        mean = totals.sum(0) / counts.sum()
-        m = (counts / counts.sum()).sqrt() * (totals / counts - mean)
+    if moments:
+        means = []
+        for _, counts, totals in moments:
+            totals = totals.to(basis)
+            counts = counts.to(basis)[:, None]
+            mean = totals.sum(0) / counts.sum()
+            means.append((counts / counts.sum()).sqrt() * (totals / counts - mean))
+        m = torch.cat(means)
         lam = 1e-2 * m.square().sum() / max(1, signal.numel())
         if lam > 0:
             gram = m @ m.T
@@ -473,26 +564,32 @@ def fit_signal(model, layer, basis, sample, name, cfg, head):
 
 
 def validate_signal(axis, x, n, seed):
-    """Permuting predictions within a stratum is equivalent to permuting labels."""
-    score = heldout(axis, x)
-    if score is None:
-        return False, 0.0, 1.0
+    """Apply the same positive-sign detector to held-out and permuted rows."""
+    obs = axis.score(x, n)
+    score = obs.test_value[0].item()
+    if not obs.eligible[0] or score <= 0:
+        return False, score, 1.0
     rng = torch.Generator().manual_seed(seed)
     if axis.tokens is None:
-        signs = 2 * torch.randint(2, (len(x) // 4, 200), generator=rng) - 1
-        permuted = x * signs.repeat_interleave(4, 0)
+        # Swap both act and mention alternatives together within each item.
+        swap = torch.randint(2, (len(x) // 4, 1, 200), generator=rng).bool()
+        quads = x.view(-1, 4, 1)
+        permuted = torch.where(swap, quads[:, [1, 0, 3, 2]], quads).flatten(0, 1)
     else:
         permuted = x.expand(-1, 200).clone()
-        usable = contrast(axis) != 0
-        for token in axis.tokens[usable].unique():
-            rows = torch.where(usable & (axis.tokens == token))[0]
-            order = torch.rand(len(rows), 200, generator=rng).argsort(0)
-            permuted[rows] = x[rows[order], 0]
-    null = heldout(axis, permuted)
+        _, tokens, pair, _ = axis.content_strata()
+        strata = tokens if pair is None else pair
+        _, group, counts = torch.unique(
+            strata, dim=0, return_inverse=True, return_counts=True
+        )
+        kept = torch.arange(len(x)) if axis.keep is None else torch.where(axis.keep)[0]
+        for rows in kept[group.argsort()].split(counts.tolist()):
+            if len(rows) > 1:
+                order = torch.rand(len(rows), 200, generator=rng).argsort(0)
+                permuted[rows] = x[rows[order], 0]
+    null = axis.score(permuted, n).test_value[:200]
     val_p = (1 + int((null >= score).sum())) / (1 + len(null))
-    values = x if axis.keep is None else x[axis.keep]
-    enough = len(x) < n or int((values > 0).sum()) >= n
-    return score.item() > 0 and val_p <= 0.05 and enough, score.item(), val_p
+    return val_p <= 0.01, score, val_p
 
 
 def empirical_plant(
@@ -500,13 +597,31 @@ def empirical_plant(
 ):
     """Plant only directions that generalize to the held-out calibration half."""
     fit, val = split_calibration(cal)
+    insufficient = {
+        "status": "insufficient_calibration",
+        "separable": False,
+        "limit": None,
+        "curve": {},
+    }
+    n = cfg["n"]
+    if not all(p.ids and calibration_support(p.axis(name), n) for p in (fit, val)):
+        return insufficient
     signal = fit_signal(model, layer, spec.v, fit, name, cfg, head)
+    if signal is None:
+        return insufficient
     separable, score, p = False, 0.0, 1.0
     norm = signal.norm()
-    if norm > 0 and val.ids:
-        unit = signal / norm
+    if norm > 0 or (head is not None and name in CONTENT):
+        unit = signal / norm if norm > 0 else signal
         x, src = project(model, layer, val, unit[:, None], cfg, head)
-        separable, score, p = validate_signal(val.axis(name, src), x, cfg["n"], seed)
+        axis = val.axis(name, src)
+        if (
+            head is not None
+            and name in CONTENT
+            and (src is None or not calibration_support(axis, n))
+        ):
+            return insufficient
+        separable, score, p = validate_signal(axis, x, n, seed)
     result = {
         "status": "missed" if separable else "not_separable",
         "separable": separable,
@@ -517,8 +632,8 @@ def empirical_plant(
     }
     if not separable:
         return result
-    ref, cutoff, _ = eligible_nulls(refs)
-    if not len(ref) or cutoff is None:
+    ref, cutoff, _ = eligible_nulls(refs, minimum=20)
+    if cutoff is None:
         return result
     rng = torch.Generator(device=spec.v.device).manual_seed(seed + 999)
     trials = []
@@ -542,7 +657,7 @@ def empirical_plant(
             mixed.append((moved, src))
         a, b = axis_scores(samples, mixed, name, cfg["n"])
         selected = bh(pvalues(a, ref), eligible=a.eligible)
-        good = selected & b.eligible & (b.value > cutoff)
+        good = selected & b.eligible & (b.test_value > cutoff)
         hits[fraction] += int(good[j] | good[j + spec.v.size(1)])
     result.update(recovery(hits, 20))
     if result["limit"] is not None:
@@ -550,12 +665,17 @@ def empirical_plant(
     return result
 
 
-def estimator_plant(samples, refs, name, k, n, seed):
+def estimator_plant(
+    samples, sources, name, k, n, seed, *, ref_draws, actual_refs, repeats=100
+):
     """Gaussian positive control on the observed tokens and sources, without forwards."""
-    trials = 200
+    # Twenty eligible columns per half also bound the minimum p by 1/21.
+    _, actual_cutoff, _ = eligible_nulls(actual_refs, minimum=20)
+    if actual_cutoff is None:
+        return {"limit": None, "curve": {}}
     rng = torch.Generator().manual_seed(int(digest([seed, name, "estimator"])[:15], 16))
     axes, signals = [], []
-    for sample, src in zip(samples, refs, strict=True):
+    for sample, src in zip(samples, sources, strict=True):
         axis = sample.axis(name, src)
         signal = contrast(axis).sign()
         if axis.source is not None:
@@ -566,26 +686,35 @@ def estimator_plant(samples, refs, name, k, n, seed):
         axes.append(axis)
         signals.append(signal[:, None])
 
-    def gaussian(axis):
+    def gaussian(axis, draws):
         # Bound temporary projections and retain only the signed scores.
         width = max(1, (1 << 20) // (len(axis.label) * k))
-        values, eligible = [], []
-        for start in range(0, trials, width):
-            count = min(width, trials - start)
+        values, eligible, stats = [], [], []
+        for start in range(0, draws, width):
+            count = min(width, draws - start)
             x = torch.randn(len(axis.label), count * k, generator=rng)
             scores = axis.score(x, n)
             values.append(scores.value.view(2, count, k))
             eligible.append(scores.eligible.view(2, count, k))
-        return Scores(torch.cat(values, 1), torch.cat(eligible, 1), None, None)
+            if scores.stat is not None:
+                stats.append(scores.stat.view(2, count, k))
+        return Scores(
+            torch.cat(values, 1),
+            torch.cat(eligible, 1),
+            None,
+            None,
+            stat=torch.cat(stats, 1) if stats else None,
+        )
 
-    ref, cutoff, _ = eligible_nulls([tuple(map(gaussian, axes))])
-    if not len(ref) or cutoff is None:
+    refs = tuple(gaussian(axis, ref_draws) for axis in axes)
+    ref, cutoff, _ = eligible_nulls([refs], minimum=20)
+    if cutoff is None:
         return {"limit": None, "curve": {}}
     # Reuse independent D1 background columns across strengths. D2 replication
     # depends only on the two signs of the planted column.
-    background = gaussian(axes[0])
+    background = gaussian(axes[0], repeats)
     p = pvalues(background, ref)
-    noise = [torch.randn(len(a.label), trials, generator=rng) for a in axes]
+    noise = [torch.randn(len(a.label), repeats, generator=rng) for a in axes]
     shifts = [4 * x.std(0) * s for x, s in zip(noise, signals, strict=True)]
     hits = {}
     for strength in STRENGTHS:
@@ -593,8 +722,8 @@ def estimator_plant(samples, refs, name, k, n, seed):
             axis.score(x + strength * shift, n)
             for axis, x, shift in zip(axes, noise, shifts, strict=True)
         )
-        p[:, :, 0] = pvalues(a, ref).view(2, trials)
-        background.eligible[:, :, 0] = a.eligible.view(2, trials)
+        p[:, :, 0] = pvalues(a, ref).view(2, repeats)
+        background.eligible[:, :, 0] = a.eligible.view(2, repeats)
         selected = torch.stack(
             [
                 bh(prob.flatten(), eligible=ok.flatten()).view(2, k)[:, 0]
@@ -604,51 +733,57 @@ def estimator_plant(samples, refs, name, k, n, seed):
             ],
             1,
         )
-        good = selected & (b.eligible & (b.value > cutoff)).view(2, trials)
+        good = selected & (b.eligible & (b.test_value > cutoff)).view(2, repeats)
         hits[strength] = int(good.any(0).sum())
-    return recovery(hits, trials)
+    return recovery(hits, repeats)
 
 
-def sanity(model, panels, cfg, save, head=None, *, spectra=None):
+def sanity_layer(model, index, panels, cfg, save, head=None, *, spectrum_fn=None):
+    """Compute one independent layer only on a cache miss."""
+
+    def check():
+        layer = layers(model)[index]
+        report, gates = measure(
+            model,
+            index,
+            panels,
+            cfg,
+            sanity=True,
+            save=save,
+            head=head,
+            plants=not (index == 0 and layer.parallel and head is None),
+            spectra=[spectrum_fn(index)] if spectrum_fn else None,
+        )
+        result = {
+            k: {
+                "metrics": g.metrics.tolist(),
+                "null": g.null.tolist(),
+                "eligibility": g.eligibility,
+                "decided": g.decided,
+                "plant": report[k].get("plant"),
+                "estimator_plant": report[k].get("estimator_plant"),
+                **{s: report[k][s] for s in SPLITS[:2]},
+            }
+            for k, g in gates.items()
+        }
+        result.update({k: r for k, r in report.items() if "layer0_interaction" in r})
+        return result
+
+    return save(f"layer-{index}", check)
+
+
+def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
     by_axis = defaultdict(list)
     maximum = None
     interactions = {}
-    missing, undecided, plants, eligibility = set(), set(), {}, {}
-    estimators = {}
+    missing, undecided, eligibility = set(), set(), {}
+    plants, estimators = {}, {}
     blocks = layers(model)
     plant_layer = cfg.get("plant_layer", min(1, len(blocks) - 1))
     for index, layer in enumerate(blocks):
-
-        def check(index=index):
-            report, gates = measure(
-                model,
-                index,
-                panels,
-                cfg,
-                sanity=True,
-                save=save,
-                head=head,
-                plants=index == plant_layer,
-                spectra=[spectra[index]] if spectra else None,
-            )
-            result = {
-                k: {
-                    "metrics": g.metrics.tolist(),
-                    "null": g.null.tolist(),
-                    "eligibility": g.eligibility,
-                    "decided": g.decided,
-                    "plant": report[k].get("plant"),
-                    "estimator_plant": report[k].get("estimator_plant"),
-                    **{s: report[k][s] for s in SPLITS[:2]},
-                }
-                for k, g in gates.items()
-            }
-            result.update(
-                {k: r for k, r in report.items() if "layer0_interaction" in r}
-            )
-            return result
-
-        result = save(f"layer-{index}", check)
+        result = sanity_layer(
+            model, index, panels, cfg, save, head, spectrum_fn=spectrum_fn
+        )
         if not result:
             return {
                 "passed": False,
@@ -664,8 +799,8 @@ def sanity(model, panels, cfg, save, head=None, *, spectra=None):
                         maximum = max(maximum or 0.0, check["max_abs"])
                 continue
             if r["plant"] is not None:
-                plants[name] = r["plant"]
-                estimators[name] = r["estimator_plant"]
+                plants.setdefault(str(index), {})[name] = r["plant"]
+                estimators.setdefault(str(index), {})[name] = r["estimator_plant"]
             if name in CONTENT:
                 for split in SPLITS[:2]:
                     if max(r[split]["coverage"]) < 0.5:
@@ -691,12 +826,10 @@ def sanity(model, panels, cfg, save, head=None, *, spectra=None):
     raw = step_zero(by_axis, cfg["seed"], raw=True)
     adjusted = step_zero(by_axis, cfg["seed"])
     global_adjusted = holm(raw)
-    limits = {
-        name: plants.get(name, {}).get("limit")
-        for name in cfg["axes"]
-        if plant_layer or name not in interactions
-    }
-    estimator_limits = {name: estimators.get(name, {}).get("limit") for name in limits}
+    summary = plants.get(str(plant_layer), {})
+    controls = estimators.get(str(plant_layer), {})
+    limits = {name: row["limit"] for name, row in summary.items()}
+    estimator_limits = {name: row["limit"] for name, row in controls.items()}
     return {
         "head": head,
         "p": raw,
@@ -708,17 +841,25 @@ def sanity(model, panels, cfg, save, head=None, *, spectra=None):
         "missing_coverage": sorted(missing),
         "undecided": sorted(undecided),
         "null_eligibility": eligibility,
-        "planted": plants,
+        "planted_by_layer": plants,
+        "planted": summary,
         "detection_limit": limits,
-        "estimator_planted": estimators,
+        "estimator_planted_by_layer": estimators,
+        "estimator_planted": controls,
         "estimator_limit": estimator_limits,
         "passed": min(global_adjusted.values(), default=1.0) > 0.01
         and not missing
         and not undecided
         and (maximum is None or maximum <= 1e-6)
-        and all(v is not None for v in estimator_limits.values())
         and all(
-            p.get("limit") is not None for p in plants.values() if p.get("separable")
+            p["limit"] is not None
+            for layer_controls in estimators.values()
+            for p in layer_controls.values()
+        )
+        and not any(
+            p.get("status") == "insufficient_calibration"
+            for layer_plants in plants.values()
+            for p in layer_plants.values()
         ),
     }
 
@@ -782,7 +923,8 @@ def track(parent, current, index, panels, cfg, head, save=None):
         row["shapley_weights"], row["shapley_input"] = shapley(row["cross"])
         row["detection_resolved"] = row["plant"]["limit"] is not None
         gains = (row["gain"], row["cross"][0][1])
-        row["learned"] = gains[0] - gains[1] if None not in gains else None
+        row["weight_gain_delta"] = gains[0] - gains[1] if None not in gains else None
+        row["learned"] = row["weight_gain_delta"] if row["detection_resolved"] else None
     return {"axes": b, "overlap": overlap(prev, curr)}
 
 

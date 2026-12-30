@@ -38,6 +38,11 @@ class Scores:
     raw: torch.Tensor | None
     coverage: torch.Tensor | None
     rare_source: torch.Tensor | None = None
+    stat: torch.Tensor | None = None
+
+    @property
+    def test_value(self):
+        return self.value if self.stat is None else self.stat
 
 
 @dataclass
@@ -54,22 +59,30 @@ class Axis:
     def paired(cls, items, device="cpu"):
         return cls(torch.tensor([1, -1, -1, 1], device=device).repeat(items))
 
-    def content_contrasts(self):
-        """Last-token and optional source-adjusted contrasts on the kept rows."""
+    def content_strata(self):
+        """Return kept labels, token strata, pooled OV pairs and pre-pooling rarity."""
         label, tokens, source = self.label, self.tokens, self.source
         if self.keep is not None:
             label, tokens = label[self.keep], tokens[self.keep]
             if source is not None:
                 source = source[self.keep]
+        if source is None:
+            return label, tokens, None, None
+        pair = torch.stack((tokens, source), 1)
+        _, ix, counts = torch.unique(
+            pair, dim=0, return_counts=True, return_inverse=True
+        )
+        rare = (counts[ix] < self.minimum) | (source < 0)
+        pair[rare, 0] = -1
+        return label, tokens, pair, rare
+
+    def content_contrasts(self, strata=None):
+        """Last-token and optional source-adjusted contrasts on the kept rows."""
+        label, tokens, pair, _ = strata or self.content_strata()
         yield kappa(label, tokens, self.minimum)
-        if source is not None:
-            pair = torch.stack((tokens, source), 1)
-            _, ix, counts = torch.unique(
-                pair, dim=0, return_counts=True, return_inverse=True
-            )
-            pair[counts[ix] < self.minimum, 0] = -1
+        if pair is not None:
             contrast, usable = kappa(label, pair, self.minimum)
-            usable &= source >= 0
+            usable &= pair[:, 1] >= 0
             yield contrast * usable, usable
 
     def score(self, projection, n):
@@ -96,42 +109,49 @@ class Axis:
             zeros = torch.zeros(
                 2 * projection.size(1), device=projection.device, dtype=torch.double
             )
-            rare = 1.0 - zeros if self.source is not None else None
-            return Scores(zeros, zeros.bool(), zeros, zeros, rare)
+            rare = zeros if self.source is not None else None
+            stat = zeros if self.tokens is None else None
+            return Scores(zeros, zeros.bool(), zeros, zeros, rare, stat)
         signed = torch.cat([projection, -projection], 1)
         weights, enough = top_weights(signed, n)
         raw = weights.T @ (label > 0).double() / n
         if self.tokens is None:
             a, b, c, d = signed.reshape(-1, 4, signed.size(1)).unbind(1)
-            interaction = ((a - b) - (c - d)) * 0.25
+            raw_int = ((a - b) - (c - d)) * 0.25
             # Suppress cancellation roundoff in a purely additive design.
             tol = torch.finfo(signed.dtype).eps * (
                 a.abs() + b.abs() + c.abs() + d.abs()
             )
-            interaction = interaction.masked_fill(interaction.abs() <= tol, 0)
-            rms = interaction.double().square().mean(0).sqrt()
-            interaction = interaction / rms.masked_fill(rms == 0, 1)
-            effect = interaction.repeat_interleave(4, dim=0)
-            rank = (effect * self.label[:, None]).masked_fill(signed <= 0, 0)
-            weights, enough = top_weights(rank, n)
-            w = weights.view(-1, 4, signed.size(1))
-            enough = (
-                enough
-                & ((w[:, 0] - w[:, 1]).sum(0) > 0)
-                & ((w[:, 0] - w[:, 2]).sum(0) > 0)
+            raw_int = raw_int.masked_fill(raw_int.abs() <= tol, 0).double()
+            rms = raw_int.square().mean(0).sqrt()
+            norm_int = raw_int / rms.masked_fill(rms == 0, 1)
+            rank = (norm_int.repeat_interleave(4, dim=0) * label[:, None]).masked_fill(
+                signed <= 0, 0
             )
-            value = (weights.T @ self.label.double() / n) * enough
-            return Scores(value, enough, raw, enough.double())
+            weights, enough = top_weights(rank, n)
+            # Test the original cells before interaction ranking can mask a tie.
+            iw = weights.view(-1, 4, signed.size(1)).sum(1)
+            margin = (iw * tol.double()).sum(0)
+            act_ok = (iw * (a - b).double()).sum(0) > margin
+            role_ok = (iw * (a - c).double()).sum(0) > margin
+            enough = enough & act_ok & role_ok
+            value = (weights.T @ label.double() / n) * enough
+            # The binary contrast can saturate for many Haar columns. Test
+            # interaction magnitudes on the same selected mass instead.
+            stat = (iw * raw_int).sum(0) / n * enough
+            return Scores(value, enough, raw, enough.double(), stat=stat)
         values = []
         coverage = []
-        for contrast, usable in self.content_contrasts():
+        strata = self.content_strata()
+        for contrast, usable in self.content_contrasts(strata):
             coverage.append(weights.T @ usable.double() / n)
             value = weights.T @ contrast / n
             # Cancellation of exact token ties can leave a few summation ulps.
             values.append(torch.where(value.abs() < 1e-14, 0.0, value))
         covered = coverage[0]
         eligible = enough & (covered >= 0.5 - 1e-14)
-        rare = 1.0 - coverage[1] if len(coverage) > 1 else None
+        is_rare = strata[3]
+        rare = weights.T @ is_rare.double() / n if is_rare is not None else None
         return Scores(
             torch.stack(values).amin(0) * eligible, eligible, raw, covered, rare
         )
@@ -139,7 +159,9 @@ class Axis:
 
 def pvalues(sample, reference):
     ref = reference.flatten().sort().values
-    p = (1 + len(ref) - torch.searchsorted(ref, sample.value)).double() / (1 + len(ref))
+    p = (1 + len(ref) - torch.searchsorted(ref, sample.test_value)).double() / (
+        1 + len(ref)
+    )
     return torch.where(sample.eligible, p, 1.0)
 
 
@@ -196,23 +218,27 @@ class Calibration:
         }
 
 
-def eligible_nulls(pairs):
-    """Return only eligible reference columns, and report both denominators."""
+def eligible_nulls(pairs, *, minimum=1):
+    """Withhold the cutoff if either half lacks eligible reference columns."""
     pools, rates = [], {}
     for label, split in zip(
         ("discovery", "replication"), zip(*pairs, strict=True), strict=True
     ):
-        values = torch.cat([s.value[s.eligible] for s in split])
+        values = torch.cat([s.test_value[s.eligible] for s in split])
         pools.append(values)
         rates[label] = len(values) / sum(s.value.numel() for s in split)
-    return pools[0], pools[1].quantile(0.95) if len(pools[1]) else None, rates
+    supported = all(len(pool) >= minimum for pool in pools)
+    return pools[0], pools[1].quantile(0.95) if supported else None, rates
 
 
 def calibrate(observed, reference, evaluation):
     """Each argument consists of (D1, D2) scores, never pool eval into ref."""
-    ref1, cutoff, rates = eligible_nulls(reference)
+    total_ref = sum(s.value.numel() for s, _ in reference)
+    # Only micro-tests may have fewer than 20 columns in the entire design.
+    minimum = 1 if total_ref < 20 else 20
+    ref1, cutoff, rates = eligible_nulls(reference, minimum=minimum)
     _, _, ev_rates = eligible_nulls(evaluation)
-    decided = bool(len(ref1) and cutoff is not None)
+    decided = cutoff is not None and (total_ref < 20 or 1 / (1 + len(ref1)) <= 0.05)
 
     def measure(pair):
         a, b = pair
@@ -220,7 +246,9 @@ def calibrate(observed, reference, evaluation):
         selected = (
             bh(p, eligible=a.eligible) if decided else torch.zeros_like(a.eligible)
         )
-        replicated = selected & b.eligible & (b.value > cutoff) if decided else selected
+        replicated = (
+            selected & b.eligible & (b.test_value > cutoff) if decided else selected
+        )
         values = torch.stack(
             (
                 (b.value * selected).mean(),
@@ -262,15 +290,20 @@ def step_zero(by_axis, seed=0, draws=10000, *, raw=False):
     for name, results in sorted(by_axis.items()):
         values = torch.stack([r.metrics for r in results]).cpu().mean(0)
         pools = torch.stack([r.null for r in results]).cpu()
-        rng = torch.Generator().manual_seed(seed)
-        idx = torch.randint(pools.size(1), (draws, len(results)), generator=rng)
-        samples = pools[torch.arange(len(results)), idx].mean(1)
+        if len(results) == 1:
+            samples = pools[0]
+        else:
+            rng = torch.Generator().manual_seed(seed)
+            idx = torch.randint(pools.size(1), (draws, len(results)), generator=rng)
+            samples = pools[torch.arange(len(results)), idx].mean(1)
         center = pools.mean((0, 1))
         for j, key in enumerate(("gain", "share", "uniform", "eligible")):
             observed, dist = values[j] - center[j], samples[:, j] - center[j]
             if j != 2:
                 observed, dist = observed.abs(), dist.abs()
-            tests[f"{name}/{key}"] = (1 + int((dist >= observed).sum())) / (1 + draws)
+            tests[f"{name}/{key}"] = (1 + int((dist >= observed).sum())) / (
+                1 + len(samples)
+            )
     if raw:
         return tests
     return {
@@ -323,8 +356,8 @@ def detection(
 ):
     rng = torch.Generator(device=v.device).manual_seed(seed)
     refs = [score_basis(stiefel(*v.shape, rng), halves, n) for _ in range(ref)]
-    ref1, cutoff, _ = eligible_nulls(refs)
-    if not len(ref1) or cutoff is None:
+    ref1, cutoff, _ = eligible_nulls(refs, minimum=20)
+    if cutoff is None:
         return {}, None
     curve = {}
     for strength in strengths:
@@ -333,7 +366,7 @@ def detection(
             j = r % v.shape[1]
             a, b = score_basis(plant(v, j, signal, strength, rng), halves, n)
             selected = bh(pvalues(a, ref1), eligible=a.eligible)
-            replicated = selected & b.eligible & (b.value > cutoff)
+            replicated = selected & b.eligible & (b.test_value > cutoff)
             hits += int(replicated[j] | replicated[j + v.shape[1]])
         curve[strength] = hits / repeats
     return curve, min((s for s, h in curve.items() if h >= 0.8), default=None)

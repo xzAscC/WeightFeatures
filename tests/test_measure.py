@@ -90,6 +90,14 @@ def test_ov_rare_source_is_a_diagnostic_and_still_controls_confounding():
     # A source that perfectly predicts the label has no within-source contrast.
     confounded = Axis(label, tokens, label).score(x, 6)
     assert confounded.eligible[0] and confounded.value[0] <= 0
+    assert confounded.rare_source[0] == 0
+    # Each (token, source) occurs only four times. Pooling by source makes
+    # every row usable without changing its original rarity.
+    source = torch.arange(24) // 4 % 3
+    pooled = Axis(label, tokens, source).score(x, 6)
+    assert pooled.value[0] == 0.5 and pooled.rare_source[0] == 1
+    missing = Axis(label, tokens, torch.full_like(source, -1)).score(x, 6)
+    assert missing.value[0] == 0 and missing.rare_source[0] == 1
 
 
 def test_binary_behavior_and_mentions_only_exchangeability():
@@ -98,15 +106,56 @@ def test_binary_behavior_and_mentions_only_exchangeability():
     reference = [(null, null)]
     _, cutoff, _ = eligible_nulls(reference)
     perfect = axis.score(axis.label.float()[:, None], 50)
-    assert perfect.value[0] == 1.0 > cutoff
+    assert perfect.value[0] == 1.0 and perfect.stat[0] > cutoff
     # Vary the interaction magnitude without changing the binary contrast.
     scale = torch.linspace(0.5, 3, 128).repeat_interleave(4)
     assert axis.score((axis.label * scale)[:, None], 50).value[0] == 1.0
     mention = axis.score(torch.tensor([0.0, 0, 0, 1]).repeat(128, 1).view(-1, 1), 50)
     assert not mention.eligible.any() and not mention.value.any()
+    for quad in ([1.0, 1, 1, 2], [2.0, 1, 2, 2]):
+        biased = axis.score(torch.tensor(quad).repeat(128).view(-1, 1), 50)
+        assert (
+            not biased.eligible.any()
+            and not biased.value.any()
+            and not biased.stat.any()
+        )
     a, b = (perfect, perfect), (mention, mention)
     first, second = calibrate(a, reference, [b]), calibrate(b, reference, [a])
     assert first.replicated[0] and first.gain == -second.gain == 0.5
+
+
+def test_shared_behavior_direction_beats_saturated_binary_null():
+    from weight_features.experiments import matched_pool, pack, unpack
+
+    d, j, n = 512, 128, 50
+    axis = Axis.paired(j)
+    mean = torch.randn(d)
+    aligned = mean[:, None] / mean.norm()
+    haar = torch.nn.functional.normalize(torch.randn(d, 512), dim=0)
+    halves = [
+        (mean + 0.2 * torch.randn(j, d)).repeat_interleave(4, 0) * axis.label[:, None]
+        for _ in range(2)
+    ]
+
+    def measure(scale):
+        ref = tuple(axis.score(scale * z @ haar, n) for z in halves)
+        assert all((s.value[s.eligible] == 1).double().mean() > 0.05 for s in ref)
+        cached = unpack(json.loads(json.dumps(pack(ref))))
+        background = matched_pool([cached], 1)
+        for score, subset in zip(ref, background[0], strict=True):
+            torch.testing.assert_close(subset.stat, score.stat[[0, 512]])
+        obs = tuple(axis.score(scale * z @ aligned, n) for z in halves)
+        pool, _, _ = eligible_nulls([cached])
+        ratio = obs[0].stat[0] / pool.square().mean().sqrt()
+        assert 0.6 * d**0.5 < ratio < 1.4 * d**0.5
+        result = calibrate(obs, [cached], background)
+        assert result.p[0] == pytest.approx(1 / (1 + len(pool)))
+        assert result.replicated[0] and result.metrics[0] == 0.5
+        return result.metrics[0], obs[0].stat[0]
+
+    phi, stat = measure(1.0)
+    scaled_phi, scaled_stat = measure(7.5)
+    assert scaled_phi == phi and scaled_stat == pytest.approx(7.5 * stat)
 
 
 def test_conditional_bh_sparse_and_empty_eligibility():
@@ -200,7 +249,7 @@ def test_calibration_split_and_token_ridge(monkeypatch):
     assert fit.templates.tolist() == [1, 1] and val.templates.tolist() == [8, 8]
     assert fit.ids == cal.ids[4:8] + cal.ids[12:]
     cal.templates.zero_()
-    assert exp.split_calibration(cal)[0].ids == cal.ids[:8]
+    assert all(not p.ids for p in exp.split_calibration(cal))
 
     # The second token is one-sided. Its mean contaminates only coordinate 0.
     domains = torch.tensor([0, 2] * 3 + [0, 0, 1])
@@ -217,6 +266,78 @@ def test_calibration_split_and_token_ridge(monkeypatch):
     monkeypatch.setattr(exp, "project", project)
     signal = exp.fit_signal(None, None, torch.eye(2), fit, "math", {}, None)
     assert 0 < signal[0] < 0.02 and signal[1] == 3
+
+
+def test_calibration_clusters_join_templates_and_balance_domains():
+    from weight_features.data import Panel
+    from weight_features.experiments import split_calibration
+
+    panel = Panel(
+        [[i] for i in range(32)],
+        templates=torch.arange(8) % 4,
+        clusters=torch.tensor([0, 1, 0, 1, 2, 3, 4, 5]),
+    )
+    fit, val = split_calibration(panel)
+    assert len(fit.ids) == len(val.ids) == 16
+    assert set(fit.templates.tolist()).isdisjoint(val.templates.tolist())
+    assert set(fit.clusters.tolist()).isdisjoint(val.clusters.tolist())
+    panel.clusters[4:6] = 7
+    assert all(not p.ids for p in split_calibration(panel))
+
+    panel = Panel(
+        [[i] for i in range(32)],
+        domains=torch.arange(4).repeat_interleave(8),
+        clusters=torch.arange(16).repeat_interleave(2),
+    )
+    fit, val = split_calibration(panel)
+    assert set(fit.clusters.tolist()).isdisjoint(val.clusters.tolist())
+    assert fit.domains.bincount().tolist() == val.domains.bincount().tolist() == [4] * 4
+
+
+def test_heldout_detector_needs_positive_firing_and_matched_sources():
+    from weight_features.experiments import validate_signal
+
+    axis = Axis.paired(12)
+    negative = axis.label.float()[:, None] - 2
+    for n in (24, 50):
+        assert not validate_signal(axis, negative, n, 7)[0]
+    mention = torch.tensor([1.0, 1, 1, 2]).repeat(12).view(-1, 1)
+    assert not validate_signal(axis, mention, 12, 7)[0]
+    labels, tokens = torch.arange(96) % 2, torch.zeros(96, dtype=torch.long)
+    x = labels.float()[:, None]
+    assert not validate_signal(Axis(labels, tokens, labels), x, 24, 7)[0]
+    axis = Axis(labels, tokens, torch.arange(96) // 12)
+    valid, score, p = validate_signal(axis, x, 24, 7)
+    assert valid and score == 0.5 and p == 1 / 201
+
+
+@pytest.mark.parametrize("confounded", ["fit", "validation"])
+def test_ov_fit_removes_source_means_and_requires_both_halves(monkeypatch, confounded):
+    from weight_features import experiments as exp
+    from weight_features.data import Panel
+
+    domains = torch.tensor([0, 0, 2, 2] * 12)
+    cal = Panel([[i, 1] for i in range(len(domains))], domains)
+    fit, _ = exp.split_calibration(cal)
+    bad = None
+
+    def project(model, layer, sample, basis, cfg, head, *, moments=None):
+        label = (sample.domains == 0).long()
+        side = "fit" if sample.ids[0][0] == 0 else "validation"
+        source = label if bad == side else torch.arange(len(label)) // 12
+        rows = torch.stack((label + 10 * source, label), dim=1).float()
+        if moments:
+            moments(0, rows)
+        return rows @ basis, source
+
+    monkeypatch.setattr(exp, "project", project)
+    signal = exp.fit_signal(None, None, torch.eye(2), fit, "math", {"n": 6}, 0)
+    assert 0 < signal[0] < 0.1 and signal[1] == 6
+    bad = confounded
+    result = exp.empirical_plant(
+        None, None, svd(torch.eye(2)), cal, "math", [], [], [], {"n": 6}, 7, head=0
+    )
+    assert result["status"] == "insufficient_calibration"
 
 
 def test_empirical_plant_requires_heldout_separation(monkeypatch):
@@ -255,11 +376,11 @@ def test_empirical_plant_requires_heldout_separation(monkeypatch):
         )
 
     positive = run()
-    assert positive["separable"] and positive["val_p"] <= 0.05
+    assert positive["separable"] and positive["val_p"] <= 0.01
     assert positive["status"] == "resolved" and positive["curve"]["1.0"] == 1
     validation_sign = -1
     negative = run()
-    assert negative["status"] == "not_separable" and negative["val_score"] == -1
+    assert negative["status"] == "not_separable" and negative["val_score"] == 0
     assert (
         not negative["separable"]
         and negative["limit"] is None
@@ -274,14 +395,25 @@ def test_estimator_plant_needs_positive_support_in_both_ov_strata():
     panels = fixture({"axes": ["math"], "seed": 7})
     samples = [panels["content", s] for s in ("discovery", "replication")]
     common = torch.zeros(192, dtype=torch.long)
+    refs = [
+        tuple(p.axis("math", common).score(torch.randn(192, 120), 24) for p in samples)
+    ]
 
-    def run(src):
-        return estimator_plant(samples, [common, src], "math", 3, 24, 11)
+    def run(src, draws=40):
+        return estimator_plant(
+            samples, [common, src], "math", 3, 24, 11, ref_draws=draws, actual_refs=refs
+        )
 
     result = run(common)
     assert result == run(common) and result["limit"] is not None
     assert result["curve"]["1.0"] >= 0.8 and result["curve"]["0.0"] < 0.05
     assert run(torch.arange(192)) == {"limit": None, "curve": {}}
+    assert run(common, draws=1)["limit"] is None
+    for score in refs[0]:
+        before = score.eligible.clone()
+        score.eligible[19:] = False
+        assert run(common)["limit"] is None
+        score.eligible.copy_(before)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -461,6 +593,24 @@ def test_eligible_null_pool_cutoff_and_empty_decision():
     result = calibrate(observed, ref, empty)
     assert result.decided and result.selected
     assert result.eligibility["evaluation"]["discovery"] == 0
+    for a, b in [(19, 20), (20, 19), (1, 1)]:
+        sparse = [(scores([0.0] * 40, a), scores([0.0] * 40, b))]
+        result = calibrate(observed, sparse, ref)
+        assert (
+            not result.decided and result.gain is None and not result.replicated.any()
+        )
+
+
+def test_step_zero_single_layer_has_exact_evaluation_resolution():
+    from weight_features.selectivity import Calibration
+
+    observed = torch.tensor([0.0, 0.0, 0.4, 0.5], dtype=torch.double)
+    null = observed.repeat(200, 1)
+    null[:, 2] = torch.linspace(0.1, 0.3, 200)
+    result = Calibration(observed, null, None, None, None)
+    for draws in (3, 10000):
+        p = step_zero({"risk": [result]}, draws=draws, raw=True)
+        assert p["risk/uniform"] == 1 / 201
 
 
 def test_step_zero_holm_is_local_and_plant_preserves_existing_signal():
@@ -660,7 +810,7 @@ def test_zero_rank_and_rank_matched_track(monkeypatch):
         "seed": 3,
         "n": 8,
         "batch": 128,
-        "ref": 5,
+        "ref": 40,
         "eval": 5,
         "pool_block": 3,
     }
@@ -715,7 +865,8 @@ def test_masked_energies_neurons_and_detection(monkeypatch):
 
     before = measure()
     assert before["shapley_weights"] == 0 and before["shapley_input"] == 0
-    assert before["learned"] == 0 and not before["detection_resolved"]
+    assert before["weight_gain_delta"] == 0
+    assert before["learned"] is None and not before["detection_resolved"]
     for s in ("discovery", "replication"):
         panel = panels["content", s]
         for i in torch.where(panel.domains == 1)[0]:

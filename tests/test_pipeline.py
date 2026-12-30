@@ -36,6 +36,7 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
     assert report["planted"]["math"]["status"] == "resolved"
     assert report["planted"]["risk"]["status"] == "not_separable"
     assert report["detection_limit"]["risk"] is None
+    assert report["planted_by_layer"] == {"1": report["planted"]}
     previous = path.stat().st_mtime_ns
     main(["sanity", *flags])
     assert path.stat().st_mtime_ns == previous
@@ -64,6 +65,8 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
             assert set(m["replication"]) >= {"coverage", "raw", "contextual"}
             assert len(m["cross"]) == 2 and len(m["cross"][0]) == 2
             assert m["learned"] == pytest.approx(m["cross"][1][1] - m["cross"][0][1])
+            assert m["learned"] == m["weight_gain_delta"]
+            assert "stat" in obj["result"]["axes"]["risk"]["discovery"]
         elif cmd == "shift":
             assert obj["result"]["max_error"] < 1e-6
         elif cmd == "intervene":
@@ -326,9 +329,29 @@ def test_fingerprints_use_panel_lock_and_head(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline, "resolve_inputs", lambda *args: ({}, None, None, None)
     )
-    monkeypatch.setattr(pipeline, "execute", lambda *args: {"passed": True})
+    monkeypatch.setattr(
+        pipeline,
+        "execute",
+        lambda *args: {
+            "passed": True,
+            "initial_step": 40000,
+            "step_zero_certified": False,
+        },
+    )
     flags = ["--config", str(config), "--output", str(tmp_path)]
     main(["sanity", *flags])
+    key = Path(json.loads(capsys.readouterr().out)["path"]).parent.name
+    for cmd in ("track", "shift", "intervene"):
+        main([cmd, *flags])
+        saved = json.loads(capsys.readouterr().out)
+        result = saved["result"]
+        assert result["calibration_gate"] == {
+            "fingerprint": key,
+            "step_zero_certified": False,
+            "initial_step": 40000,
+        }
+        output = Path(saved["path"])
+        assert shard(output, cmd, output.parent.name, None) == result
     with pytest.raises(ValueError, match="pass sanity"):
         main(["track", "--head", "0", *flags])
     main(["sanity", "--head", "0", *flags])
@@ -504,11 +527,13 @@ def test_no_coverage_nonparallel_and_ov_plant():
     assert not report["passed"] and report["layer0_identity"] is None
     assert "math/discovery" in report["missing_coverage"]
     assert report["detection_limit"]["math"] is None
-    cfg.update(axes=["if"], layer=1)
+    cfg.update(axes=["if"], layer=1, ref=80)
     model = tiny_model("initial", "cpu")
     report = experiments.sanity(model, fixture(cfg), cfg, lambda key, fn: fn(), head=0)
     assert report["head"] == 0 and report["layer0_identity"] is None
     assert len(report["null_eligibility"]["if"]) == 2
+    assert set(report["planted_by_layer"]) == {"0", "1"}
+    assert report["planted_by_layer"]["1"] == report["planted"]
     assert len(report["estimator_planted"]["if"]["curve"]) == 5
     row = experiments.track(model, model, 1, fixture(cfg), cfg, 0)["axes"]["if"]
     assert row["update"] == {"rank": 0, "status": "no update"}
@@ -548,14 +573,95 @@ def test_sanity_global_holm_and_separable_miss(monkeypatch):
 
     report = run()
     assert report["passed"] and report["global_holm"]["math/gain"] == 0.016
-    plant["separable"] = True
+    plant.update(separable=True, status="missed")
+    assert run()["passed"]
+    plant.update(separable=False, status="insufficient_calibration")
     assert not run()["passed"]
-    plant["limit"] = 1.0
+    plant.update(separable=True, status="resolved", limit=1.0)
     estimator["limit"] = None
     assert not run()["passed"]
     estimator["limit"] = 0.5
     p["math/gain"] = 0.005
     assert not run()["passed"]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("precompute", [(1,), (1, 0)])
+def test_sanity_layer_shards_skip_cached_rotations_and_forwards(
+    tmp_path, monkeypatch, capsys, precompute
+):
+    from weight_features import experiments
+    from weight_features.models import Layer
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(initial_step=40000, axes=["risk"])
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    flags = ["sanity", "--config", str(config), "--output", str(tmp_path)]
+    rotations, forwards = [], []
+    rotate, measure = Layer.rotated_write, experiments.measure
+
+    def rotated(layer, head, seed):
+        rotations.append(seed)
+        return rotate(layer, head, seed)
+
+    def measured(model, index, *args, **kwargs):
+        forwards.append(index)
+        return measure(model, index, *args, **kwargs)
+
+    monkeypatch.setattr(Layer, "rotated_write", rotated)
+    monkeypatch.setattr(experiments, "measure", measured)
+    for invalid in ("-1", "2"):
+        with pytest.raises(ValueError, match="layer out of range"):
+            main([*flags, "--layer", invalid])
+    for index in precompute:
+        for _ in range(2):
+            main([*flags, "--layer", str(index)])
+            output = json.loads(capsys.readouterr().out)
+            assert output["result"] == {"partial": True, "layer": index, "head": None}
+            path = Path(output["path"])
+            assert path.is_file() and path.name == f"layer-{index}.json"
+            assert not list(tmp_path.rglob("sanity.json"))
+    assert forwards == list(precompute) and len(rotations) == len(precompute)
+    main(flags)
+    output = json.loads(capsys.readouterr().out)
+    assert output["result"]["passed"]
+    assert Path(output["path"]) == path.parents[2] / "sanity.json"
+    assert forwards == [1, 0] and len(set(rotations)) == len(rotations) == 2
+
+
+def test_too_few_real_reference_draws_cannot_certify_step_zero(tmp_path, capsys):
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(axes=["risk"], ref=1)
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(SystemExit) as exc:
+        main(["sanity", "--config", str(config), "--output", str(tmp_path)])
+    assert exc.value.code == 2
+    report = json.loads(capsys.readouterr().out)["result"]
+    assert report["initial_step"] == 0 and not report["step_zero_certified"]
+    assert not report["passed"] and report["estimator_limit"]["risk"] is None
+
+
+@torch.no_grad()
+def test_insufficient_calibration_fails_sanity_with_valid_discovery():
+    from weight_features import experiments
+    from weight_features.data import Panel
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(axes=["math"])
+    panels = fixture(cfg)
+    panels["content", "calibration"] = Panel([[i] for i in range(4)], torch.arange(4))
+    report = experiments.sanity(
+        tiny_model("initial", "cpu"), panels, cfg, lambda key, fn: fn()
+    )
+    assert not report["passed"] and not report["missing_coverage"]
+    assert report["planted"]["math"] == {
+        "status": "insufficient_calibration",
+        "separable": False,
+        "limit": None,
+        "curve": {},
+    }
 
 
 @torch.no_grad()
@@ -569,21 +675,20 @@ def test_synthetic_rotation_gate_without_step_zero(tmp_path, monkeypatch, capsys
     cfg.update(initial_step=40000, axes=["math", "risk"])
     config = tmp_path / "synthetic.yaml"
     config.write_text(yaml.safe_dump(cfg))
-    original = pipeline.experiments.sanity
+    original = pipeline.experiments.measure
     seen = []
 
-    def verify(model, *args, spectra, **kwargs):
+    def verify(model, index, *args, spectra, **kwargs):
         native = tiny_model("initial", "cpu")
-        for i, layer in enumerate(layers(native)):
-            seed = int(digest([cfg["seed"], "synthetic_null", i])[:15], 16)
-            w = layer.W_down
-            q = stiefel(w.size(1), w.size(1), torch.Generator().manual_seed(seed))
-            torch.testing.assert_close(spectra[i].matrix, svd(w @ q).matrix)
-            assert torch.equal(layers(model)[i].W_down, w)
-            seen.append(i)
-        return original(model, *args, spectra=spectra, **kwargs)
+        seed = int(digest([cfg["seed"], "synthetic_null", index])[:15], 16)
+        w = layers(native)[index].W_down
+        q = stiefel(w.size(1), w.size(1), torch.Generator().manual_seed(seed))
+        torch.testing.assert_close(spectra[0].matrix, svd(w @ q).matrix)
+        assert torch.equal(layers(model)[index].W_down, w)
+        seen.append(index)
+        return original(model, index, *args, spectra=spectra, **kwargs)
 
-    monkeypatch.setattr(pipeline.experiments, "sanity", verify)
+    monkeypatch.setattr(pipeline.experiments, "measure", verify)
     main(["sanity", "--config", str(config), "--output", str(tmp_path)])
     report = json.loads(capsys.readouterr().out)["result"]
     assert seen == [0, 1] and report["passed"]
@@ -700,7 +805,7 @@ def test_missing_half_fails_closed():
 
     cfg = yaml.safe_load(CONFIG.read_text())
     panels = fixture(cfg)
-    panels["risk", "replication"].templates[0] = 1
+    panels["risk", "replication"].templates[0] = 16
     m = tiny_model("target", "cpu")
     component, status = causal.component(
         m, 1, svd(layers(m)[1].W_down), panels, "risk", cfg
@@ -738,7 +843,12 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda args, cfg, *a: {"passed": True, "target": cfg["target"]["revision"]},
+        lambda args, cfg, *a: {
+            "passed": True,
+            "target": cfg["target"]["revision"],
+            "step_zero_certified": True,
+            "initial_step": 0,
+        },
     )
 
     def run(cmd, rev, *extra):
@@ -758,8 +868,13 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
         )
         return json.loads(capsys.readouterr().out)["path"]
 
-    shared = run("sanity", "b" * 40, "--layer", "0")
-    assert run("sanity", "c" * 40, "--stage", "sentiment", "--layer", "5") == shared
+    first = Path(run("sanity", "b" * 40, "--layer", "0"))
+    second = Path(run("sanity", "c" * 40, "--stage", "sentiment", "--layer", "5"))
+    assert first.parent == second.parent and first != second
+    with pytest.raises(ValueError, match="pass sanity"):
+        run("track", "b" * 40)
+    shared = run("sanity", "b" * 40)
+    assert Path(shared).parent == first.parents[2]
     assert run("track", "b" * 40) != run("track", "c" * 40)
     for command in ("track", "shift", "intervene"):
         run(command, "c" * 40, "--stage", "toxicity", "--layer", "3")

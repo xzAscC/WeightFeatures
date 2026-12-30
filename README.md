@@ -61,7 +61,13 @@ SFT parent identifies the third mid-training ingredient.
 `pythia-2.8b.yaml` uses the deduplicated initialization and final release.
 The earliest public SmolLM3 pretraining revision is step 40,000.
 `smollm3-3b.yaml` identifies that checkpoint, the base and the released
-model. Sanity reports the missing step zero and blocks calibrated runs.
+model. Sanity uses a fixed random rotation of each measured write at
+step 40,000. Passing this diagnostic permits exploratory runs only.
+Real-data `track`, `shift` and `intervene` results record the gate fingerprint,
+`initial_step` and `step_zero_certified` under `calibration_gate`. Certification
+requires a passing run at actual step zero. For gated MLPs, scaling write
+columns by up-projection row norms makes rotation invariance at initialization
+approximate, so verify calibration empirically before interpreting gains.
 
 Load only local safetensors. For CrystalCoder, supply a reviewed local
 `factory` to `load_checkpoint` and converted safetensors. The loader never
@@ -82,7 +88,10 @@ directly, follow the same input schema.
 - Behavioral records instead include a split-specific `template`, four
   plain-text `prompts` in 1-act, 0-act, 1-mention, 0-mention order and
   four zero-based token `positions` after the relevant cues. Keep at least
-  two items per template for split-half contrasts. Only use the prompt
+  two items per template for split-half contrasts. The builder assigns
+  calibration clusters to two disjoint act/mention wrapper pairs. Rebuild
+  older manifests to record the `wrapper` field and keep each wrapper,
+  template and claim cluster entirely within one half. Only use the prompt
   column of the risk source. Never supply harmful completions.
 - `stage-training.jsonl`, `benchmarks.jsonl` and `gate.jsonl` contain `text` or `prompts`
   for 13-token exclusion. Include document and cluster IDs when available.
@@ -97,23 +106,36 @@ directly, follow the same input schema.
   `tokens`, `learned`, `score` and an array of `other_losses` per checkpoint.
   Chains with fewer than 30 points remain descriptive.
 
-`prepare-data` emits counts and hashes without publishing text. `sanity`
-checks layer-averaged step-zero calibration, the parallel layer-zero identity
-where applicable and recovery of a calibration-derived direction for each
-applicable axis at the requested layer. For parallel layer-zero MLPs, behavioral
-axes check the raw four-cell interaction on matched read tokens and skip
-statistical calibration. A missing applicable detection limit blocks the real run.
-Use the same `--layer` and optional OV `--head` for `sanity` and `track`.
-Tracking repeats the recovery check on the trained model. Cross-evaluation
+`prepare-data` emits counts and hashes without publishing text. Run
+`sanity --layer i` to save one layer under the shared calibration key.
+Run `sanity` without `--layer` to reuse those shards, compute any missing
+layers and write `sanity.json`. Only the assembled gate can unlock real
+runs. Match the optional OV `--head` between `sanity` and `track`.
+
+Sanity checks layer-averaged calibration and the parallel layer-zero
+identity where applicable. Parallel layer-zero MLPs check behavioral
+interactions on matched read tokens and skip behavioral calibration.
+Every applicable layer reports empirical recovery in `planted_by_layer`.
+`planted` and `detection_limit` summarize layer 1 when available, otherwise
+layer 0. Insufficient calibration data, fewer than 20 eligible reference
+columns in either half or a failed Gaussian positive control block the gate.
+An empirical miss or lack of held-out separation leaves detection unresolved.
+
+Behavioral discovery and replication test the unnormalized interaction
+statistic (`stat`). Phi uses the binary label contrast on selected rows.
+Tracking repeats the empirical recovery check on the trained model. Cross-evaluation
 rows index old and new weights, columns index old and new inputs.
 The global content ledger covers all four domains. Axis energy, null
 energy and neuron selection use the axis population. If trained recovery
-fails, `detection_resolved` is false and `learned` is null.
+fails, `detection_resolved` is false and `learned` is null. The difference
+between current and parent gains on current inputs remains available as
+`weight_gain_delta` when both gains are defined.
 
 For pretraining trajectories, pass immutable `--parent-revision` and
 `--target-revision` SHAs to `sanity` and `track`. Omit `--stage` for
-Pythia pretraining. One initial calibration serves all pairs with the
-same tokenizer, stage check, inputs, layer, head and analysis settings.
+Pythia pretraining. One initial calibration serves all layers, stages and
+pairs with the same initialization, tokenizer, inputs, head and analysis
+settings. Downstream runs verify each configured stage parent separately.
 Each pair has its own fingerprint. `shapley_weights` and `shapley_input`
 average the two orders of changing the weights and inputs.
 

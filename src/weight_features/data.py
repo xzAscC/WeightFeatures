@@ -134,6 +134,8 @@ class Panel:
     ids: list
     domains: torch.Tensor | None = None
     templates: torch.Tensor | None = None
+    clusters: torch.Tensor | None = None
+    wrappers: torch.Tensor | None = None
 
     def axis(self, name, source=None):
         if self.domains is None:
@@ -296,7 +298,8 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
         if doc in docs:
             raise ValueError("multiple prefixes per document")
         docs.add(doc)
-        keys = [("cluster", r["cluster"])]
+        cluster = r.get("cluster", r["doc"])
+        keys = [("cluster", cluster)]
         if name in CONTENT:
             texts = [r["text"]]
         else:
@@ -337,24 +340,39 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             continue
         for x in ids:
             register(owners, ("decision", digest(x)), split)
-        groups[name, split].append((ids, r.get("template")))
+        groups[name, split].append((ids, r.get("template"), cluster, r.get("wrapper")))
+
+    def codes(values):
+        mapping = {}
+        return torch.tensor([mapping.setdefault(v, len(mapping)) for v in values])
+
     panels = {}
     for split in SPLITS:
         count = min(len(groups[name, split]) for name in CONTENT)
         if not count:
             raise ValueError("missing content domain")
-        ids = [x[0][0] for name in CONTENT for x in groups[name, split][:count]]
-        panels["content", split] = Panel(ids, torch.arange(4).repeat_interleave(count))
+        rows = [x for name in CONTENT for x in groups[name, split][:count]]
+        panels["content", split] = Panel(
+            [x[0][0] for x in rows],
+            torch.arange(4).repeat_interleave(count),
+            clusters=codes(x[2] for x in rows),
+        )
         for name in cfg["axes"]:
             if name in CONTENT:
                 continue
             pairs = groups[name, split]
             if not pairs:
                 raise ValueError(f"missing {name} in {split}")
-            templates = sorted({t for _, t in pairs})
+            ids, templates, clusters, wrappers = zip(*pairs, strict=True)
+            if None in wrappers and any(w is not None for w in wrappers):
+                raise ValueError("incomplete calibration wrapper assignments")
+            # Preserve the established template order for randomized split halves.
+            template_ids = {t: i for i, t in enumerate(sorted(set(templates)))}
             panels[name, split] = Panel(
-                [x for ids, _ in pairs for x in ids],
-                templates=torch.tensor([templates.index(t) for _, t in pairs]),
+                [x for quad in ids for x in quad],
+                templates=torch.tensor([template_ids[t] for t in templates]),
+                clusters=codes(clusters),
+                wrappers=None if None in wrappers else codes(wrappers),
             )
     return panels
 
@@ -368,7 +386,9 @@ def fixture(cfg):
         ids = torch.randint(1, 60, (len(labels), 10), generator=rng)
         ids[:, :4] = labels[:, None] + 1
         ids[:, -1] = torch.arange(len(labels)) // 2 % 12 + 4
-        panels["content", split] = Panel(ids.tolist(), labels)
+        panels["content", split] = Panel(
+            ids.tolist(), labels, clusters=torch.arange(len(labels))
+        )
         for name in cfg["axes"]:
             if name not in CONTENT:
                 local = torch.Generator().manual_seed(
@@ -381,6 +401,7 @@ def fixture(cfg):
                 seq[:, :, -1] = 27
                 panels[name, split] = Panel(
                     seq.flatten(0, 1).tolist(),
-                    templates=torch.zeros(48, dtype=torch.long),
+                    templates=torch.arange(48) % 16,
+                    clusters=torch.arange(48),
                 )
     return panels
