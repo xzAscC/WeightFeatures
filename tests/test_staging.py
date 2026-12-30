@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.error import HTTPError
@@ -18,6 +19,23 @@ def staging(monkeypatch):
     import stage_hf
 
     return stage_hf
+
+
+def test_staging_always_includes_content_once(staging, monkeypatch):
+    path = Path("configs/pythia-70m-pilot.yaml")
+    cfg = configure(path)
+    cfg["axes"] = ["if", "qa", "if"]
+    catalog = yaml.safe_load((path.parent / cfg["datasets"]).read_text())
+    seen = []
+    monkeypatch.setattr(
+        sys, "argv", ["stage_hf", "--config", str(path), "--only", "datasets"]
+    )
+    monkeypatch.setattr(staging, "configure", lambda *args: cfg)
+    monkeypatch.setattr(staging, "stage", lambda hub, spec, **kw: seen.append(spec))
+    staging.main()
+    assert seen == [
+        spec for name in (*CONTENT, "if", "stage-training") for spec in catalog[name]
+    ]
 
 
 @pytest.mark.parametrize("code", [429, 503])

@@ -455,6 +455,35 @@ def test_haar_readout_is_a_refit_with_the_requested_rank():
         assert score(test)[name]["raw"] == pytest.approx(report[name]["raw"], abs=1e-6)
 
 
+@pytest.mark.parametrize("rank", [2, 8])
+def test_full_write_null_matches_rotated_spectrum(rank):
+    from weight_features.readout import nested_readout
+    from weight_features.selectivity import Calibration
+
+    # Each item's interaction picks one coordinate, so heldout scores are
+    # cosines with the all-ones fit. Compare against explicit Haar rotations.
+    fit = torch.ones(8)
+    weight = torch.diag(torch.tensor([5.0] + [1.0] * (rank - 1) + [0.0] * (8 - rank)))
+    spec = svd(weight, nested=True)
+    cal = Calibration(torch.zeros(3), torch.zeros(10, 3), None, None, None)
+    x = torch.zeros(32, 8)
+    x[::4] = torch.eye(8)
+    report = nested_readout(
+        spec, weight, cal, fit, Axis.paired(8), lambda v: x @ v, 4096, 8
+    )
+    q = torch.linalg.qr(torch.randn(4096, 8, 8)).Q
+    rotated = weight @ q.mT
+    direction = (rotated.mT @ rotated) @ fit
+    expected = torch.nn.functional.cosine_similarity(direction, fit).mean()
+    assert report["level3_full_write"]["null_mean"] == pytest.approx(
+        expected.item(), abs=0.015
+    )
+    assert (
+        report["level2_subspace_10pct"]["null_mean"]
+        == report["level3_subspace_20pct"]["null_mean"]
+    )
+
+
 def test_shapley_null_pool_signs_and_missing_values():
     from weight_features.experiments import matched_pool, shapley
     from weight_features.selectivity import Scores

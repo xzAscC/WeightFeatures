@@ -13,6 +13,7 @@ class Spectrum:
     gap: float
     rank: int | None = None
     v20: torch.Tensor | None = None
+    full_s: torch.Tensor | None = None
 
     @property
     def matrix(self):
@@ -32,7 +33,13 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
     v20 = vh[:k20].T.contiguous() if nested else None
     gap = (s[k - 1] - (s[k] if k < len(s) else 0)) if k else s.new_zeros(())
     return Spectrum(
-        u[:, :k].clone(), s[:k].clone(), vh[:k].T.contiguous(), gap.item(), rank, v20
+        u[:, :k].clone(),
+        s[:k].clone(),
+        vh[:k].T.contiguous(),
+        gap.item(),
+        rank,
+        v20,
+        s if nested else None,
     )
 
 

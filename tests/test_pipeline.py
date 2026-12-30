@@ -437,6 +437,57 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
 
 
 @torch.no_grad()
+def test_parallel_layer_zero_same_token_behavior(monkeypatch):
+    from weight_features import experiments
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(axes=["if"])
+    model = tiny_model("initial", "cpu")
+    panels = fixture(cfg)
+    for split in SPLITS:
+        for i, row in enumerate(panels["if", split].ids):
+            # Keep the sparse positive control in context, before the ':' token.
+            if i < 12 * 4:
+                row[-7:] = [row[-1]] * 7
+            row.append(27)
+
+    def run():
+        return experiments.sanity(model, panels, cfg, lambda key, fn: fn())
+
+    report = run()
+    assert report["passed"] and not report["undecided"]
+    assert report["layer0_identity"] == 0
+    assert report["layer0_interactions"]["if"] == {
+        split: {"matched": 48, "max_abs": 0.0} for split in SPLITS[:2]
+    }
+    assert len(report["null_eligibility"]["if"]) == 1
+    assert report["detection_limit"]["if"] is not None
+    assert len(report["planted"]["if"]["curve"]) == 5
+    cfg["layer"] = 0
+    structural = run()
+    assert structural["passed"] and "if" not in structural["detection_limit"]
+    row = experiments.track(model, model, 0, panels, cfg, None)["axes"]["if"]
+    assert row["gain"] is None and row["learned"] is None
+
+    project = experiments.project
+
+    def perturb(model, layer, *args, **kwargs):
+        x, src = project(model, layer, *args, **kwargs)
+        if layer.block is model.gpt_neox.layers[0]:
+            x[0, 0] += 0.01
+        return x, src
+
+    monkeypatch.setattr(experiments, "project", perturb)
+    failed = run()
+    assert not failed["passed"] and failed["layer0_identity"] > 1e-6
+    for split in SPLITS[:2]:
+        panels["if", split].ids[0][-1] = 28
+    mixed = run()
+    assert mixed["passed"]
+    assert mixed["layer0_interactions"]["if"]["discovery"]["matched"] == 47
+
+
+@torch.no_grad()
 def test_no_coverage_nonparallel_and_ov_plant():
     from weight_features import experiments
     from weight_features.data import Panel
@@ -455,6 +506,7 @@ def test_no_coverage_nonparallel_and_ov_plant():
     model = tiny_model("initial", "cpu")
     report = experiments.sanity(model, fixture(cfg), cfg, lambda key, fn: fn(), head=0)
     assert report["head"] == 0 and report["layer0_identity"] is None
+    assert len(report["null_eligibility"]["if"]) == 2
     assert len(report["planted"]["if"]["curve"]) == 5
     row = experiments.track(model, model, 1, fixture(cfg), cfg, 0)["axes"]["if"]
     assert row["update"] == {"rank": 0, "status": "no update"}

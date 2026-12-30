@@ -165,6 +165,18 @@ def energy(sample, name, y):
     return (y if keep is None else y[keep]).square().mean(0)
 
 
+def layer0_interaction(panel, x):
+    """Check matched read tokens before RMS normalization or top-N selection."""
+    tokens = torch.tensor([row[-1] for row in panel.ids]).view(-1, 4)
+    matched = (tokens == tokens[:, :1]).all(1)
+    a, b, c, d = x.view(-1, 4, x.size(1))[matched].unbind(1)
+    raw = (a - b) - (c - d)
+    return {
+        "matched": len(raw),
+        "max_abs": raw.abs().max().item() if len(raw) else None,
+    }
+
+
 def measure(
     model,
     index,
@@ -205,6 +217,22 @@ def measure(
     report = {}
     gates = {}
     for population, names, samples in groups(cfg, panels):
+        if not index and layer.parallel and head is None and population != "content":
+            # This MLP only sees the current token. There is no contextual
+            # interaction to calibrate, even when the panel varies read tokens.
+            identity = {
+                split: layer0_interaction(
+                    sample, project(model, layer, sample, spec.v, cfg)[0]
+                )
+                for split, sample in zip(SPLITS[:2], samples, strict=True)
+            }
+            report[population] = {
+                "status": "parallel layer-zero MLP",
+                "layer0_interaction": identity,
+                "gain": None,
+                "plant": {"limit": None, "curve": {}},
+            }
+            continue
         moments = (
             Discovery(samples[0], names, spec.v, readout=readout)
             if not sanity
@@ -431,6 +459,7 @@ def empirical_plant(
 def sanity(model, panels, cfg, save, head=None):
     by_axis = defaultdict(list)
     maximum = None
+    interactions = {}
     missing, undecided, plants, eligibility = set(), set(), {}, {}
     for index, layer in enumerate(layers(model)):
 
@@ -445,7 +474,7 @@ def sanity(model, panels, cfg, save, head=None):
                 head=head,
                 plants=index == cfg["layer"],
             )
-            return {
+            result = {
                 k: {
                     "metrics": g.metrics.tolist(),
                     "null": g.null.tolist(),
@@ -456,6 +485,10 @@ def sanity(model, panels, cfg, save, head=None):
                 }
                 for k, g in gates.items()
             }
+            result.update(
+                {k: r for k, r in report.items() if "layer0_interaction" in r}
+            )
+            return result
 
         result = save(f"layer-{index}", check)
         if not result:
@@ -466,6 +499,12 @@ def sanity(model, panels, cfg, save, head=None):
                 "head": head,
             }
         for name, r in result.items():
+            if "layer0_interaction" in r:
+                interactions[name] = r["layer0_interaction"]
+                for check in interactions[name].values():
+                    if check["matched"]:
+                        maximum = max(maximum or 0.0, check["max_abs"])
+                continue
             if name in CONTENT:
                 for split in SPLITS[:2]:
                     if max(r[split]["coverage"]) < 0.5:
@@ -490,20 +529,25 @@ def sanity(model, panels, cfg, save, head=None):
             )
     raw = step_zero(by_axis, cfg["seed"], raw=True)
     adjusted = step_zero(by_axis, cfg["seed"])
-    limits = {name: plants.get(name, {}).get("limit") for name in cfg["axes"]}
+    limits = {
+        name: plants.get(name, {}).get("limit")
+        for name in cfg["axes"]
+        if cfg["layer"] or name not in interactions
+    }
     return {
         "head": head,
         "p": raw,
         "holm": adjusted,
         "global_holm": holm(raw),
         "layer0_identity": maximum,
+        "layer0_interactions": interactions,
         "layer_zero_max": maximum,
         "missing_coverage": sorted(missing),
         "undecided": sorted(undecided),
         "null_eligibility": eligibility,
         "planted": plants,
         "detection_limit": limits,
-        "passed": min(adjusted.values()) > 0.01
+        "passed": min(adjusted.values(), default=1.0) > 0.01
         and not missing
         and not undecided
         and (maximum is None or maximum <= 1e-6)
@@ -551,6 +595,11 @@ def track(parent, current, index, panels, cfg, head, save=None):
         readout=True,
     )
     for name, row in b.items():
+        if "layer0_interaction" in row:
+            for result in (row, a[name]):
+                for check in result["layer0_interaction"].values():
+                    if check["matched"] and check["max_abs"] > 1e-6:
+                        raise ValueError("parallel layer-zero check failed")
         if index == 0 and head is None and new.parallel and name in CONTENT:
             for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2] if s in r):
                 if (

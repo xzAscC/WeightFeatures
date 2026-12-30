@@ -17,7 +17,13 @@ from huggingface_hub.constants import HF_HUB_CACHE
 from huggingface_hub.file_download import repo_folder_name
 from huggingface_hub.utils import filter_repo_objects, validate_repo_id
 
-from weight_features.data import RISK_SOURCE, source_files, stage_dir, validate_revision
+from weight_features.data import (
+    CONTENT,
+    RISK_SOURCE,
+    source_files,
+    stage_dir,
+    validate_revision,
+)
 from weight_features.models import TOKENIZER_FILES, WEIGHT_FILES
 from weight_features.pipeline import atomic, checkpoint_keys, configure
 
@@ -203,7 +209,7 @@ def main():
                 )
     if args.only in ("all", "datasets"):
         catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
-        for name in [*cfg["axes"], "stage-training"]:
+        for name in dict.fromkeys([*CONTENT, *cfg["axes"], "stage-training"]):
             for spec in catalog[name]:
                 stage(hub, spec, shards=args.shards, dry_run=args.dry_run)
 

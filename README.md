@@ -100,7 +100,9 @@ directly, follow the same input schema.
 `prepare-data` emits counts and hashes without publishing text. `sanity`
 checks layer-averaged step-zero calibration, the parallel layer-zero identity
 where applicable and recovery of a calibration-derived direction for each
-axis at the requested layer. A missing detection limit blocks the real run.
+applicable axis at the requested layer. For parallel layer-zero MLPs, behavioral
+axes check the raw four-cell interaction on matched read tokens and skip
+statistical calibration. A missing applicable detection limit blocks the real run.
 Use the same `--layer` and optional OV `--head` for `sanity` and `track`.
 Tracking repeats the recovery check on the trained model. Cross-evaluation
 rows index old and new weights, columns index old and new inputs.
@@ -121,8 +123,9 @@ probes. Each linear probe fits the discovery sum of feature vectors
 weighted by the within-token label contrast or four-cell interaction.
 Replication scores are within-token correlations or the mean interaction
 divided by its RMS. Gains subtract mean replication scores from fresh
-fits in Haar subspaces of the same rank. Only the unprojected input
-probe has no random baseline.
+fits in Haar subspaces of the same rank. The full-write baseline preserves
+the singular values and randomizes the right singular vectors. Only the
+unprojected input probe has no random baseline.
 
 `shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
