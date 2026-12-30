@@ -1,0 +1,40 @@
+src/weight_features/spectral.py
+  s_1b76bca37d4b3e::t_8cbef7ffd11d28 16,36-42
+README.md
+  s_1b76bca37d4b3e::t_d6abc8458b9447 103-105,126-128
+scripts/stage_hf.py
+  s_1b76bca37d4b3e::t_8cbef7ffd11d28 20-26,212
+tests/test_measure.py
+  s_1b76bca37d4b3e::t_d6abc8458b9447 458-470,474,476-477,485-486
+  s_1b76bca37d4b3e::t_9e2316e5abb879 475
+  s_1b76bca37d4b3e::t_0f244a7936ed6e 471-473,478-484
+src/weight_features/experiments.py
+  s_1b76bca37d4b3e::t_9e61452122aeca 168-173,178-179,220-223,227-235,462,477,491,502-507,532-536,543,550,598-602
+  s_1b76bca37d4b3e::t_0f244a7936ed6e 174-177,224-226,488-490
+src/weight_features/readout.py
+  s_1b76bca37d4b3e::t_8cbef7ffd11d28 64-65,67-69,73,76-83,111,114,116-118,126
+tests/test_pipeline.py
+  s_1b76bca37d4b3e::t_d6abc8458b9447 440-465,471-482,488-489,509
+  s_1b76bca37d4b3e::t_9e2316e5abb879 466-470,483-487
+  s_1b76bca37d4b3e::t_a7d9f92c3963e2 439
+tests/test_staging.py
+  s_1b76bca37d4b3e::t_0f244a7936ed6e 30-32
+  s_1b76bca37d4b3e::t_d6abc8458b9447 4,24-29,33-38
+  s_1b76bca37d4b3e::t_00ef1d361cbdb4 39-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f51e345ab3c05d727499181265b47f1be8e7305a",
+  "prompts": {},
+  "sessions": {
+    "s_1b76bca37d4b3e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c573-cf0d-71a0-a73d-03f2bd2a46c4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
