@@ -1,0 +1,125 @@
+"""One causal forward per batch. Consume writes at hook time, never serialize z."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+
+import torch
+
+
+def read_position(ids, tokenizer, *, decision=None, seed=0):
+    if decision is not None:
+        if not 0 <= decision < len(ids):
+            raise IndexError(decision)
+        return decision
+    special = set(tokenizer.all_special_ids)
+    good = []
+    for i, t in enumerate(ids):
+        if t in special:
+            continue
+        text = tokenizer.decode([t])
+        if text.strip() and "\n" not in text and "\r" not in text:
+            good.append(i)
+    if not good:
+        raise ValueError("no content position")
+    return good[
+        torch.randint(
+            len(good), (), generator=torch.Generator().manual_seed(seed)
+        ).item()
+    ]
+
+
+def ngrams(ids, n=13):
+    return {tuple(ids[i : i + n]) for i in range(len(ids) - n + 1)}
+
+
+def decontaminate(documents, benchmarks, stage_training):
+    blocked = set()
+    for corpus in (benchmarks, stage_training):
+        for ids in corpus:
+            blocked.update(ngrams(ids))
+    for doc in documents:
+        if blocked.isdisjoint(ngrams(doc)):
+            yield doc
+
+
+def head_inputs(h, alpha, ids, positions, bos=None, mask=None):
+    rows = torch.arange(len(ids), device=ids.device)
+    # Native attention has already applied QK normalization, RoPE, causality
+    # and any local window. Never infer the dominant token from OV outputs.
+    a = alpha[rows, :, positions, :].float()
+    z = a @ h.float()
+    valid = a > 0
+    if mask is not None:
+        valid &= mask[:, None, :].bool()
+    if bos is not None:
+        valid &= ids[:, None, :] != bos
+    source = ids.gather(1, a.masked_fill(~valid, -torch.inf).argmax(-1))
+    return z, source.masked_fill(~valid.any(-1), -1)
+
+
+@contextmanager
+def capture(
+    layer, ids, positions, consume, *, bos=None, mask=None, heads=None, mlp=True
+):
+    """consume(kind, head, z, source) is called with batch-major vectors."""
+    handles = []
+    rows = torch.arange(len(ids), device=ids.device)
+
+    def on_mlp(module, args):
+        consume("mlp", None, args[0][rows, positions].float(), None)
+
+    def on_attn(module, args, kwargs, out):
+        h = args[0] if args else kwargs["hidden_states"]
+        if out[-1] is None or out[-1].ndim != 4:
+            raise ValueError(
+                "use eager attention with output_attentions=True and use_cache=False"
+            )
+        z, src = head_inputs(h, out[-1], ids, positions, bos, mask)
+        for p in range(layer.heads) if heads is None else heads:
+            consume("ov", p, z[:, p], src[:, p])
+
+    try:
+        if mlp:
+            handles.append(layer.down.register_forward_pre_hook(on_mlp))
+        if heads is None or len(heads):
+            handles.append(layer.attn.register_forward_hook(on_attn, with_kwargs=True))
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+class ProjectionStream:
+    """Bounded signed candidate lists and group moments in projected space.
+
+    Keep candidate IDs for a second pass over boundary ties, whose population
+    can exceed N. The complete projection stream can be consumed by a scorer.
+    """
+
+    def __init__(self, basis, n, emit=None):
+        self.basis, self.n, self.emit = basis, n, emit
+        self.groups = defaultdict(lambda: [0, 0.0, 0.0])
+        self.top = self.indices = None
+        self.count = 0
+
+    def update(self, z, tokens, domains):
+        x = z.float() @ self.basis
+        if not torch.isfinite(x).all():
+            raise FloatingPointError("nonfinite projection")
+        if self.emit is not None:
+            self.emit(x)
+        scores = torch.cat((x, -x), dim=1)
+        ids = torch.arange(self.count, self.count + len(x), device=x.device)[
+            :, None
+        ].expand_as(scores)
+        self.count += len(x)
+        if self.top is not None:
+            scores = torch.cat((self.top, scores))
+            ids = torch.cat((self.indices, ids))
+        self.top, i = scores.topk(min(self.n, len(scores)), dim=0)
+        self.indices = ids.gather(0, i)
+        for key, row in zip(zip(tokens, domains, strict=True), x.double(), strict=True):
+            g = self.groups[key]
+            g[0] += 1
+            g[1] += row
+            g[2] += row.square()
