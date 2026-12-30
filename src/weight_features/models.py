@@ -39,9 +39,18 @@ TOKENIZER_FILES = [
     "special_tokens_map.json",
     "added_tokens.json",
     "tokenizer.model",
+    "spiece.model",
+    "vocab.txt",
     "vocab.json",
     "merges.txt",
 ]
+VOCABULARIES = (
+    {"tokenizer.json"},
+    {"vocab.txt"},
+    {"tokenizer.model"},
+    {"spiece.model"},
+    {"vocab.json", "merges.txt"},
+)
 WEIGHT_FILES = [
     "config.json",
     "model.safetensors",
@@ -100,11 +109,11 @@ def classifier_files(spec):
     for path in files:
         if not path.is_file():
             raise FileNotFoundError(path)
-    return files + [
-        root / name
-        for name in TOKENIZER_FILES
-        if name != "config.json" and (root / name).is_file()
-    ]
+    names = [name for name in TOKENIZER_FILES if (root / name).is_file()]
+    # Without a vocabulary transformers builds one of only five special tokens.
+    if not any(vocabulary <= set(names) for vocabulary in VOCABULARIES):
+        raise FileNotFoundError(f"no tokenizer vocabulary for {spec['repo']}")
+    return files + [root / name for name in names if name != "config.json"]
 
 
 def load_classifier(spec, device="cpu"):
@@ -138,6 +147,11 @@ def load_classifier(spec, device="cpu"):
             raise ValueError(f"incomplete classifier: {info[field]}")
     if spec["positive_label"] not in model.config.id2label.values():
         raise ValueError(f"classifier has no label {spec['positive_label']}")
+    embeddings = model.get_input_embeddings().num_embeddings
+    if tokenizer.vocab_size <= 16 or len(tokenizer) > embeddings:
+        raise ValueError(
+            f"classifier vocabulary of {len(tokenizer)} does not fit {embeddings}"
+        )
     return pipeline(
         "text-classification", model=model.eval(), tokenizer=tokenizer, device=device
     )

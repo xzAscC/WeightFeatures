@@ -62,9 +62,12 @@ stage-training:
 - path: timaeus/rl-lm-formality-prompts
   revision: d632be0ce3f061f47f6cf1911c227b7198770a95
   split: train
+  all_shards: true
 - path: timaeus/rl-lm-imdb-prompts
   revision: 3cb268ec153498cf19a71fbe953c5e253d780e5a
   split: train
+  all_shards: true
 - path: timaeus/rl-lm-toxicity-prompts
   revision: a8140f5be492dc02432d3a08b6810598c05ab884
   split: train
+  all_shards: true

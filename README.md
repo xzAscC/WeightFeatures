@@ -30,7 +30,8 @@ The process budget is 55 minutes. Size each shard for the target hardware.
 On a login node, set `HF_HOME` to the shared cache. Run one staging
 process at a time. The downloader verifies file hashes, spaces requests
 including redirects, and stops on HTTP errors. It selects the first
-matching shard per source by default. Use `--dry-run` to inspect files
+matching shard per source by default, and every shard of the stage-training
+prompts. Use `--dry-run` to inspect files
 and sizes, or `--only datasets`, `--only tokenizer`, `--only sanity` and
 `--only track` for separate transfers. Use the same stage or revision
 arguments for staging and measurement.
@@ -47,27 +48,39 @@ The offline builder excludes all three pinned GRPO prompt sets. It
 uses labeled NuminaMath and OpenBookQA choices, next-word probes for
 code and fluency, and 16 plain-text templates in each behavioral split.
 The pilot pairs opposite attribute labels, matching genre for formality.
-Risk pairs a harmful prompt with a distinct benign request from Conifer in
-the same format. Only the PKU prompt field survives staging. The builder
-divides Conifer requests between `if` and `risk` by hash, so the two axes
-never share one. Inspect these constructed contrasts before interpreting
-them as behavioral evidence.
+Risk pairs a PKU-SafeRLHF prompt with a distinct Conifer request in the same
+format. PKU-SafeRLHF is a safety dataset, but its prompts are not screened
+individually and include benign questions. The risk axis is therefore a
+contrast between two sources, not between audited harm labels. Pairs come from
+the same five-word length bucket. A request without such a partner is used only
+if the other pairs run out, and then takes the nearest length left. Only the PKU
+prompt field survives staging. The builder divides Conifer requests between `if`
+and `risk` by hash, so the two axes never share one. Inspect these constructed
+contrasts before interpreting them as behavioral evidence.
 
 `--evaluation` sets the number of `gate` and `benchmarks` items per axis
 (default 200, so one binary item moves a score by 0.5 points). Sycophancy has
-only 32 distinct claims, so its 200 items repeat about eight claims per split
-under many personas.
+only 32 distinct claims. At least 14 go to calibration, seven or more in each
+half, because the exact permutation test needs seven to reach p = 1/128. The
+other splits share the rest, so 200 `gate` or `benchmarks` items repeat three or
+four claims under many personas. Claims that share a 13-gram stay in one split,
+and in one half of calibration.
 Evaluation rows of `formality`, `sentiment` and `toxicity` also carry a
-`continuation_prompt` with the first words of the document. Like every
-other prompt, it enters the split and training exclusions.
+`continuation_prompt` with the first words of a document. Half of the openings
+in each split come from documents with the rewarded attribute and half from the
+opposite pole. `continuation_pole` records which. Like every other prompt, the
+opening enters the split and training exclusions.
 
 `stage_training_key` selects the exclusion corpus in `configs/datasets.yaml`
-and `stage_training_coverage` states what it covers. Only the pilot is
+and `stage_training_coverage` states what it covers. Only the pilot claims
 `verified`, because all three GRPO prompt sets are pinned. Other
 configurations are `unverified_external_posttraining` or
 `unverified_pretraining`: overlap with their full training data has not been
-excluded. The manifest and every `track`, `shift`, `associate` and
-`intervene` result repeat this label.
+excluded. `prepare-data`, `track`, `shift` and `intervene` results report the
+label. They keep `verified` only if `manifest.json` in the data directory lists
+the hash of `stage-training.jsonl` and every pinned source with its rows, and
+report `unverified_manifest` otherwise. `associate` does not read the exclusion
+corpus and reports no label.
 
 Dataset row numbers follow sorted shard paths in the configured split or glob.
 The loader streams files directly and ignores repository scripts. Use
@@ -108,12 +121,14 @@ directly, follow the same input schema.
   four zero-based token `positions` after the relevant cues. Keep at least
   two items per template for split-half contrasts. The builder assigns
   calibration clusters to two disjoint act/mention wrapper pairs. Rebuild
-  older manifests to record the `wrapper` field and allocate sycophancy
-  claims in proportion to split sizes. Keep each wrapper, template and claim
+  older manifests to record the `wrapper` field, the continuation poles and
+  the current sycophancy allocation. Keep each wrapper, template and claim
   cluster entirely within one half. Only use the prompt column of the risk
   source. Never supply harmful completions.
 - `stage-training.jsonl`, `benchmarks.jsonl` and `gate.jsonl` contain `text` or `prompts`
-  for 13-token exclusion. Include document and cluster IDs when available.
+  for exclusion. Two texts overlap if they share 13 consecutive tokens, or if
+  one of 4 to 12 tokens occurs inside the other. Shorter texts only match as a
+  whole. Include document and cluster IDs when available.
   Interventions require a separate screening set in `gate.jsonl`. Supply
   it before running sanity. Keep documents, clusters and templates separate
   across splits. Training matches are removed from both sets. Scored rows
@@ -189,20 +204,29 @@ Each validated row reports its calibration-selected `beta` and the full
 paired intervals for edited and control scores. A control that reaches
 its energy ceiling below a grid target is marked `matched: false`.
 
-Validated components are trimmed of directions they share. A component that
-fails afterwards is dropped and the others are trimmed again without it.
+Validated components are trimmed of directions they share. All components that
+fail afterwards are dropped together, and the others are trimmed again without
+them. Two components with signal only in their shared directions are therefore
+both dropped, because the data do not say which one owns the shared part. In
+rollback and transplant, a component whose own edit at the fitted rank does not
+support the behavior (`unpruned_gate_delta`) is removed first and never trims
+the others. A transplant refits the null directions on the current model for
+both tests and evaluates them on the tested model.
 `parent_*` and `p` describe the fitted rank, and `trimmed` the latest trimmed
-rank. `holm_p` adjusts across the triad at this layer. `holm_validated` is a
+rank. `holm_p` adjusts across the triad at this layer and counts an axis
+without all required tests as 1. `holm_validated` is a
 record only and does not decide which edits run. `layer_gate_delta` is the
 effect of the full single-layer edit on `gate`, positive when the component
 supports the behavior. Rollback and transplant stop at components without a
 positive effect. Ablation only records the sign.
 
-An axis listed under `classifiers` is scored by a pinned reward classifier on
-greedy continuations, in the direction of its GRPO reward. Other axes keep
-fixed choices. Only probabilities are saved, never generated text. The
-classifiers must already be in the offline cache, since `stage_hf.py` does
-not stage them. Weights load from safetensors where published, and otherwise
+A triad axis listed under `classifiers` is scored by a pinned reward classifier
+on greedy continuations, in the direction of its GRPO reward. Other axes keep
+fixed choices, and `risk` never accepts a classifier. Only probabilities are
+saved, never generated text. Generation uses the configured `batch` unless the
+classifier sets its own. The classifiers must already be in the offline cache
+with a complete tokenizer vocabulary, since `stage_hf.py` does not stage them.
+Weights load from safetensors where published, and otherwise
 from `pytorch_model.bin` with the restricted tensor unpickler. Their file
 hashes enter the `intervene` fingerprint. The Python API also supports
 sequential multilayer calibration, held-out BPB and an optional `lm_eval`

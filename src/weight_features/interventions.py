@@ -47,7 +47,10 @@ def group_gate(current, parent, scorer, epsilon=0.03):
         with replace_group(current, parent, group):
             replaced = scorer(current, group)
             result[group] = {key: baseline[key] - replaced[key] for key in baseline}
-    result["eligible"] = {key: value > epsilon for key, value in result["down"].items()}
+    # A drop of exactly epsilon, such as 6 of 200 items, must stay a tie.
+    result["eligible"] = {
+        key: value > epsilon + 1e-12 for key, value in result["down"].items()
+    }
     return result
 
 

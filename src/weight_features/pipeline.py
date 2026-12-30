@@ -120,20 +120,33 @@ def validate_classifiers(cfg):
     """Pin each reward classifier, its label and its orientation explicitly."""
     fields = {"repo", "revision", "positive_label", "negative_reward", "tokens"}
     for name, spec in cfg.get("classifiers", {}).items():
-        if name not in cfg["axes"] or set(spec) != fields:
+        if name == "risk":
+            raise ValueError("risk must use generation-free refusal probes")
+        if name not in cfg["axes"] or set(spec) - {"batch"} != fields:
             raise ValueError(f"invalid classifier for {name}")
         validate_revision(spec)
         if (
             not isinstance(spec["positive_label"], str)
             or not isinstance(spec["negative_reward"], bool)
-            or type(spec["tokens"]) is not int
-            or spec["tokens"] < 1
+            or any(
+                type(spec.get(key, 1)) is not int or spec.get(key, 1) < 1
+                for key in ("tokens", "batch")
+            )
         ):
             raise ValueError(f"invalid classifier for {name}")
 
 
+def active_classifiers(cfg):
+    """Classifiers outside the triad score nothing and need not be cached."""
+    return {
+        name: spec
+        for name, spec in cfg.get("classifiers", {}).items()
+        if name in cfg["triad"]
+    }
+
+
 def stage_training(cfg):
-    """Describe the exclusion corpus. Unstated coverage is never verified."""
+    """Return the configured claim. Unstated coverage is never verified."""
     coverage = cfg.get("stage_training_coverage", COVERAGE[1])
     if coverage not in COVERAGE:
         raise ValueError("unknown stage-training coverage")
@@ -141,6 +154,30 @@ def stage_training(cfg):
         "key": cfg.get("stage_training_key", "stage-training"),
         "coverage": coverage,
     }
+
+
+def check_training(root, cfg, inputs):
+    """Keep "verified" only if the build manifest proves the exclusion corpus."""
+    training = stage_training(cfg)
+    if training["coverage"] != "verified":
+        return training
+    path = root / "manifest.json"
+    manifest = json.loads(path.read_text()) if path.is_file() else {}
+    rows = {
+        (s.get("path"), s.get("revision")): s.get("rows", 0)
+        for s in manifest.get("stage_training", {}).get("sources", ())
+    }
+    recorded = manifest.get("files", {}).get("stage-training.jsonl")
+    if (
+        recorded is None
+        or recorded != inputs.get("stage-training")
+        or not all(
+            rows.get((s["path"], s["revision"]), 0) > 0
+            for s in cfg["catalog"][training["key"]]
+        )
+    ):
+        training["coverage"] = "unverified_manifest"
+    return training
 
 
 def configure(path, stage=None, parent_revision=None, target_revision=None):
@@ -164,10 +201,12 @@ def configure(path, stage=None, parent_revision=None, target_revision=None):
             cfg[key] = {**cfg[key], "revision": rev}
     validate_fixture(cfg)
     validate_classifiers(cfg)
+    coverage = stage_training(cfg)["coverage"]
     if pair and "stages" in cfg and "step0" not in cfg:
         # The staged GRPO prompts say nothing about a pretraining pair.
         cfg["stage_training_coverage"] = "unverified_pretraining"
-    stage_training(cfg)
+    elif stage is not None and coverage != "verified":
+        cfg["stage_training_coverage"] = "unverified_external_posttraining"
     return cfg
 
 
@@ -192,7 +231,7 @@ def preflight(args, cfg):
             if not path.is_file():
                 raise FileNotFoundError(path)
     if args.command == "intervene":
-        for spec in cfg.get("classifiers", {}).values():
+        for spec in active_classifiers(cfg).values():
             classifier_files(spec)
 
 
@@ -254,7 +293,7 @@ def resolve_inputs(args, cfg):
         if args.command == "intervene":
             inputs["classifiers"] = {
                 name: {path.name: file_hash(path) for path in classifier_files(spec)}
-                for name, spec in cfg.get("classifiers", {}).items()
+                for name, spec in active_classifiers(cfg).items()
             }
         tokenizer = AutoTokenizer.from_pretrained(
             snapshot(**cfg["tokenizer"], tokenizer=True),
@@ -347,12 +386,13 @@ def execute(args, cfg, out, key, resolved):
                 name: (
                     load_classifier(spec, device),
                     {
-                        key: spec[key]
-                        for key in ("positive_label", "negative_reward", "tokens")
+                        "positive_label": spec["positive_label"],
+                        "negative_reward": spec["negative_reward"],
+                        "tokens": spec["tokens"],
+                        "batch": spec.get("batch", cfg["batch"]),
                     },
                 )
-                for name, spec in cfg.get("classifiers", {}).items()
-                if name in names
+                for name, spec in active_classifiers(cfg).items()
             }
             score = scorer(items["benchmarks"], tokenizer, names, classifiers)
             gate_score = scorer(items["gate"], tokenizer, names, classifiers)
@@ -437,6 +477,11 @@ def main(argv=None):
         code["uv.lock"] = file_hash(Path(__file__).resolve().parents[2] / "uv.lock")
         resolved = resolve_inputs(args, cfg)
         inputs = resolved[0]
+        training = None
+        if args.command not in ("sanity", "associate") and not cfg.get("fixture"):
+            # The checked label is part of the fingerprint of every result.
+            training = check_training(args.data, cfg, inputs)
+            cfg["stage_training_coverage"] = training["coverage"]
 
         def fingerprint(kind, mode, *, sanity=False):
             config, sources = cfg.copy(), inputs
@@ -476,8 +521,8 @@ def main(argv=None):
 
         def compute():
             result = execute(args, cfg, folder, key, resolved)
-            if args.command != "sanity" and not cfg.get("fixture"):
-                result["stage_training"] = stage_training(cfg)
+            if training is not None:
+                result["stage_training"] = training
             if gate is not None:
                 result["calibration_gate"] = {
                     "fingerprint": gate_key,

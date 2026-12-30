@@ -513,7 +513,7 @@ class Toy(torch.nn.Module):
         return SimpleNamespace(logits=torch.zeros(*x.shape, 8))
 
     def generate(self, x, **opts):
-        return torch.cat([x, x], 1)
+        return SimpleNamespace(sequences=torch.cat([x, x], 1), scores=())
 
 
 class Codec:

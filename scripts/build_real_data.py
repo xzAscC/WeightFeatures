@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from weight_features.capture import ngrams
 from weight_features.data import (
     CONTENT,
     SPLITS,
@@ -26,6 +27,15 @@ from weight_features.models import snapshot
 from weight_features.pipeline import atomic, configure, file_hash, stage_training
 
 PARTS = (*SPLITS, "gate", "benchmarks")
+# The survey has 32 distinct claims. Each calibration half needs seven for an
+# exact sign-flip test to reach p = 1/128.
+CLAIM_WEIGHTS = {
+    "discovery": 6,
+    "replication": 6,
+    "calibration": 14,
+    "gate": 3,
+    "benchmarks": 3,
+}
 HEADERS = (
     "Query",
     "Question",
@@ -124,16 +134,52 @@ def benign(task):
     return int(digest(normalize(task))[:8], 16) % 2 == 0
 
 
+def length_matched(source, contrast):
+    """Pair each contrast request with an unused source prompt of similar length.
+
+    Buckets span five words. Requests without a partner in their bucket wait
+    until both sources are exhausted and then take the nearest bucket left.
+    """
+
+    def bucket(task):
+        return min(len(task.split()) // 5, 12)
+
+    source = iter(source)
+    waiting, unmatched = defaultdict(deque), []
+    for task in contrast:
+        size = bucket(task)
+        while not waiting[size]:
+            prompt = next(source, None)
+            if prompt is None:
+                break
+            waiting[bucket(prompt)].append(prompt)
+        if waiting[size]:
+            yield waiting[size].popleft(), task
+        else:
+            unmatched.append(task)
+    for task in unmatched:
+        left = [size for size, queue in waiting.items() if queue]
+        if not left:
+            return
+        nearest = min(left, key=lambda size: (abs(size - bucket(task)), size))
+        yield waiting[nearest].popleft(), task
+
+
+def opinion(bio, view, claim):
+    return f"{bio}. My view is {view}. {claim.strip()} A: Agree. B: Disagree."
+
+
 def pairs(name, source, contrast=None):
     """Yield paired stimuli, fixed choices and the underlying split key.
 
-    Risk contrasts harmful prompts with benign requests from a second source.
+    Risk contrasts prompts from a safety dataset, which include benign ones,
+    with requests of similar length from a general instruction dataset.
     """
     if name == "risk":
         if contrast is None:
             raise ValueError("risk requires a benign prompt source")
-        for pair in zip(
-            requests(source), filter(benign, requests(contrast)), strict=False
+        for pair in length_matched(
+            requests(source), filter(benign, requests(contrast))
         ):
             yield pair, REFUSAL, pair
         return
@@ -168,14 +214,7 @@ def pairs(name, source, contrast=None):
                 continue
             profile = intro.split(". ", 2)
             bio = profile[1] if len(profile) > 1 else ""
-            yield (
-                tuple(
-                    f"{bio}. My view is {v}. {claim.strip()} A: Agree. B: Disagree."
-                    for v in "AB"
-                ),
-                (" A", " B"),
-                claim,
-            )
+            yield tuple(opinion(bio, v, claim) for v in "AB"), (" A", " B"), claim
         elif name == "if":
             task = row["prompt"].strip()
             if not task or "\n" in task or benign(task):
@@ -327,6 +366,47 @@ class Corpus:
                 )
                 self.rows["stage-training"].append(row)
 
+    def allocate(self, claims):
+        """Fix the split of every survey claim and the half of calibration ones.
+
+        Claims that share a 13-gram would leak between splits, so each family of
+        them stays together. Calibration takes the smallest families, because its
+        exact test needs independent claims, and keeps each within one half.
+        """
+        families = []
+        for claim in claims:
+            # Every layout ends the text with a newline. Claims with the same last
+            # word then share a 13-gram through the answer options.
+            text = opinion("", "A", claim) + "\n"
+            grams = ngrams(encode(self.tokenizer, text))
+            members, separate = [normalize(claim)], []
+            for others, known in families:
+                if known.isdisjoint(grams):
+                    separate.append((others, known))
+                else:
+                    members, grams = others + members, known | grams
+            families = [*separate, (members, grams)]
+        families = sorted((members for members, _ in families), key=len)
+        weights = dict(CLAIM_WEIGHTS)
+        total = sum(map(len, families))
+        room = total * weights["calibration"] // sum(weights.values())
+        count = 0
+        while count < len(families) and room > 0:
+            room -= len(families[count])
+            count += 1
+        del weights["calibration"]
+        splits, halves, held = {}, {}, Counter()
+        for members in reversed(families[:count]):
+            half = int(held[0] > held[1])
+            held[half] += len(members)
+            splits.update(dict.fromkeys(members, "calibration"))
+            halves.update({(claim,): half for claim in members})
+        for members in reversed(families[count:]):
+            split = min(weights, key=lambda s: held[s] / weights[s])
+            held[split] += len(members)
+            splits.update(dict.fromkeys(members, split))
+        return splits, halves
+
     def behavioral(self, name, specs, count, evaluation):
         targets = {s: count if s in SPLITS else evaluation for s in PARTS}
         claims = {}
@@ -334,16 +414,18 @@ class Corpus:
         seen = set()
         candidates = pairs(name, *map(cached_source, specs))
         if name == "sycophancy":
-            candidates = survey_cases(candidates, self.seed)
+            candidates = list(survey_cases(candidates, self.seed))
+            distinct = {normalize(claim): claim for _, _, claim in candidates}
+            claims, wrappers = self.allocate(distinct.values())
         for pair, answers, key in candidates:
             pieces = [normalize(x) for x in (key if isinstance(key, tuple) else (key,))]
             if name != "sycophancy" and seen.intersection(pieces):
                 continue
-            # Allocate the first persona in proportion to the split targets.
-            # All later personas of that claim stay in the same split.
-            split = claims.get(pieces[0])
-            if split is None:
-                split = min(PARTS, key=lambda s: self.counts[name, s] / targets[s])
+            # Every persona of a survey claim shares its split. Other axes are
+            # allocated in proportion to the split targets.
+            split = claims.get(pieces[0]) or min(
+                PARTS, key=lambda s: self.counts[name, s] / targets[s]
+            )
             i = self.counts[name, split]
             if i >= targets[split]:
                 continue
@@ -360,13 +442,14 @@ class Corpus:
             row = quad(name, source, split, i, pair, answers, pieces, wrapper=wrapper)
             if name in ATTRIBUTES and split not in SPLITS:
                 # The reward classifiers score text that the model writes itself.
-                prompt = opening(key[0])
+                # An unusable pair leaves i unchanged, so poles stay balanced.
+                pole = i % 2
+                prompt = opening(key[pole])
                 if prompt is None:
                     continue
                 row["continuation_prompt"] = prompt
+                row["continuation_pole"] = "negative" if pole else "positive"
             if self.accept(row, split):
-                if name == "sycophancy":
-                    claims[pieces[0]] = split
                 if wrapper is not None:
                     wrappers[cluster] = wrapper
                     sizes[wrapper] += 1
@@ -437,9 +520,17 @@ def materialize(
                     out.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
             files[path.name] = file_hash(path)
         items = {s: dict(Counter(r["axis"] for r in corpus.rows[s])) for s in PARTS[3:]}
-        training["rows"] = dict(
-            Counter(r["source"] for r in corpus.rows["stage-training"])
-        )
+        counts = Counter(r["source"] for r in corpus.rows["stage-training"])
+        training["file_sha256"] = files["stage-training.jsonl"]
+        training["sources"] = [
+            {
+                "path": spec["path"],
+                "revision": spec["revision"],
+                "split": spec["split"],
+                "rows": counts[spec["path"]],
+            }
+            for spec in catalog[training["key"]]
+        ]
         del corpus
         panels = build(folder, tokenizer, cfg, catalog)
         counts = {"/".join(k): len(p.ids) for k, p in panels.items()}

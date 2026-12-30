@@ -124,8 +124,14 @@ def continuation_scores(
                 max_new_tokens=tokens,
                 do_sample=False,
                 pad_token_id=pad,
+                output_scores=True,
+                return_dict_in_generate=True,
             )
-            for i, row in zip(part, output[:, size:].tolist(), strict=True):
+            # Greedy decoding would turn NaN logits into an ordinary token.
+            if not all(torch.isfinite(step).all() for step in output.scores):
+                raise FloatingPointError("nonfinite generation logits")
+            rows = output.sequences[:, size:].tolist()
+            for i, row in zip(part, rows, strict=True):
                 texts[i] = tokenizer.decode(row, skip_special_tokens=True)
     result = []
     for labels in classifier(texts, top_k=None, truncation=True, batch_size=batch):

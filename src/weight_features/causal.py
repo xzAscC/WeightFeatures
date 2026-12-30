@@ -79,8 +79,26 @@ def null_blocks(cfg, label, seed, device, compute, save):
         yield from save(f"{label}-{start}", block)
 
 
-def validate_component(model, index, spec, panels, name, cfg, comp, role, save, b=None):
-    """Test the actual retained left basis against refits of the same rank."""
+def validate_component(
+    model,
+    index,
+    spec,
+    panels,
+    name,
+    cfg,
+    comp,
+    role,
+    save,
+    b=None,
+    fit_model=None,
+):
+    """Test the actual retained left basis against refits of the same rank.
+
+    Null directions are refitted on fit_model, which must be the model whose
+    discovery split selected the component, and evaluated on model.
+    """
+    if fit_model is None:
+        fit_model = model
     layer = layers(model)[index]
     samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
     m = comp.q.size(1)
@@ -100,7 +118,19 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     def stiefel_block(rng, count):
         vs = [stiefel(*spec.v.shape, rng) for _ in range(count)]
         null = []
-        for draw in draw_blocks(model, layer, samples, vs, cfg, None):
+        if fit_model is model:
+            draws = draw_blocks(model, layer, samples, vs, cfg, None)
+        else:
+            source = layers(fit_model)[index]
+            draws = (
+                fitted + tested
+                for fitted, tested in zip(
+                    draw_blocks(fit_model, source, samples[:1], vs, cfg, None),
+                    draw_blocks(model, layer, samples[1:], vs, cfg, None),
+                    strict=True,
+                )
+            )
+        for draw in draws:
             a0, b0 = [
                 statistic(p, name, x * scale)
                 for p, (x, _) in zip(samples, draw, strict=True)
@@ -167,6 +197,8 @@ def scorer(rows, tokenizer, names, classifiers=None):
     classifiers maps an axis to its pipeline and continuation_scores options.
     """
     classifiers = classifiers or {}
+    if "risk" in classifiers:
+        raise ValueError("risk must use generation-free refusal probes")
     items = defaultdict(list)
     for row in rows:
         if row["axis"] in names:
@@ -254,8 +286,9 @@ def validate_retained(
         return False
 
     def check(model, role):
+        # The component was fitted on current, so both nulls are as well.
         return validate_component(
-            model, index, spec, panels, name, cfg, comp, role, save
+            model, index, spec, panels, name, cfg, comp, role, save, fit_model=current
         )
 
     record = info
@@ -275,16 +308,18 @@ def validate_retained(
     return validated
 
 
-def adjust_triad(fits):
+def adjust_triad(fits, *, transplant=False):
     """Holm-adjust the fitted-rank tests across every triad axis of one layer.
 
     A transplant needs both the current and parent tests, so its p-value is the
-    larger one. Axes without a test count as one and keep the family size fixed.
-    This is a record of multiplicity and does not change which edits are run.
+    larger one. Axes missing a required test count as one and keep the family
+    size fixed. This is a record of multiplicity and does not change which edits
+    are run.
     """
+    skipped = 1.0 if transplant else 0.0
     adjusted = holm(
         {
-            name: max(info.get("p", 1.0), info.get("parent_p", 0.0))
+            name: max(info.get("p", 1.0), info.get("parent_p", skipped))
             for name, info in fits.items()
         }
     )
@@ -297,8 +332,10 @@ def adjust_triad(fits):
 def prune(comps, keep):
     """Trim shared directions until every remaining component is kept.
 
-    keep(name, trimmed, active) decides each pass. A rejected component leaves
-    the active set, so its span no longer trims the components that remain.
+    keep(name, trimmed, active) decides each pass. All components rejected in a
+    pass leave the active set together, and the rest are trimmed again without
+    them. If two components only have signal in the directions they share, both
+    are dropped. Neither the order nor the rank awards the shared part to one.
     """
     active = dict(comps)
     while active:
@@ -370,7 +407,7 @@ def intervene(
 
     def screen(m, group):
         values = evaluate(gate_score, m, ["gate", "current", group])
-        return {key: values[key].mean().item() for key in columns}
+        return {key: values[key].double().mean().item() for key in columns}
 
     gate = group_gate(current, parent, screen)
     report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
@@ -394,7 +431,7 @@ def intervene(
         ):
             continue
         comps[name] = c
-    adjust_triad(report["fit"])
+    adjust_triad(report["fit"], transplant=transplant)
     frozen, ceilings = {}, {}
     sign = 1 if transplant else -1
 
@@ -427,6 +464,17 @@ def intervene(
         # Update edits must move the gate in the direction the group gate
         # selected. An ablation has no such prior, so its sign is only recorded.
         return mode == "ablate" or info["layer_gate_delta"] > 0
+
+    if mode != "ablate":
+        # A component that moves its own behavior the wrong way at the fitted
+        # rank will not be applied, so it must not trim the others either.
+        for name, c in comps.items():
+            report["fit"][name]["unpruned_gate_delta"] = gate_delta(name, c, [name])
+        comps = {
+            name: c
+            for name, c in comps.items()
+            if report["fit"][name]["unpruned_gate_delta"] > 0
+        }
 
     for name, trimmed in prune(comps, keep).items():
         cal = panels["content" if name in CONTENT else name, "calibration"]

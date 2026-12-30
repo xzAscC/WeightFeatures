@@ -488,7 +488,8 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
         {"text": "other", "cluster": "train"},
         {"text": "short"},
         {"text": "XabcdefghijklmY"},
-        {"text": "abcd", "answers": ["efghijklm", "foil"]},
+        {"text": "ab", "answers": ["cdefghijklm", "foil"]},
+        {"text": "abcd"},
     ]
     write("gate", [*blocked, {"text": "screen", "template": "G"}])
     write(
@@ -496,7 +497,7 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
         [
             *blocked,
             {
-                "text": "abcd",
+                "text": "qrst",
                 "answers": ["123456789", "ABCDEFGHIJKLM"],
                 "template": "B",
             },
@@ -506,7 +507,7 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
     exclusion, _, items = screened(tmp_path, Text())
     assert len(items["gate"]) == 1 and len(items["benchmarks"]) == 2
     assert not exclusion.matches({}, [Text().encode("123456789")])
-    for text in ["zabcd123456789x", "ABCDEFGHIJKLMx", "risk"]:
+    for text in ["zqrst123456789x", "ABCDEFGHIJKLMx", "risk"]:
         assert exclusion.matches({}, [Text().encode(text)])
     assert not exclusion.matches({}, [Text().encode(REFUSAL[0])])
     for row in ({"text": "other", "template": "G"}, {"text": "screen"}):

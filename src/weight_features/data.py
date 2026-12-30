@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -197,6 +198,8 @@ class Exclusions:
         self.clusters = set()
         self.text = set()
         self.blocked = set()
+        self.short = defaultdict(set)
+        self.tokens = bytearray()
 
     def add(self, row, prompts, spans=()):
         if row.get("doc") is not None:
@@ -207,6 +210,9 @@ class Exclusions:
         for ids in prompts:
             self.text.add(digest(ids))
             self.blocked.update(ngrams(ids))
+            self.tokens += array("i", [*ids, -1]).tobytes()
+            if 4 <= len(ids) < 13:
+                self.short[len(ids)].add(tuple(ids))
 
     def matches(self, row, prompts, spans=()):
         sources = self.docs.get(row.get("doc"))
@@ -216,10 +222,28 @@ class Exclusions:
             or row.get("cluster") in self.clusters
             or not self.blocked.isdisjoint(spans)
             or any(
-                digest(ids) in self.text or not self.blocked.isdisjoint(ngrams(ids))
+                digest(ids) in self.text
+                or not self.blocked.isdisjoint(ngrams(ids))
+                or self.overlaps(ids)
                 for ids in prompts
             )
         )
+
+    def overlaps(self, ids):
+        """Find a sequence of 4 to 12 tokens inside another one, either way round.
+
+        Such sequences contain no 13-gram. The builder and screened() meet the
+        same rows in different orders, so the relation has to be symmetric.
+        """
+        if any(not g.isdisjoint(ngrams(ids, k)) for k, g in self.short.items()):
+            return True
+        if not 4 <= len(ids) < 13:
+            return False
+        needle = array("i", ids)
+        at = self.tokens.find(needle.tobytes())
+        while at >= 0 and at % needle.itemsize:
+            at = self.tokens.find(needle.tobytes(), at + 1)
+        return at >= 0
 
 
 def sequences(row, tokenizer):
@@ -239,8 +263,17 @@ def sequences(row, tokenizer):
                 joint.difference_update(standalone)
             spans.update(joint)
     # A classifier reads the model's own text after this prompt, never an answer.
+    texts = list(variants)
     if "continuation_prompt" in row:
-        ids.append(encode(tokenizer, row["continuation_prompt"]))
+        texts.append(row["continuation_prompt"])
+        ids.append(encode(tokenizer, texts[-1]))
+    # BPE merges a preceding space into the first token. Without this variant a
+    # short text would not be found inside a wrapper.
+    ids += [
+        encode(tokenizer, " " + p)
+        for p, x in zip(texts, ids, strict=True)
+        if len(x) <= 13
+    ]
     return ids, spans
 
 
