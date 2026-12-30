@@ -1,0 +1,41 @@
+.python-version
+  s_9816a57e9bd205::t_a00722d648505f 1
+REVIEW.md
+  s_9816a57e9bd205::t_0a2ab8dade46a9 1-22
+tests/test_smoke.py
+  s_9816a57e9bd205::t_ca68c92c462cd0 1-4
+src/weight_features/__init__.py
+  s_9816a57e9bd205::t_ca68c92c462cd0 1
+pyproject.toml
+  s_9816a57e9bd205::t_a00722d648505f 1-24
+LICENSE
+  s_9816a57e9bd205::t_0a2ab8dade46a9 1-21
+.gitignore
+  s_9816a57e9bd205::t_0a2ab8dade46a9 1-13
+AGENTS.md
+  s_9816a57e9bd205::t_0a2ab8dade46a9 1-20
+README.md
+  s_9816a57e9bd205::t_0a2ab8dade46a9 1-8
+CLAUDE.md
+  s_9816a57e9bd205::t_365d3c90d97866 1
+GEMINI.md
+  s_9816a57e9bd205::t_34da4981197a03 1
+uv.lock
+  s_9816a57e9bd205::t_2977d148c674d9 1-2072
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5c016227e6b21c190e5a723538efe547a0a858f5",
+  "prompts": {},
+  "sessions": {
+    "s_9816a57e9bd205": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c4fd-117b-7760-870a-ba623d79a8a4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
