@@ -51,20 +51,23 @@ def group_gate(current, parent, scorer, epsilon=0.03):
     return result
 
 
-def write(target, x):
-    """FP32 write of a Component, or of a dense [width, inputs] matrix."""
-    if isinstance(target, Component):
-        return target.apply(x)
-    return F.linear(x.float(), target.float())
+def write(matrix, x):
+    """FP32 write of a Component, or of a dense [width, inputs] matrix.
+
+    Autocast is off here so that calibration and the edit hook share a precision.
+    """
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if isinstance(matrix, Component):
+            return matrix.apply(x)
+        return F.linear(x.float(), matrix.float())
 
 
 @contextmanager
-def edit(layer, target, alpha, *, transplant=False):
+def edit(layer, matrix, alpha, *, transplant=False):
     sign = 1 if transplant else -1
 
     def hook(module, args, out):
-        with torch.autocast(device_type=out.device.type, enabled=False):
-            return out.float() + sign * alpha * write(target, args[0])
+        return out.float() + sign * alpha * write(matrix, args[0])
 
     handle = layer.down.register_forward_hook(hook)
     try:
@@ -84,15 +87,17 @@ def random_write(component, rng, span=None):
     x = torch.randn(d, m, device=q.device, dtype=torch.double, generator=rng)
     if span is not None:
         # Remove solver error from the projector, but reject any other basis.
+        if span.size(1) > d or not torch.isfinite(span).all():
+            raise ValueError("span is not orthonormal")
         sd = span.double()
         eye = torch.eye(sd.size(1), device=sd.device, dtype=torch.double)
-        if (
-            sd.size(1) > d
-            or not torch.isfinite(sd).all()
-            or (sd.T @ sd - eye).abs().max() > 1e-3
+        u, r_u = torch.linalg.qr(sd)
+        # Small Gram entries alone allow a rank defect in high dimensions.
+        if not (
+            (sd.T @ sd - eye).abs().max() <= 1e-3
+            and (r_u.diagonal().abs() >= 0.5).all()
         ):
             raise ValueError("span is not orthonormal")
-        u = torch.linalg.qr(sd).Q
         if not torch.allclose(u @ (u.T @ qd), qd, atol=2e-5):
             raise ValueError("component outside span")
         x = u @ (u.T @ x)

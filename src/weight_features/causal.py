@@ -20,7 +20,17 @@ from .interventions import (
 )
 from .models import layers
 from .spectral import stiefel, svd
-from .subspaces import content_contrast, fit, paired_contrast, population, remove_shared
+from .subspaces import (
+    content_contrast,
+    fit,
+    orthonormal,
+    paired_contrast,
+    population,
+    remove_shared,
+)
+
+# About four times the largest tie error seen on small, cancelling panels.
+TIE = 5e-5
 
 
 def statistic(sample, name, y, shuffle=None):
@@ -77,7 +87,13 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     if b is None:
         x = coordinates(model, layer, samples[1:], [spec.v], cfg, None)[0][0][0][0]
         b = statistic(samples[1], name, x * scale)
-    coords = (spec.u.double().T @ comp.q.double()).cpu()
+    u = spec.u.double()
+
+    def retained(q):
+        """Trace target coordinates of a left basis as it is stored."""
+        return (u.T @ q.double()).cpu()
+
+    coords = retained(comp.q)
     trace = float((coords.T @ b @ coords).trace())
 
     def stiefel_block(rng, count):
@@ -88,16 +104,20 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
                 statistic(p, name, x * scale)
                 for p, (x, _) in zip(samples, draw, strict=True)
             ]
-            q = torch.linalg.eigh(a0).eigenvectors[:, -m:]
-            null.append(float((q.T @ b0 @ q).trace()))
+            q = u @ torch.linalg.eigh(a0).eigenvectors[:, -m:].to(u.device)
+            # Null bases take the same QR and FP32 storage as the component.
+            c0 = retained(orthonormal(q, q.new_empty(m, 0), 0.0, spec.u).q)
+            null.append(float((c0.T @ b0 @ c0).trace()))
         return null
 
     seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
     label = f"stiefel-{role}-{index}-{name}-{m}"
     null = list(null_blocks(cfg, label, seed, spec.v.device, stiefel_block, save))
     threshold = torch.tensor(null, dtype=torch.double).quantile(0.95).item()
-    # The bases are stored in FP32, so closer traces are ties.
-    validated = trace - threshold > 1e-6 * max(abs(trace), abs(threshold))
+    # FP32 projections round differently with the block width. Traces can cancel,
+    # so ties are judged against their largest possible value, m * ||b||_2.
+    tol = TIE * m * torch.linalg.matrix_norm(b, 2).item()
+    validated = trace > threshold + tol
     return {"trace": trace, "null95": threshold, "validated": validated}
 
 

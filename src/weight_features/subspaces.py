@@ -61,23 +61,25 @@ def content_contrast(y, tokens, domains, axis):
     valid = (a >= 2) & (b >= 2)
     if not valid.any():
         raise ValueError("no matched tokens")
+    # Integer division would round to FP32 and separate tied FP64 contrasts.
+    af, bf, countf = a.to(y), b.to(y), count.to(y)
     means = (
         y.new_zeros(len(count), y.shape[1]).index_add_(0, idx[~mask], y[~mask])
-        / b.clamp_min(1)[:, None]
+        / bf.clamp_min(1)[:, None]
     )
-    weights = valid * a.float() * b / count
+    weights = valid.to(y) * af * bf / countf
     centered = y - means[idx]
     # Equalize the null second moments of independent and in-sample residuals.
-    centered[mask] *= (b / (b + 1)).sqrt()[idx[mask], None]
-    centered[~mask] *= (b / (b - 1).clamp_min(1)).sqrt()[idx[~mask], None]
+    centered[mask] *= (bf / (bf + 1)).sqrt()[idx[mask], None]
+    centered[~mask] *= (bf / (bf - 1).clamp_min(1)).sqrt()[idx[~mask], None]
 
     def moment(side, n):
         x = centered[side]
-        w = (weights / n.clamp_min(1))[idx[side]].to(y)
+        w = (weights / n.clamp_min(1))[idx[side]]
         cov = x.T @ (x * w[:, None])
         return cov / cov.trace().clamp_min(torch.finfo(y.dtype).tiny)
 
-    return moment(mask, a) - moment(~mask, b)
+    return moment(mask, af) - moment(~mask, bf)
 
 
 def paired_contrast(y, templates, half):

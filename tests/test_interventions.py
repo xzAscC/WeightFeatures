@@ -91,8 +91,11 @@ def test_random_write_rejects_invalid_spans(monkeypatch):
     overcomplete = torch.cat([torch.eye(32), u], 1)
     nonfinite = u.clone()
     nonfinite[0, 0] = torch.nan
+    overflow = torch.full((32, 12), 1e200, dtype=torch.double)
+    overflow[::2, ::2] *= -1
     for span in (
         torch.cat([c.q, c.q], 1),
+        overflow,
         1.01 * u,
         sheared,
         skewed,
@@ -106,6 +109,27 @@ def test_random_write_rejects_invalid_spans(monkeypatch):
     monkeypatch.setattr(torch, "randn", lambda *a, **kw: c.q.double())
     with pytest.raises(ValueError, match="insufficient orthogonal"):
         random_write(c, rng, u)
+
+
+def test_random_write_rejects_diffuse_rank_defect_and_wide_spans(monkeypatch):
+    d = 1024
+    rng = torch.Generator().manual_seed(17)
+    span = torch.eye(d) - 1 / d
+    # Every Gram entry is within 1e-3, but the constant direction is missing.
+    assert gram_error(span) < 1e-3
+    q = torch.zeros(d, 1)
+    q[:2, 0] = torch.tensor([1.0, -1.0]) / 2**0.5
+    c = Component(q, torch.ones(1, 4), 1.0)
+    with pytest.raises(ValueError, match="not orthonormal"):
+        random_write(c, rng, span)
+    random_write(c, rng, torch.eye(d))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("allocated a Gram target for an overcomplete span")
+
+    monkeypatch.setattr(torch, "eye", unexpected)
+    with pytest.raises(ValueError, match="not orthonormal"):
+        random_write(c, rng, torch.zeros(d, d + 1))
 
 
 def test_random_write_signs_are_symmetric():
@@ -159,6 +183,25 @@ def test_energy_gate_measures_the_applied_edit_under_cancellation():
     ) as report:
         assert report[0]["scale"] == pytest.approx(0.5, abs=1e-4)
         torch.testing.assert_close(layer.down(z), -report[0]["scale"] * ctrl.apply(z))
+
+
+@torch.no_grad()
+def test_calibration_and_hook_agree_under_autocast():
+    layer = SimpleNamespace(down=Zero(1), mlp_post=torch.nn.Identity())
+    z, w = torch.ones(1, 1), torch.tensor([[1.003]])
+    low = Component(torch.ones(1, 1), w, 0.0)
+    for control in (w, low):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            # BF16 would round this weight to one.
+            assert torch.mm(z, w).item() == 1.0
+            with sequential(
+                [(layer, control)], [torch.ones(1)], lambda _: (torch.zeros(1, 1), z)
+            ) as report:
+                out = layer.down(z)
+            with edit(layer, matrix=control, alpha=1.0):
+                assert layer.down(z).item() == -w.item()
+        assert report[0]["matched"] and out.dtype == torch.float32
+        assert out.square().item() == pytest.approx(1.0, abs=2e-4)
 
 
 def test_apply_matches_dense_product_and_empty_rank():
@@ -225,6 +268,114 @@ def test_permutations_equal_to_the_observation_select_nothing():
     # More than 5% of the draws tie the largest value, which is the observation.
     assert (top >= top.max() * (1 - 1e-12)).double().mean() > 0.05
     assert c is None and info == {"rank": 0, "validated": False}
+
+
+def test_isospectral_content_permutations_stay_tied():
+    """FP32 weights split twelve tied draws by 6e-9 and select rank one."""
+    from itertools import combinations
+
+    from weight_features.data import CONTENT
+    from weight_features.subspaces import content_contrast
+
+    axis = CONTENT.index("math")
+    y = torch.zeros(11, 2, dtype=torch.double)
+    y[:4, 0] = torch.tensor([0.5, -0.5, 3, -3])
+    y[-1, 1] = 1
+    tokens = torch.tensor([0] * 4 + [1] * 7)
+
+    def contrast(first, second, dtype=torch.double):
+        domains = torch.full((11,), CONTENT.index("qa"))
+        domains[list(first)] = axis
+        domains[[4 + i for i in second]] = axis
+        return content_contrast(y.to(dtype), tokens, domains, axis)
+
+    null = torch.stack(
+        [
+            torch.linalg.eigvalsh(contrast(i, j)).flip(0)
+            for i in combinations(range(4), 2)
+            for j in combinations(range(7), 5)
+        ]
+    )
+    top = null[:, 0]
+    assert len(null) == 126 and (top >= top.max() - 1e-12).sum() == 12
+    observed = contrast((0, 1), range(5))
+    assert observed.dtype == torch.double
+    assert contrast((0, 1), range(5), torch.float32).dtype == torch.float32
+    spec = Spectrum(torch.eye(4)[:, :2], torch.ones(2), torch.eye(4)[:, :2], 0.0)
+    assert fit(spec, observed, null).q.size(1) == 0
+    assert fit(spec, (1 + 1e-9) * observed, null).q.size(1) == 1
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("seed,block,quads", [(268, 50, None), (1, 2, (4, 36))])
+def test_tied_stiefel_draws_do_not_validate_for_any_block_width(
+    monkeypatch, seed, block, quads
+):
+    from weight_features import causal
+    from weight_features.data import Panel, fixture
+    from weight_features.pipeline import tiny_model
+
+    draws = 200 if quads is None else 4
+    cfg = {"axes": ["risk"], "seed": seed, "eval": draws, "n": 5, "batch": 64}
+    model, panels = tiny_model("target", "cpu"), fixture(cfg)
+    if quads:
+        full = panels["risk", "replication"]
+        panels["risk", "replication"] = Panel(
+            [full.ids[4 * q + i] for q in quads for i in range(4)],
+            templates=full.templates[list(quads)],
+            clusters=torch.arange(len(quads)),
+        )
+    spec = svd(layers(model)[1].W_down)
+    monkeypatch.setattr(causal, "stiefel", lambda d, k, rng: spec.v)
+    seen = []
+
+    def spy(*args):
+        seen.append(fit(*args))
+        return seen[-1]
+
+    monkeypatch.setattr(causal, "fit", spy)
+    cfg["pool_block"] = block
+    comp, info = causal.component(model, 1, spec, panels, "risk", cfg)
+    assert comp is None and info["rank"] == seen[0].q.size(1) > 0
+    for width in (1, 2, 4, 50):
+        cfg["pool_block"] = width
+        test = causal.validate_component(
+            model, 1, spec, panels, "risk", cfg, seen[0], "current", causal.direct
+        )
+        assert test["trace"] == pytest.approx(test["null95"], rel=5e-5)
+        assert test["validated"] is False
+
+
+@torch.no_grad()
+def test_cancelling_trace_ties_do_not_validate(monkeypatch):
+    """An indefinite contrast can have zero trace but unit spectral norm."""
+    from weight_features import causal
+    from weight_features.data import fixture
+    from weight_features.pipeline import tiny_model
+
+    cfg = {"axes": ["risk"], "seed": 7, "eval": 2, "pool_block": 2, "n": 5, "batch": 64}
+    model, panels = tiny_model("target", "cpu"), fixture(cfg)
+    spec = svd(layers(model)[1].W_down)
+    k = len(spec.s)
+    monkeypatch.setattr(causal, "stiefel", lambda d, k, rng: spec.v)
+    rng = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        e1, e2 = stiefel(k, 2, rng).double().T
+        e2 = e2 - e1 * (e1 @ e2) / (e1 @ e1)
+        a = torch.outer(e1, e1)
+        b = torch.outer(e1, e2) + torch.outer(e2, e1)
+        fixed = {
+            id(panels["risk", "discovery"]): a,
+            id(panels["risk", "replication"]): b,
+        }
+        monkeypatch.setattr(causal, "statistic", lambda p, *args, f=fixed: f[id(p)])
+        comp = fit(spec, a, torch.zeros(2, k))
+        assert comp.q.size(1) == 1
+        args = model, 1, spec, panels, "risk", cfg, comp, "current", causal.direct
+        test = causal.validate_component(*args, b)
+        assert abs(test["trace"]) < 1e-6 and test["validated"] is False
+        # The guard is far below a resolvable excess on the same scale.
+        assert causal.validate_component(*args, b + 1e-3 * a)["validated"] is True
 
 
 @torch.no_grad()
