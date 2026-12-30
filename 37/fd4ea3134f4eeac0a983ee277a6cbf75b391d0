@@ -1,0 +1,27 @@
+src/weight_features/interventions.py
+  s_9816a57e9bd205::t_24a42b0ed38344 1-166
+  s_9816a57e9bd205::t_734dc6a95fe048 167-206
+src/weight_features/evaluation.py
+  s_9816a57e9bd205::t_24a42b0ed38344 1-112
+  s_9816a57e9bd205::t_fc1546f763f2ca 113-141
+tests/test_interventions.py
+  s_9816a57e9bd205::t_24a42b0ed38344 1-49,51-55,57-108
+  s_9816a57e9bd205::t_9792f29fa06cbb 50,56
+  s_9816a57e9bd205::t_68ee8601c8882e 109-136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "37fd4ea3134f4eeac0a983ee277a6cbf75b391d0",
+  "prompts": {},
+  "sessions": {
+    "s_9816a57e9bd205": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c4fd-117b-7760-870a-ba623d79a8a4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
