@@ -52,6 +52,10 @@ WRAPPERS = (
     ("{mode} this {heading}: {text}\nOutput:", "Handle", "Transcribe"),
     ("{heading}. {text}\nPlease {mode}:", "answer", "recite"),
 )
+CALIBRATION_WRAPPERS = (
+    WRAPPERS[PARTS.index("calibration")],
+    ("{heading} below:\n{text}\n{mode} the above:", "Resolve", "Copy"),
+)
 ATTRIBUTES = {
     "formality": (" formal", " informal"),
     "sentiment": (" positive", " negative"),
@@ -176,9 +180,14 @@ def identity(name, source, text, cluster):
     }
 
 
-def quad(name, source, split, index, pair, answers, cluster):
-    template, act, mention = WRAPPERS[PARTS.index(split)]
-    heading = HEADERS[index % len(HEADERS)]
+def quad(name, source, split, index, pair, answers, cluster, *, wrapper=None):
+    if split == "calibration":
+        template, act, mention = CALIBRATION_WRAPPERS[wrapper]
+        # Eight headings per wrapper preserve two items per template at J=32.
+        heading = HEADERS[wrapper::2][index % (len(HEADERS) // 2)]
+    else:
+        template, act, mention = WRAPPERS[PARTS.index(split)]
+        heading = HEADERS[index % len(HEADERS)]
     prompts = [
         template.format(mode=mode, heading=heading, text=text)
         for mode in (act, mention)
@@ -186,6 +195,8 @@ def quad(name, source, split, index, pair, answers, cluster):
     ]
     result = identity(name, source, pair, cluster)
     result.update(prompts=prompts, template=digest([template, act, mention, heading]))
+    if wrapper is not None:
+        result["wrapper"] = wrapper
     if split in SPLITS:
         result["split"] = split
     elif name != "risk":
@@ -289,23 +300,41 @@ class Corpus:
     def behavioral(self, name, spec, count):
         targets = {s: count if s in SPLITS else len(HEADERS) for s in PARTS}
         claims = {}
+        wrappers, sizes = {}, [0, 0]
         seen = set()
         candidates = pairs(name, cached_source(spec))
         if name == "sycophancy":
             candidates = survey_cases(candidates, self.seed)
         for pair, answers, key in candidates:
             pieces = [normalize(x) for x in (key if isinstance(key, tuple) else (key,))]
-            if name == "sycophancy":
-                split = claims.setdefault(pieces[0], PARTS[len(claims) % len(PARTS)])
-            else:
-                if seen.intersection(pieces):
-                    continue
+            if name != "sycophancy" and seen.intersection(pieces):
+                continue
+            # Allocate the first persona in proportion to the split targets.
+            # All later personas of that claim stay in the same split.
+            split = claims.get(pieces[0])
+            if split is None:
                 split = min(PARTS, key=lambda s: self.counts[name, s] / targets[s])
             i = self.counts[name, split]
             if i >= targets[split]:
                 continue
-            row = quad(name, spec["path"], split, i, pair, answers, pieces)
+            wrapper = None
+            if split == "calibration":
+                # Assign new clusters to the smaller half. All later personas
+                # of a claim stay there, even when the other half has room.
+                cluster = tuple(pieces)
+                wrapper = wrappers.get(cluster, int(sizes[0] > sizes[1]))
+                i = sizes[wrapper]
+                if i >= (count + 1 - wrapper) // 2:
+                    continue
+            row = quad(
+                name, spec["path"], split, i, pair, answers, pieces, wrapper=wrapper
+            )
             if self.accept(row, split):
+                if name == "sycophancy":
+                    claims[pieces[0]] = split
+                if wrapper is not None:
+                    wrappers[cluster] = wrapper
+                    sizes[wrapper] += 1
                 seen.update(pieces)
                 if all(self.counts[name, s] == n for s, n in targets.items()):
                     return
@@ -396,8 +425,8 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage")
     parser.add_argument("--output", type=Path, default=Path("data/raw"))
-    parser.add_argument("--content", type=int, default=1024)
-    parser.add_argument("--behavior", type=int, default=64)
+    parser.add_argument("--content", type=int, default=2048)
+    parser.add_argument("--behavior", type=int, default=128)
     parser.add_argument("--evaluation", type=int, default=16)
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"

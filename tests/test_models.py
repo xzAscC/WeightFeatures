@@ -21,9 +21,9 @@ from weight_features.models import (
 )
 
 
-def tiny(kind):
+def tiny(kind, depth=1):
     opts = {
-        "num_hidden_layers": 1,
+        "num_hidden_layers": depth,
         "num_attention_heads": 4,
         "hidden_size": 32,
         "vocab_size": 64,
@@ -35,19 +35,54 @@ def tiny(kind):
     }
     if kind == "gpt2":
         cfg = hf.GPT2Config(
-            n_layer=1, n_head=4, n_embd=32, n_positions=64, vocab_size=64
+            n_layer=depth, n_head=4, n_embd=32, n_positions=64, vocab_size=64
         )
     elif kind == "gpt_neox":
         cfg = hf.GPTNeoXConfig(**opts, use_parallel_residual=True)
     else:
         opts.update(num_key_value_heads=2, rms_norm_eps=3e-5)
         if kind == "olmo3":
-            opts.update(sliding_window=3, layer_types=["sliding_attention"])
+            opts.update(sliding_window=3, layer_types=["sliding_attention"] * depth)
         if kind == "llama":
             opts.update(mlp_bias=True, attention_bias=True)
         cfg = hf.AutoConfig.for_model(kind, **opts)
     cfg._attn_implementation = "eager"
     return hf.AutoModelForCausalLM.from_config(cfg).float().eval()
+
+
+@pytest.mark.parametrize(
+    "kind", ["gpt_neox", "gpt2", "llama", "olmo2", "olmo3", "smollm3", "apertus"]
+)
+@torch.no_grad()
+def test_project_stops_after_capture_and_matches_full_forward(kind, monkeypatch):
+    from weight_features import experiments
+    from weight_features.data import Panel
+
+    model = tiny(kind, depth=2)
+    first, second = layers(model)
+    panel = Panel([[1, 3, 4, 5], [1, 2], [1, 6, 7]])
+    calls = []
+    run = experiments.run_model
+
+    def full_forward(model, ids, mask, attention, *, stop_after):
+        assert stop_after is first.block
+        run(model, ids, mask, attention)
+
+    with second.block.register_forward_hook(lambda *_: calls.append(1)):
+        for head in (None, 1):
+            basis = experiments.spectrum(first, head).v
+            args = model, first, panel, basis, {"batch": 2}, head
+            calls.clear()
+            actual, src = experiments.project(*args)
+            assert not calls
+            with monkeypatch.context() as patch:
+                patch.setattr(experiments, "run_model", full_forward)
+                expected, full_src = experiments.project(*args)
+            assert len(calls) == 2 and torch.equal(actual, expected)
+            if head is None:
+                assert src is full_src is None
+            else:
+                assert torch.equal(src, full_src)
 
 
 @pytest.mark.parametrize(

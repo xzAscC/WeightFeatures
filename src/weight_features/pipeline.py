@@ -19,6 +19,7 @@ from .causal import fixture_score, intervene, scorer
 from .data import build, digest, fixture, records, screened, validate_revision
 from .evaluation import associate
 from .models import layers, load_checkpoint, snapshot, verify_parent, weight_files
+from .spectral import svd
 
 COMMANDS = ("sanity", "prepare-data", "track", "shift", "associate", "intervene")
 
@@ -124,7 +125,7 @@ def checkpoint_keys(command, cfg):
     if command in ("prepare-data", "associate"):
         return ()
     if command == "sanity":
-        return ("initial", "parent", "step0") if "step0" in cfg else ("initial",)
+        return ("initial",)
     return ("parent", "step0", "target") if "step0" in cfg else ("parent", "target")
 
 
@@ -226,22 +227,44 @@ def execute(args, cfg, out, key, resolved):
         return shard(out / "parts" / cmd / (name + ".json"), name, key, fn)
 
     if cmd == "sanity":
-        if "step0" in cfg:
-            verify_parent(load_checkpoint(cfg["parent"]), load_checkpoint(cfg["step0"]))
         initial = (
             tiny_model("initial", device)
             if cfg.get("fixture")
             else load_checkpoint(cfg["initial"], device)
         )
-        for layer in layers(initial):
+        initial_step = cfg.get("initial_step", 0)
+        blocks = layers(initial)
+        if args.layer is not None and not 0 <= args.layer < len(blocks):
+            raise ValueError("sanity layer out of range")
+        for layer in blocks:
             layer.canonicalize(raw=cfg["raw"])
-        report = experiments.sanity(initial, panels, cfg, save, head=args.head)
-        if cfg.get("initial_step", 0) != 0:
-            report.update(
-                passed=False,
-                reason="step zero unavailable",
-                initial_step=cfg["initial_step"],
+
+        def rotated_spectrum(index):
+            layer = blocks[index]
+            seed = int(digest([cfg["seed"], "synthetic_null", index])[:15], 16)
+            write = layer.rotated_write(args.head, seed)
+            head_dim = layer.head_dim if args.head is not None else None
+            return svd(write, head_dim=head_dim)
+
+        spectrum_fn = rotated_spectrum if initial_step else None
+        if args.layer is not None:
+            experiments.sanity_layer(
+                initial,
+                args.layer,
+                panels,
+                cfg,
+                save,
+                head=args.head,
+                spectrum_fn=spectrum_fn,
             )
+            return {"partial": True, "layer": args.layer, "head": args.head}
+        report = experiments.sanity(
+            initial, panels, cfg, save, head=args.head, spectrum_fn=spectrum_fn
+        )
+        report.update(
+            step_zero_certified=bool(initial_step == 0 and report["passed"]),
+            initial_step=initial_step,
+        )
         return report
     parent, current = checkpoints(cfg, device)
     index = cfg["layer"]
@@ -308,6 +331,8 @@ def main(argv=None):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
     cfg = configure(args.config, args.stage, args.parent_revision, args.target_revision)
+    # The plant layer override is for direct sanity calls only.
+    cfg.pop("plant_layer", None)
     if args.preflight:
         preflight(args, cfg)
     if args.layer is not None:
@@ -336,33 +361,57 @@ def main(argv=None):
         def fingerprint(kind, mode, *, sanity=False):
             config = cfg.copy()
             if sanity:
-                # Reuse the initial calibration across pairs only when its
-                # tokenizer, stage identity check and all inputs are identical.
-                config.pop("target", None)
-                if "step0" not in cfg:
-                    config.pop("parent", None)
-            return digest([config, inputs, code, args.head, kind, mode, args.device])
+                for field in (
+                    "layer",
+                    "plant_layer",
+                    "target",
+                    "parent",
+                    "step0",
+                    "classifier",
+                    "stages",
+                    "default_stage",
+                    "sft_parent",
+                ):
+                    config.pop(field, None)
+            dev = args.device
+            if dev.startswith("cuda"):
+                dev = torch.device(dev).type
+            return digest([config, inputs, code, args.head, kind, mode, dev])
 
         key = fingerprint(args.kind, args.mode, sanity=args.command == "sanity")
         folder = args.output / key
         path = folder / (args.command + ".json")
+        gate = None
         if args.command in ("track", "shift", "intervene") and not cfg.get("fixture"):
             gate_key = fingerprint("mlp", "ablate", sanity=True)
             gate_path = args.output / gate_key / "sanity.json"
-            if (
-                not gate_path.exists()
-                or not shard(gate_path, "sanity", gate_key, None)["passed"]
-            ):
+            if gate_path.exists():
+                gate = shard(gate_path, "sanity", gate_key, None)
+            if not gate or not gate["passed"]:
                 raise ValueError("run and pass sanity for this configuration first")
-        result = shard(
-            path, args.command, key, lambda: execute(args, cfg, folder, key, resolved)
-        )
+
+        def compute():
+            result = execute(args, cfg, folder, key, resolved)
+            if gate is not None:
+                result["calibration_gate"] = {
+                    "fingerprint": gate_key,
+                    "step_zero_certified": gate["step_zero_certified"],
+                    "initial_step": gate["initial_step"],
+                }
+            return result
+
+        partial = args.command == "sanity" and args.layer is not None
+        if partial:
+            path = folder / "parts" / "sanity" / f"layer-{args.layer}.json"
+            result = compute()
+        else:
+            result = shard(path, args.command, key, compute)
         print(
             json.dumps(
                 {"path": str(path), "result": result}, sort_keys=True, allow_nan=False
             )
         )
-        if args.command == "sanity" and not result["passed"]:
+        if args.command == "sanity" and not partial and not result["passed"]:
             raise SystemExit(2)
     finally:
         signal.alarm(0)

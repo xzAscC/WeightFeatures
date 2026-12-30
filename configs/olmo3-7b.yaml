@@ -2,7 +2,7 @@ seed: 7
 n: 50
 ref: 200
 eval: 200
-pool_block: 2
+pool_block: 50
 layer: 1
 batch: 2
 axes:

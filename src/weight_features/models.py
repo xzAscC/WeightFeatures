@@ -11,6 +11,8 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from .spectral import stiefel
+
 BAD_STEPS = {
     "EleutherAI/pythia-1b": {116000},
     "EleutherAI/pythia-2.8b": {
@@ -243,6 +245,17 @@ class Layer:
     def ov(self, p):
         o, v, _ = self.factors(p)
         return o @ v
+
+    def rotated_write(self, head, seed):
+        """Rotate a measurement copy so deeper layers still see native inputs."""
+        if head is None:
+            write = self.W_down
+        else:
+            o, write, _ = self.factors(head)
+        rng = torch.Generator(device=write.device).manual_seed(seed)
+        d = write.size(1)
+        rotated = write @ stiefel(d, d, rng)
+        return rotated if head is None else o @ rotated
 
     def attention_bias(self):
         result = bias(self.out).clone()

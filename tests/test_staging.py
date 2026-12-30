@@ -162,6 +162,8 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend("scripts")
     import build_real_data as builder
 
+    from weight_features.experiments import split_calibration
+
     cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
 
@@ -243,3 +245,17 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             assert len(counts) == 16 and min(counts.values()) >= (
                 2 if split in SPLITS else 1
             )
+    panels = builder.build(tmp_path, Words(), cfg, catalog)
+    for axis in set(cfg["axes"]) - set(CONTENT):
+        fit, val = split_calibration(panels[axis, "calibration"])
+        assert len(fit.ids) == len(val.ids) == 16 * 4
+        for field in ("templates", "wrappers", "clusters"):
+            assert set(getattr(fit, field).tolist()).isdisjoint(
+                getattr(val, field).tolist()
+            )
+        assert fit.wrappers.unique().numel() == val.wrappers.unique().numel() == 1
+        if axis == "sycophancy":
+            # Each 32-item split gets five of twenty claims. The two
+            # 16-item evaluation splits share the remaining five.
+            assert sorted(len(p.clusters.unique()) for p in (fit, val)) == [2, 3]
+            assert all(len(panels[axis, s].clusters.unique()) == 5 for s in SPLITS)
