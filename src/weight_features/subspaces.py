@@ -1,0 +1,131 @@
+"""Work in the left singular coordinates, including during null fits."""
+
+from dataclasses import dataclass
+
+import torch
+
+
+def group_means(x, key):
+    _, index, counts = torch.unique(key, dim=0, return_inverse=True, return_counts=True)
+    totals = x.new_zeros(len(counts), x.shape[1]).index_add_(0, index, x)
+    return (totals / counts[:, None])[index]
+
+
+def ledger(y, tokens, domains):
+    """y = z @ V * s. Orthonormal U preserves all four energies."""
+    y = y.double()
+    token = group_means(y, tokens)
+    nested = group_means(y, torch.stack([tokens, domains], 1))
+    mu = y.mean(0)
+    parts = {
+        "token": token - mu,
+        "domain": nested - token,
+        "unresolved": y - nested,
+        "total": y - mu,
+    }
+    return {key: x.square().sum(1).mean().item() for key, x in parts.items()}
+
+
+def calibrated_ledger(y, null, tokens, domains):
+    observed = ledger(y, tokens, domains)
+    draws = [ledger(a, tokens, domains) for a in null]
+    return {
+        k: {"value": v, "null": sum(r[k] for r in draws) / len(draws)}
+        for k, v in observed.items()
+    }
+
+
+def content_contrast(y, tokens, domains, axis, *, math=0, code=1):
+    """Harmonic token weights, equal on both sides. Code never enters Math."""
+    if axis == math:
+        keep = domains != code
+        y, tokens, domains = y[keep], tokens[keep], domains[keep]
+    _, idx = torch.unique(tokens, return_inverse=True)
+    mask = domains == axis
+    count = torch.bincount(idx)
+    a = torch.bincount(idx[mask], minlength=len(count))
+    b = count - a
+    valid = (a >= 2) & (b >= 2)
+    if not valid.any():
+        raise ValueError("no matched tokens")
+    means = (
+        y.new_zeros(len(count), y.shape[1]).index_add_(0, idx[~mask], y[~mask])
+        / b.clamp_min(1)[:, None]
+    )
+    weights = valid * a.float() * b / count
+    centered = y - means[idx]
+    # (x_i - mean_{-i}) = n/(n-1) * (x_i - mean).
+    centered[~mask] *= (b / (b - 1).clamp_min(1))[idx[~mask], None]
+
+    def moment(side, n):
+        x = centered[side]
+        w = (weights / n.clamp_min(1))[idx[side]].to(y)
+        cov = x.T @ (x * w[:, None])
+        return cov / cov.trace().clamp_min(torch.finfo(y.dtype).tiny)
+
+    return moment(mask, a) - moment(~mask, b)
+
+
+def paired_contrast(y, templates, half):
+    """Cross independent halves within each template to remove self noise."""
+    a, b, c, d = y.reshape(-1, 4, y.shape[-1]).unbind(1)
+    effects = (a - b) - (c - d)
+    terms = []
+    for t in templates.unique():
+        cells = [effects[(templates == t) & (half == i)] for i in (0, 1)]
+        if not all(len(x) for x in cells):
+            raise ValueError("template missing a split")
+        cross = torch.outer(cells[0].mean(0), cells[1].mean(0))
+        terms.append((cross + cross.T) / 2)
+    return torch.stack(terms).mean(0)
+
+
+@dataclass
+class Component:
+    q: torch.Tensor
+    read: torch.Tensor
+    gap: float
+
+    @property
+    def matrix(self):
+        return self.q @ self.read
+
+
+def fit(spec, contrast, null_eigenvalues, cap=16):
+    """Select the leading contiguous block exceeding a rank-wise 95% null."""
+    values, basis = torch.linalg.eigh((contrast + contrast.T) / 2)
+    values = values.flip(0)
+    threshold = null_eigenvalues.quantile(0.95, dim=0).clamp_min(0)
+    m = min(cap, len(values) // 2, int((values > threshold).cumprod(0).sum()))
+    gap = float(values[m - 1] - values[m]) if m else 0.0
+    coords = basis.flip(1)[:, :m]
+    return Component(spec.u @ coords, (coords.T * spec.s) @ spec.v.T, gap)
+
+
+def remove_shared(component, others):
+    """One frozen projection per row, against the union of all other rows."""
+    if not others or not component.q.shape[1]:
+        return component
+    span = torch.cat([x.q for x in others], dim=1)
+    if span.shape[1] == 0:
+        return component
+    basis, s, _ = torch.linalg.svd(span, full_matrices=False)
+    basis = basis[:, s > max(span.shape) * torch.finfo(span.dtype).eps * s[0]]
+    inner = component.q.T @ basis
+    cos2, rot = torch.linalg.eigh(inner @ inner.T)
+    rot = rot[:, cos2 <= 0.5]
+    return Component(component.q @ rot, rot.T @ component.read, component.gap)
+
+
+def rotation(x, contrast=None, iterations=30):
+    """Fit a Rayleigh or orthogonal Varimax rotation on discovery data only."""
+    if contrast is not None:
+        return torch.linalg.eigh(contrast).eigenvectors.flip(1)
+    r = torch.eye(x.shape[1], device=x.device, dtype=x.dtype)
+    for _ in range(iterations):
+        y = x @ r
+        u, _, vh = torch.linalg.svd(
+            x.T @ (y**3 - y * y.square().mean(0)), full_matrices=False
+        )
+        r = u @ vh
+    return r
