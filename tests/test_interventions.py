@@ -81,12 +81,197 @@ def test_random_write_rejects_invalid_spans(monkeypatch):
     c = Component(u[:, :3], torch.randn(3, 8, generator=rng), 1.0)
     with pytest.raises(ValueError, match="outside span"):
         random_write(c, rng, u[:, 3:])
-    for span in (torch.cat([c.q, c.q], 1), 1.01 * u):
+    # Both keep the QR diagonal within 1e-3 of one.
+    sheared, skewed = u.clone(), u.clone()
+    sheared[:, 1] += u[:, 0]
+    skewed[:, 1] = 0.02 * u[:, 0] + math.sqrt(1 - 0.02**2) * u[:, 1]
+    for bad in (sheared, skewed):
+        r = torch.linalg.qr(bad.double()).R
+        assert (r.diagonal().abs() - 1).abs().max() < 1e-3
+    overcomplete = torch.cat([torch.eye(32), u], 1)
+    nonfinite = u.clone()
+    nonfinite[0, 0] = torch.nan
+    for span in (
+        torch.cat([c.q, c.q], 1),
+        1.01 * u,
+        sheared,
+        skewed,
+        overcomplete,
+        nonfinite,
+    ):
         with pytest.raises(ValueError, match="not orthonormal"):
             random_write(c, rng, span)
+    with pytest.raises(ValueError, match="nonfinite component"):
+        random_write(Component(nonfinite[:, :3], c.read, 1.0), rng, u)
     monkeypatch.setattr(torch, "randn", lambda *a, **kw: c.q.double())
     with pytest.raises(ValueError, match="insufficient orthogonal"):
         random_write(c, rng, u)
+
+
+def test_random_write_signs_are_symmetric():
+    rng = torch.Generator().manual_seed(6)
+    u = stiefel(32, 12, rng)
+    c = Component(u[:, :1], torch.randn(1, 8, generator=rng), 1.0)
+    for span in (None, u):
+        lead = torch.stack([random_write(c, rng, span).q[0, 0] for _ in range(200)])
+        # Five binomial standard deviations around one half.
+        assert 65 <= (lead > 0).sum() <= 135
+
+
+class Zero(torch.nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.width = width
+
+    def forward(self, x):
+        return x.new_zeros(*x.shape[:-1], self.width)
+
+
+@torch.no_grad()
+def test_energy_gate_measures_the_applied_edit_under_cancellation():
+    """The FP32 product with the dense matrix misses this match by 2e-5."""
+    d, n = 4096, 11008
+    v = torch.ones(1, n)
+    v[:, n // 2 :] = -1
+    c = Component(torch.ones(d, 1) / d**0.5, 7 * v / n**0.5, 0.0)
+    ctrl = random_write(c, torch.Generator().manual_seed(1))
+    z = torch.ones(256, n)
+    z[:, 0] = 2
+    layer = SimpleNamespace(down=Zero(d), mlp_post=torch.nn.Identity())
+    applied = []
+    for comp in (c, ctrl):
+        out = comp.apply(z)
+        assert out.dtype == torch.float32 and out.shape == (256, d)
+        norm = torch.full((256,), 7 / n**0.5, dtype=torch.double)
+        torch.testing.assert_close(out.double().norm(dim=-1), norm, atol=1e-8, rtol=0)
+        for flag, sign in ((False, -1), (True, 1)):
+            for x in (z, z.view(4, 64, n)):
+                with edit(layer, comp, 0.5, transplant=flag):
+                    edited = layer.down(x)
+                assert torch.equal(edited, (sign * 0.5 * out).view(*x.shape[:-1], d))
+        applied.append(out.double().norm(dim=-1))
+    mismatch = prefix_mismatch(c, ctrl, z)
+    assert mismatch == (applied[0] - applied[1]).abs().max().item()
+    assert mismatch <= 1e-6 * max(1.0, applied[0].max().item())
+    target = dose_energy(layer.mlp_post, torch.zeros(256, d), 0.5 * c.apply(z))
+    with sequential(
+        [(layer, ctrl)], [target], lambda _: (torch.zeros(256, d), z)
+    ) as report:
+        assert report[0]["scale"] == pytest.approx(0.5, abs=1e-4)
+        torch.testing.assert_close(layer.down(z), -report[0]["scale"] * ctrl.apply(z))
+
+
+def test_apply_matches_dense_product_and_empty_rank():
+    c = Component(torch.randn(8, 3), torch.randn(3, 12), 0.0)
+    for shape in ((5, 12), (2, 5, 12)):
+        x = torch.randn(shape)
+        torch.testing.assert_close(c.apply(x), x @ c.matrix.T)
+        empty = Component(c.q[:, :0], c.read[:0], 0.0).apply(x)
+        assert empty.shape == (*shape[:-1], 8) and not empty.any()
+
+
+def test_fit_keeps_identical_and_isospectral_nulls_tied():
+    rng = torch.Generator().manual_seed(8)
+    for scale in (1e-15, 1e-5, 1.0, 1e5):
+        for k in (6, 24, 51):
+            spec = Spectrum(stiefel(64, k, rng), torch.ones(k), stiefel(96, k, rng), 0)
+            x = torch.randn(k, k, generator=rng, dtype=torch.double)
+            a = scale * (x + x.T)
+            draws = [a] * 10
+            for _ in range(10):
+                order = torch.randperm(k, generator=rng)
+                draws.append(a[order][:, order])
+            null = torch.stack([torch.linalg.eigvalsh(b).flip(0) for b in draws])
+            assert fit(spec, a, null).q.shape == (64, 0)
+            # The guard is relative, so a resolvable excess is still selected.
+            assert fit(spec, (1 + 1e-9) * a, null).q.size(1) > 0
+
+
+@torch.no_grad()
+def test_permutations_equal_to_the_observation_select_nothing():
+    """Four quads give many sign flips that reproduce the observed contrast."""
+    from weight_features import causal
+    from weight_features.data import Panel, fixture
+    from weight_features.pipeline import tiny_model
+
+    cfg = {
+        "axes": ["risk"],
+        "seed": 2,
+        "eval": 200,
+        "pool_block": 64,
+        "n": 5,
+        "batch": 64,
+    }
+    model = tiny_model("target", "cpu")
+    spec = svd(layers(model)[1].W_down)
+    panels = fixture(cfg)
+    full = panels["risk", "discovery"]
+    quads = [3, 7, 19, 39]
+    panels["risk", "discovery"] = Panel(
+        [full.ids[4 * q + i] for q in quads for i in range(4)],
+        templates=full.templates[quads],
+        clusters=torch.arange(4),
+    )
+    eigen = []
+
+    def save(key, fn):
+        values = fn()
+        if key.startswith("permutation"):
+            eigen.extend(values)
+        return values
+
+    c, info = causal.component(model, 1, spec, panels, "risk", cfg, save=save)
+    top = torch.tensor(eigen, dtype=torch.double)[:, 0]
+    # More than 5% of the draws tie the largest value, which is the observation.
+    assert (top >= top.max() * (1 - 1e-12)).double().mean() > 0.05
+    assert c is None and info == {"rank": 0, "validated": False}
+
+
+@torch.no_grad()
+def test_stiefel_draws_equal_to_the_observation_do_not_validate(monkeypatch):
+    from weight_features import causal
+    from weight_features.data import fixture
+    from weight_features.pipeline import tiny_model
+
+    cfg = {"axes": ["risk"], "seed": 7, "eval": 4, "pool_block": 2, "n": 5, "batch": 64}
+    model, panels = tiny_model("target", "cpu"), fixture(cfg)
+    spec = svd(layers(model)[1].W_down)
+    monkeypatch.setattr(causal, "stiefel", lambda d, k, rng: spec.v)
+    samples = [panels["risk", s] for s in ("discovery", "replication")]
+    x = causal.coordinates(model, layers(model)[1], samples, [spec.v], cfg, None)[0][0]
+    a, b = [
+        causal.statistic(p, "risk", y * spec.s.double())
+        for p, (y, _) in zip(samples, x, strict=True)
+    ]
+    assert a.dtype == torch.double and torch.equal(a, a.T)
+    comp = fit(spec, a, torch.zeros(2, len(a)))
+    args = model, 1, spec, panels, "risk", cfg, comp, "current", causal.direct
+    for given in (None, b):
+        test = causal.validate_component(*args, given)
+        assert test["trace"] == pytest.approx(test["null95"], rel=1e-6)
+        assert not test["validated"]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("arch", ["olmo2", "llama"])
+def test_attention_span_is_orthonormal(arch):
+    from weight_features.experiments import attention_span
+
+    for layer in layers(tiny(arch)):
+        span = attention_span(layer)
+        assert span.dtype == torch.float32 and gram_error(span) < 1e-6
+
+
+def test_overlap_clamps_rounding_but_reports_defects():
+    rng = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        a = svd(torch.randn(32, 48, generator=rng))
+        assert overlap(a, a) == pytest.approx((1.0, 1.0), abs=1e-6)
+        assert max(overlap(a, a)) <= 1.0
+    # The norm error of the CUDA FP32 solver on an H100.
+    bad = Spectrum((1 + 1.2e-4) * a.u, a.s, a.v, a.gap)
+    with pytest.raises(ArithmeticError, match="not orthonormal"):
+        overlap(bad, bad)
 
 
 def test_svd_is_orthonormal_and_keeps_fp32_rank():
@@ -97,8 +282,8 @@ def test_svd_is_orthonormal_and_keeps_fp32_rank():
         for basis in (spec.u, spec.v, spec.v20):
             assert basis.dtype == torch.float32 and gram_error(basis) < 1e-6
         assert spec.s.dtype == spec.full_s.dtype == torch.float32
-        assert max(overlap(spec, spec)) <= 1 + 1e-6
-    assert max(overlap(x, y)) <= 1 + 1e-6
+        assert max(overlap(spec, spec)) <= 1
+    assert max(overlap(x, y)) <= 1
     # FP32 storage noise is visible to an FP64 rank test but is not signal.
     low = torch.randn(96, 7, generator=rng) @ torch.randn(7, 160, generator=rng)
     assert torch.linalg.matrix_rank(low.double()) > 7

@@ -205,6 +205,8 @@ def test_frozen_triad_integration(monkeypatch):
         return Component(q, q.T @ spec.matrix, 1.0), {"rank": 1, "validated": True}
 
     monkeypatch.setattr(causal, "component", freeze)
+    # The dose, the energy gate and the edit must all use Component.apply.
+    monkeypatch.delattr(Component, "matrix")
     report = causal.intervene(
         parent,
         current,
@@ -298,6 +300,36 @@ def test_fixture_requires_exclusive_boolean(bad):
 
     with pytest.raises(ValueError, match="fixture"):
         checkpoints(bad, "cpu")
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_main_disables_tf32_and_restores_it(tmp_path, monkeypatch, allowed):
+    from weight_features import pipeline
+
+    backends = torch.backends.cuda.matmul, torch.backends.cudnn
+    before = [backend.allow_tf32 for backend in backends]
+    seen = []
+
+    def execute(*args):
+        seen.append([backend.allow_tf32 for backend in backends])
+        if len(seen) == 2:
+            raise RuntimeError("failed shard")
+        return {}
+
+    monkeypatch.setattr(pipeline, "execute", execute)
+    flags = ["--config", str(CONFIG), "--output"]
+    try:
+        for backend in backends:
+            backend.allow_tf32 = allowed
+        main(["prepare-data", *flags, str(tmp_path / "a")])
+        assert [backend.allow_tf32 for backend in backends] == [allowed] * 2
+        with pytest.raises(RuntimeError, match="failed shard"):
+            main(["prepare-data", *flags, str(tmp_path / "b")])
+        assert [backend.allow_tf32 for backend in backends] == [allowed] * 2
+    finally:
+        for backend, value in zip(backends, before, strict=True):
+            backend.allow_tf32 = value
+    assert seen == [[False, False]] * 2
 
 
 def test_fingerprints_use_panel_lock_and_head(tmp_path, monkeypatch, capsys):

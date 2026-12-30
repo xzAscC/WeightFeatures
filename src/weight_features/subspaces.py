@@ -104,6 +104,13 @@ class Component:
     def matrix(self):
         return self.q @ self.read
 
+    def apply(self, x):
+        """The FP32 edit vectors (x @ read.T) @ q.T, accumulated in FP64.
+
+        The dense FP32 product loses the energy match when z @ read.T cancels.
+        """
+        return ((x.double() @ self.read.double().T) @ self.q.double().T).float()
+
 
 def orthonormal(q, read, gap, like):
     """Refactor an FP64 product q @ read so that q has orthonormal columns."""
@@ -118,10 +125,13 @@ def fit(spec, contrast, null_eigenvalues, cap=16):
     contrast = contrast.double()
     values, basis = torch.linalg.eigh((contrast + contrast.T) / 2)
     values = values.flip(0)
-    threshold = null_eigenvalues.quantile(0.95, dim=0).clamp_min(0)
-    m = min(cap, len(values) // 2, int((values > threshold).cumprod(0).sum()))
+    threshold = null_eigenvalues.to(values).quantile(0.95, dim=0).clamp_min(0)
+    # eigh and eigvalsh may differ by rounding at the scale of the spectral
+    # norm. A permutation equal to the observation must remain a tie.
+    tol = 1e-12 * torch.maximum(values.abs().max(), threshold.max())
+    m = min(cap, len(values) // 2, int((values > threshold + tol).cumprod(0).sum()))
     gap = float(values[m - 1] - values[m]) if m else 0.0
-    coords = basis.flip(1)[:, :m]
+    coords = basis.flip(1)[:, :m].to(spec.u.device)
     read = (coords.T * spec.s.double()) @ spec.v.double().T
     return orthonormal(spec.u.double() @ coords, read, gap, spec.u)
 

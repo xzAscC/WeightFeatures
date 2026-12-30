@@ -24,6 +24,12 @@ from .subspaces import content_contrast, fit, paired_contrast, population, remov
 
 
 def statistic(sample, name, y, shuffle=None):
+    """Symmetric FP64 contrast, computed identically for data and null draws."""
+    c = contrast(sample, name, y.double(), shuffle)
+    return (c + c.T) / 2
+
+
+def contrast(sample, name, y, shuffle):
     if name in CONTENT:
         domains = sample.domains
         tokens = sample.axis(name).tokens
@@ -67,11 +73,11 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     layer = layers(model)[index]
     samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
     m = comp.q.size(1)
-    scale = spec.s.cpu()
+    scale = spec.s.double().cpu()
     if b is None:
         x = coordinates(model, layer, samples[1:], [spec.v], cfg, None)[0][0][0][0]
         b = statistic(samples[1], name, x * scale)
-    coords = (spec.u.T @ comp.q).cpu()
+    coords = (spec.u.double().T @ comp.q.double()).cpu()
     trace = float((coords.T @ b @ coords).trace())
 
     def stiefel_block(rng, count):
@@ -89,8 +95,10 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
     label = f"stiefel-{role}-{index}-{name}-{m}"
     null = list(null_blocks(cfg, label, seed, spec.v.device, stiefel_block, save))
-    threshold = torch.tensor(null).quantile(0.95).item()
-    return {"trace": trace, "null95": threshold, "validated": trace > threshold}
+    threshold = torch.tensor(null, dtype=torch.double).quantile(0.95).item()
+    # The bases are stored in FP32, so closer traces are ties.
+    validated = trace - threshold > 1e-6 * max(abs(trace), abs(threshold))
+    return {"trace": trace, "null95": threshold, "validated": validated}
 
 
 def component(model, index, spec, panels, name, cfg, *, save=direct):
@@ -102,10 +110,11 @@ def component(model, index, spec, panels, name, cfg, *, save=direct):
     samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
     seed = int(digest([cfg["seed"], index, name])[:15], 16)
     observed = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0]
-    y = observed[0][0] * spec.s.cpu()
+    scale = spec.s.double().cpu()
+    y = observed[0][0] * scale
     try:
         a = statistic(samples[0], name, y)
-        b = statistic(samples[1], name, observed[1][0] * spec.s.cpu())
+        b = statistic(samples[1], name, observed[1][0] * scale)
     except ValueError as exc:
         if str(exc) not in ("no matched tokens", "template missing a split"):
             raise
@@ -119,7 +128,7 @@ def component(model, index, spec, panels, name, cfg, *, save=direct):
 
     label = f"permutation-current-{index}-{name}"
     eigen = list(null_blocks(cfg, label, seed, "cpu", permutation, save))
-    comp = fit(spec, a.to(spec.u), spec.u.new_tensor(eigen))
+    comp = fit(spec, a, torch.tensor(eigen, dtype=torch.double))
     m = comp.q.size(1)
     if not m:
         return None, empty
@@ -223,7 +232,7 @@ def validate_retained(
 def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
     """Freeze control directions and their achievable post-norm energy ranges."""
     y, z = read_calibration(model, layer, cal, cfg)
-    delta = sign * z @ c.matrix.T
+    delta = sign * c.apply(z)
     rng = torch.Generator(device=z.device).manual_seed(seed)
     controls = []
     ceiling = dose_energy(layer.mlp_post, y, delta).mean().item()
@@ -233,7 +242,7 @@ def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
             mismatch = prefix_mismatch(c, ctrl, z)
             if mismatch > 1e-5 * max(1.0, delta.norm(dim=-1).max().item()):
                 raise ArithmeticError("single-layer control changed read energy")
-            move = sign * z @ ctrl.matrix.T
+            move = sign * ctrl.apply(z)
             grid = None
             if layer.post:
                 grid = dose_grid(
@@ -360,12 +369,12 @@ def intervene(
             identity = ["evaluation", role, name, beta]
             energy = dose_energy(layer.mlp_post, y, beta * delta)
             requested = energy.mean().item()
-            with edit(layer, c.matrix, beta, transplant=transplant):
+            with edit(layer, c, beta, transplant=transplant):
                 edited = evaluate(score, model, [*identity, "edit"])
             draws = defaultdict(list)
             errors, details = [], []
             for space, draw, ctrl, samples, mismatch in controls:
-                move = sign * z @ ctrl.matrix.T
+                move = sign * ctrl.apply(z)
 
                 def control_energy(a, move=move, y=y):
                     return dose_energy(layer.mlp_post, y, a * move)
@@ -393,7 +402,7 @@ def intervene(
                         "matched": matched,
                     }
                 )
-                with edit(layer, ctrl.matrix, alpha, transplant=transplant):
+                with edit(layer, ctrl, alpha, transplant=transplant):
                     draws[space].append(
                         evaluate(score, model, [*identity, space, draw, alpha])
                     )

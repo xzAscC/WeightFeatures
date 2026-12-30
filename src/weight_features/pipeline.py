@@ -346,9 +346,10 @@ def main(argv=None):
         parser.error("--mode is only valid for intervene")
     torch.set_num_threads(1 if cfg.get("fixture") else min(8, torch.get_num_threads()))
     torch.manual_seed(cfg["seed"])
-    # TF32 rounds matmul inputs to 10 mantissa bits on recent GPUs.
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    tf32 = [
+        (backend, backend.allow_tf32)
+        for backend in (torch.backends.cuda.matmul, torch.backends.cudnn)
+    ]
 
     def expired(*_):
         raise TimeoutError("shard exceeded 55 minutes")
@@ -356,6 +357,9 @@ def main(argv=None):
     previous = signal.signal(signal.SIGALRM, expired)
     signal.alarm(3300)
     try:
+        # TF32 rounds matmul inputs to 10 mantissa bits on recent GPUs.
+        for backend, _ in tf32:
+            backend.allow_tf32 = False
         resolved = resolve_inputs(args, cfg)
         inputs = resolved[0]
         code = {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")}
@@ -419,3 +423,5 @@ def main(argv=None):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+        for backend, allowed in tf32:
+            backend.allow_tf32 = allowed

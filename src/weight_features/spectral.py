@@ -1,4 +1,4 @@
-"""FP32 spectral diagnostics and precision sensitivity controls."""
+"""FP64 spectral decompositions with FP32 outputs and precision controls."""
 
 from dataclasses import dataclass
 
@@ -48,10 +48,14 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
 def overlap(a, b):
     if not len(a.s) or not len(b.s):
         return (0.0, 0.0)
-    return tuple(
-        ((x.T @ y).square().sum() / x.shape[1]).item()
-        for x, y in ((a.u, b.u), (a.v, b.v))
-    )
+    result = []
+    for x, y in ((a.u, b.u), (a.v, b.v)):
+        value = ((x.double().T @ y.double()).square().sum() / x.shape[1]).item()
+        # Clamp FP32 storage rounding only. A larger excess is a solver defect.
+        if not value <= 1 + 1e-5:
+            raise ArithmeticError("overlap of bases that are not orthonormal")
+        result.append(min(1.0, value))
+    return tuple(result)
 
 
 def stiefel(d, k, rng):

@@ -51,15 +51,20 @@ def group_gate(current, parent, scorer, epsilon=0.03):
     return result
 
 
+def write(target, x):
+    """FP32 write of a Component, or of a dense [width, inputs] matrix."""
+    if isinstance(target, Component):
+        return target.apply(x)
+    return F.linear(x.float(), target.float())
+
+
 @contextmanager
-def edit(layer, matrix, alpha, *, transplant=False):
+def edit(layer, target, alpha, *, transplant=False):
     sign = 1 if transplant else -1
 
     def hook(module, args, out):
         with torch.autocast(device_type=out.device.type, enabled=False):
-            return out.float() + sign * alpha * F.linear(
-                args[0].float(), matrix.float()
-            )
+            return out.float() + sign * alpha * write(target, args[0])
 
     handle = layer.down.register_forward_hook(hook)
     try:
@@ -74,12 +79,20 @@ def random_write(component, rng, span=None):
     if m == 0 or 2 * m > (d if span is None else span.size(1)):
         raise ValueError("insufficient orthogonal dimensions")
     qd = q.double()
+    if not torch.isfinite(qd).all():
+        raise ValueError("nonfinite component")
     x = torch.randn(d, m, device=q.device, dtype=torch.double, generator=rng)
     if span is not None:
         # Remove solver error from the projector, but reject any other basis.
-        u, r = torch.linalg.qr(span.double())
-        if (r.diagonal().abs() - 1).abs().max() > 1e-3:
+        sd = span.double()
+        eye = torch.eye(sd.size(1), device=sd.device, dtype=torch.double)
+        if (
+            sd.size(1) > d
+            or not torch.isfinite(sd).all()
+            or (sd.T @ sd - eye).abs().max() > 1e-3
+        ):
             raise ValueError("span is not orthonormal")
+        u = torch.linalg.qr(sd).Q
         if not torch.allclose(u @ (u.T @ qd), qd, atol=2e-5):
             raise ValueError("component outside span")
         x = u @ (u.T @ x)
@@ -87,15 +100,15 @@ def random_write(component, rng, span=None):
     x = x - basis @ (basis.T @ x)
     if torch.linalg.matrix_rank(x, atol=1e-6) < m:
         raise ValueError("insufficient orthogonal dimensions")
-    return Component(torch.linalg.qr(x).Q.to(q), component.read, component.gap)
+    # QR alone fixes the sign of each column, so controls would not be symmetric.
+    q_ctrl, r = torch.linalg.qr(x)
+    q_ctrl = q_ctrl * torch.where(r.diagonal() < 0, -1.0, 1.0)
+    return Component(q_ctrl.to(q), component.read, component.gap)
 
 
 def prefix_mismatch(component, control, z):
-    z = z.double()
-    a, b = [
-        ((z @ c.read.double().T) @ c.q.double().T).norm(dim=-1)
-        for c in (component, control)
-    ]
+    """Largest norm difference between the FP32 edits that are applied."""
+    a, b = [c.apply(z).double().norm(dim=-1) for c in (component, control)]
     return (a - b).abs().max().item()
 
 
@@ -155,9 +168,9 @@ def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
     sign = 1 if transplant else -1
     report = []
     with ExitStack() as stack:
-        for (layer, matrix), target in zip(layers_and_controls, targets, strict=True):
+        for (layer, control), target in zip(layers_and_controls, targets, strict=True):
             y, z = calibrate(layer)
-            delta = sign * z @ matrix.T
+            delta = sign * write(control, z)
 
             def energies(a, layer=layer, y=y, delta=delta):
                 return dose_energy(layer.mlp_post, y, a * delta)
@@ -176,7 +189,7 @@ def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
                     "max_abs_mismatch": (energies(alpha) - target).abs().max().item(),
                 }
             )
-            stack.enter_context(edit(layer, matrix, alpha, transplant=transplant))
+            stack.enter_context(edit(layer, control, alpha, transplant=transplant))
         yield report
 
 
