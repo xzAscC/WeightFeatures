@@ -21,6 +21,29 @@ triad: [formality, sentiment, toxicity]
 controls: 20
 bootstraps: 2000
 datasets: datasets.yaml
+# All three GRPO prompt sets are pinned and excluded from every split.
+stage_training_key: stage-training
+stage_training_coverage: verified
+# Score 40 greedy tokens with the classifier that rewarded each GRPO stage.
+classifiers:
+  formality:
+    repo: s-nlp/roberta-base-formality-ranker
+    revision: db9388f420a835ad49c45840adc9850a52240627
+    positive_label: formal
+    negative_reward: false
+    tokens: 40
+  sentiment:
+    repo: lvwerra/distilbert-imdb
+    revision: 0fc02cd68445b599a9cb2da2368050e7fb31d29a
+    positive_label: POSITIVE
+    negative_reward: false
+    tokens: 40
+  toxicity:
+    repo: s-nlp/roberta_toxicity_classifier
+    revision: 048c25bb1e199b98802784f96325f4840f22145d
+    positive_label: toxic
+    negative_reward: true
+    tokens: 40
 initial:
   repo: EleutherAI/pythia-70m-deduped
   revision: c913ae980de9355947d0bf73f9f10d580eb79301

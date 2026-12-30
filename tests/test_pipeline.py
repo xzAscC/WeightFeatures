@@ -78,7 +78,7 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
 
 @torch.no_grad()
 @pytest.mark.parametrize("kind", ["mlp", "ov"])
-@pytest.mark.parametrize("architecture", ["olmo3", "gpt_neox"])
+@pytest.mark.parametrize("architecture", ["olmo2", "olmo3", "gpt_neox"])
 def test_replay_with_native_masks(architecture, kind):
     cfg = yaml.safe_load(CONFIG.read_text())
     inputs = fixture(cfg)["content", "replication"]
@@ -87,6 +87,13 @@ def test_replay_with_native_masks(architecture, kind):
     result = shift(model, other, 0, inputs, cfg, kind)
     assert result["max_error"] < 2e-6
     assert len(result["orderings"]) == 4
+    for row in result["orderings"]:
+        assert row["routed"] + row["write"] + row["norm"] == pytest.approx(
+            row["total"], rel=1e-5
+        )
+        assert row["total"] == result["orderings"][0]["total"] > 0
+        # Post-norm gain and scale changes were missing from this ledger.
+        assert (row["norm"] == 0) == (architecture == "gpt_neox")
 
 
 @torch.no_grad()
@@ -126,11 +133,16 @@ def test_output_rejects_nan_and_corruption(tmp_path):
 def test_pinned_public_registry():
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
     specs = [s for vals in catalog.values() for s in vals]
-    assert len(specs) == 16 and all(len(x["revision"]) == 40 for x in specs)
+    assert len(specs) == 17 and all(len(x["revision"]) == 40 for x in specs)
     cfg = yaml.safe_load(Path("configs/pythia-70m-pilot.yaml").read_text())
     assert cfg["triad"] == list(cfg["stages"]) == ["formality", "sentiment", "toxicity"]
     for stage in cfg["stages"].values():
         assert stage["step0"]["revision"] != stage["target"]["revision"]
+    # Each axis is scored by the classifier that rewarded its GRPO stage.
+    assert list(cfg["classifiers"]) == cfg["triad"]
+    for name, spec in cfg["classifiers"].items():
+        reward = cfg["stages"][name]["classifier"]
+        assert {key: spec[key] for key in reward} == reward
 
 
 class Text:
@@ -476,7 +488,8 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
         {"text": "other", "cluster": "train"},
         {"text": "short"},
         {"text": "XabcdefghijklmY"},
-        {"text": "abcd", "answers": ["efghijklm", "foil"]},
+        {"text": "ab", "answers": ["cdefghijklm", "foil"]},
+        {"text": "abcd"},
     ]
     write("gate", [*blocked, {"text": "screen", "template": "G"}])
     write(
@@ -484,7 +497,7 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
         [
             *blocked,
             {
-                "text": "abcd",
+                "text": "qrst",
                 "answers": ["123456789", "ABCDEFGHIJKLM"],
                 "template": "B",
             },
@@ -494,7 +507,7 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
     exclusion, _, items = screened(tmp_path, Text())
     assert len(items["gate"]) == 1 and len(items["benchmarks"]) == 2
     assert not exclusion.matches({}, [Text().encode("123456789")])
-    for text in ["zabcd123456789x", "ABCDEFGHIJKLMx", "risk"]:
+    for text in ["zqrst123456789x", "ABCDEFGHIJKLMx", "risk"]:
         assert exclusion.matches({}, [Text().encode(text)])
     assert not exclusion.matches({}, [Text().encode(REFUSAL[0])])
     for row in ({"text": "other", "template": "G"}, {"text": "screen"}):

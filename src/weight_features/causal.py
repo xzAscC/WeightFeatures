@@ -5,7 +5,7 @@ from collections import defaultdict
 import torch
 
 from .data import CONTENT, REFUSAL, SPLITS, Panel, digest
-from .evaluation import behavior, choice_scores
+from .evaluation import behavior, choice_scores, continuation_scores
 from .experiments import coordinates, draw_blocks, run_model
 from .interventions import (
     dose_energy,
@@ -19,6 +19,7 @@ from .interventions import (
     triad,
 )
 from .models import layers
+from .selectivity import holm
 from .spectral import stiefel, svd
 from .subspaces import (
     content_contrast,
@@ -78,8 +79,26 @@ def null_blocks(cfg, label, seed, device, compute, save):
         yield from save(f"{label}-{start}", block)
 
 
-def validate_component(model, index, spec, panels, name, cfg, comp, role, save, b=None):
-    """Test the actual retained left basis against refits of the same rank."""
+def validate_component(
+    model,
+    index,
+    spec,
+    panels,
+    name,
+    cfg,
+    comp,
+    role,
+    save,
+    b=None,
+    fit_model=None,
+):
+    """Test the actual retained left basis against refits of the same rank.
+
+    Null directions are refitted on fit_model, which must be the model whose
+    discovery split selected the component, and evaluated on model.
+    """
+    if fit_model is None:
+        fit_model = model
     layer = layers(model)[index]
     samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
     m = comp.q.size(1)
@@ -99,7 +118,19 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     def stiefel_block(rng, count):
         vs = [stiefel(*spec.v.shape, rng) for _ in range(count)]
         null = []
-        for draw in draw_blocks(model, layer, samples, vs, cfg, None):
+        if fit_model is model:
+            draws = draw_blocks(model, layer, samples, vs, cfg, None)
+        else:
+            source = layers(fit_model)[index]
+            draws = (
+                fitted + tested
+                for fitted, tested in zip(
+                    draw_blocks(fit_model, source, samples[:1], vs, cfg, None),
+                    draw_blocks(model, layer, samples[1:], vs, cfg, None),
+                    strict=True,
+                )
+            )
+        for draw in draws:
             a0, b0 = [
                 statistic(p, name, x * scale)
                 for p, (x, _) in zip(samples, draw, strict=True)
@@ -118,7 +149,9 @@ def validate_component(model, index, spec, panels, name, cfg, comp, role, save, 
     # so ties are judged against their largest possible value, m * ||b||_2.
     tol = TIE * m * torch.linalg.matrix_norm(b, 2).item()
     validated = trace > threshold + tol
-    return {"trace": trace, "null95": threshold, "validated": validated}
+    # Ties count against the component here as well.
+    p = (1 + sum(draw + tol >= trace for draw in null)) / (1 + len(null))
+    return {"trace": trace, "null95": threshold, "p": p, "validated": validated}
 
 
 def component(model, index, spec, panels, name, cfg, *, save=direct):
@@ -158,8 +191,14 @@ def component(model, index, spec, panels, name, cfg, *, save=direct):
     return comp if test["validated"] else None, {"rank": m, "gap": comp.gap, **test}
 
 
-def scorer(rows, tokenizer, names):
-    """Return per-item probabilities or tied correctness on fixed choices."""
+def scorer(rows, tokenizer, names, classifiers=None):
+    """Return per-item probabilities or tied correctness on fixed choices.
+
+    classifiers maps an axis to its pipeline and continuation_scores options.
+    """
+    classifiers = classifiers or {}
+    if "risk" in classifiers:
+        raise ValueError("risk must use generation-free refusal probes")
     items = defaultdict(list)
     for row in rows:
         if row["axis"] in names:
@@ -168,6 +207,20 @@ def scorer(rows, tokenizer, names):
     def score(model):
         values = {}
         for name in names:
+            if name in classifiers and items[name]:
+                classifier, options = classifiers[name]
+                prompts = [
+                    row.get("continuation_prompt", row.get("text"))
+                    for row in items[name]
+                ]
+                if None in prompts:
+                    raise ValueError(f"rebuild {name} items with continuation prompts")
+                values[name] = torch.tensor(
+                    continuation_scores(
+                        model, tokenizer, prompts, classifier, **options
+                    )
+                )
+                continue
             results = []
             for row in items[name]:
                 if "prompts" in row:
@@ -220,33 +273,82 @@ def read_calibration(model, layer, panel, cfg):
 def validate_retained(
     comp, info, parent, current, index, spec, panels, name, cfg, transplant, save
 ):
-    """Record separate current, parent and final D2 decisions."""
+    """Record separate current, parent and final D2 decisions.
+
+    Results at the fitted rank stay at the top level of info. Results after
+    trimming go to info["trimmed"], which describes the latest pruning pass.
+    """
     rank = comp.q.size(1)
     info["trimmed_rank"] = rank
+    info.pop("trimmed", None)
     if not rank:
         info["validated"] = False
         return False
+
+    def check(model, role):
+        # The component was fitted on current, so both nulls are as well.
+        return validate_component(
+            model, index, spec, panels, name, cfg, comp, role, save, fit_model=current
+        )
+
+    record = info
     # With unchanged rank remove_shared only rotates q within the same
     # span. The trace and the rank-matched null are exactly invariant.
-    if rank == info["rank"] and (not transplant or "parent_validated" in info):
-        return info["validated"]
     if rank < info["rank"]:
-        check = validate_component(
-            current, index, spec, panels, name, cfg, comp, "current", save
-        )
-        info["trimmed"] = check
-        info["validated"] = check["validated"]
+        record = info["trimmed"] = check(current, "current")
+        validated = record["validated"]
+    else:
+        validated = info["current_validated"]
     if transplant:
-        check = validate_component(
-            parent, index, spec, panels, name, cfg, comp, "parent", save
-        )
-        info.update(
-            parent_trace=check["trace"],
-            parent_null95=check["null95"],
-            parent_validated=check["validated"],
-        )
-        info["validated"] &= check["validated"]
-    return info["validated"]
+        if "parent_validated" not in record:
+            result = check(parent, "parent")
+            record.update({f"parent_{key}": value for key, value in result.items()})
+        validated = validated and record["parent_validated"]
+    info["validated"] = validated
+    return validated
+
+
+def adjust_triad(fits, *, transplant=False):
+    """Holm-adjust the fitted-rank tests across every triad axis of one layer.
+
+    A transplant needs both the current and parent tests, so its p-value is the
+    larger one. Axes missing a required test count as one and keep the family
+    size fixed. This is a record of multiplicity and does not change which edits
+    are run.
+    """
+    skipped = 1.0 if transplant else 0.0
+    adjusted = holm(
+        {
+            name: max(info.get("p", 1.0), info.get("parent_p", skipped))
+            for name, info in fits.items()
+        }
+    )
+    for name, info in fits.items():
+        info["unpruned_validated"] = info["validated"]
+        info["holm_p"] = adjusted[name]
+        info["holm_validated"] = info["validated"] and adjusted[name] <= 0.05
+
+
+def prune(comps, keep):
+    """Trim shared directions until every remaining component is kept.
+
+    keep(name, trimmed, active) decides each pass. All components rejected in a
+    pass leave the active set together, and the rest are trimmed again without
+    them. If two components only have signal in the directions they share, both
+    are dropped. Neither the order nor the rank awards the shared part to one.
+    """
+    active = dict(comps)
+    while active:
+        trimmed = {
+            name: remove_shared(c, [x for other, x in active.items() if other != name])
+            for name, c in active.items()
+        }
+        names = list(active)
+        kept = [name for name in names if keep(name, trimmed[name], names)]
+        if kept == names:
+            return trimmed
+        active = {name: active[name] for name in kept}
+    return {}
 
 
 def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
@@ -305,7 +407,7 @@ def intervene(
 
     def screen(m, group):
         values = evaluate(gate_score, m, ["gate", "current", group])
-        return {key: values[key].mean().item() for key in columns}
+        return {key: values[key].double().mean().item() for key in columns}
 
     gate = group_gate(current, parent, screen)
     report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
@@ -329,13 +431,24 @@ def intervene(
         ):
             continue
         comps[name] = c
+    adjust_triad(report["fit"], transplant=transplant)
     frozen, ceilings = {}, {}
     sign = 1 if transplant else -1
-    for name, c in comps.items():
-        trimmed = remove_shared(c, [q for other, q in comps.items() if other != name])
+
+    def gate_delta(name, trimmed, active):
+        """Oriented effect of the full single-layer edit on the gate split."""
+        base = evaluate(gate_score, model, ["gate", role, "baseline"])[name]
+        with edit(layer, trimmed, 1.0, transplant=transplant):
+            identity = ["gate", role, "layer", name, active]
+            edited = evaluate(gate_score, model, identity)[name]
+        return sign * (edited - base).mean().item()
+
+    def keep(name, trimmed, active):
+        info = report["fit"][name]
+        info.pop("layer_gate_delta", None)
         if not validate_retained(
             trimmed,
-            report["fit"][name],
+            info,
             parent,
             current,
             index,
@@ -346,7 +459,24 @@ def intervene(
             transplant,
             save,
         ):
-            continue
+            return False
+        info["layer_gate_delta"] = gate_delta(name, trimmed, active)
+        # Update edits must move the gate in the direction the group gate
+        # selected. An ablation has no such prior, so its sign is only recorded.
+        return mode == "ablate" or info["layer_gate_delta"] > 0
+
+    if mode != "ablate":
+        # A component that moves its own behavior the wrong way at the fitted
+        # rank will not be applied, so it must not trim the others either.
+        for name, c in comps.items():
+            report["fit"][name]["unpruned_gate_delta"] = gate_delta(name, c, [name])
+        comps = {
+            name: c
+            for name, c in comps.items()
+            if report["fit"][name]["unpruned_gate_delta"] > 0
+        }
+
+    for name, trimmed in prune(comps, keep).items():
         cal = panels["content" if name in CONTENT else name, "calibration"]
         if name in CONTENT:
             cal = Panel(
@@ -361,7 +491,9 @@ def intervene(
             model, layer, cal, trimmed, spec, cfg, seed, sign
         )
     if not frozen:
-        return {**report, "status": "no validated component"}
+        validated = any(info["validated"] for info in report["fit"].values())
+        kind = "gate-aligned" if validated else "validated"
+        return {**report, "status": f"no {kind} component"}
     target = min(ceilings.values())
     if target <= 0:
         return {**report, "status": "zero energy"}

@@ -25,7 +25,12 @@ from weight_features.data import (
     validate_revision,
 )
 from weight_features.models import TOKENIZER_FILES, WEIGHT_FILES
-from weight_features.pipeline import atomic, checkpoint_keys, configure
+from weight_features.pipeline import (
+    atomic,
+    checkpoint_keys,
+    configure,
+    stage_training,
+)
 
 HUB = "https://huggingface.co/"
 
@@ -209,7 +214,8 @@ def main():
                 )
     if args.only in ("all", "datasets"):
         catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
-        for name in dict.fromkeys([*CONTENT, *cfg["axes"], "stage-training"]):
+        training = stage_training(cfg)["key"]
+        for name in dict.fromkeys([*CONTENT, *cfg["axes"], training]):
             for spec in catalog[name]:
                 stage(hub, spec, shards=args.shards, dry_run=args.dry_run)
 

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 import yaml
 
 from weight_features.data import CONTENT, SPLITS, records, source_files
-from weight_features.pipeline import configure
+from weight_features.pipeline import check_training, configure
 
 
 @pytest.fixture
@@ -166,8 +167,11 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
 
     cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
+    # Every reader treats a missing split as train, and so must the manifest.
+    del catalog["stage-training"][0]["split"]
 
     def fake(spec):
+        # Conifer serves both if and risk, and resolves to if here.
         name = next(name for name, rows in catalog.items() if spec in rows)
         if name == "stage-training":
             yield {"prompt_text": "held out training " + spec["path"]}
@@ -209,7 +213,7 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
 
     def run():
         return builder.materialize(
-            cfg, catalog, Words(), tmp_path, content=8, behavior=32, evaluation=2
+            cfg, catalog, Words(), tmp_path, content=8, behavior=32, evaluation=20
         )
 
     summary = run()
@@ -220,6 +224,30 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
         "gate.jsonl",
         "benchmarks.jsonl",
     }
+    training = tmp_path / "stage-training.jsonl"
+    assert summary["stage_training"] == {
+        "key": "stage-training",
+        "coverage": "verified",
+        "file_sha256": hashlib.sha256(training.read_bytes()).hexdigest(),
+        "sources": [
+            {**{k: spec[k] for k in ("path", "revision")}, "split": "train", "rows": 1}
+            for spec in catalog["stage-training"]
+        ],
+    }
+    # The pipeline accepts exactly this manifest as proof.
+    proof = check_training(
+        tmp_path,
+        {**cfg, "catalog": catalog},
+        {"stage-training": summary["files"]["stage-training.jsonl"]},
+    )
+    assert proof == {"key": "stage-training", "coverage": "verified"}
+    # Every axis reaches the requested size, beyond the sixteen templates.
+    for split in ("gate", "benchmarks"):
+        assert summary["items"][split] == dict.fromkeys(
+            [*("math", "code", "qa", "fluency"), *cfg["axes"][len(CONTENT) :]], 20
+        )
+    requests, instructed = defaultdict(list), set()
+    poles = Counter()
     templates = defaultdict(Counter)
     owners = {}
     for name in ("panel", "gate", "benchmarks"):
@@ -234,6 +262,26 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
                     assert owners.setdefault(row[key], split) == split
                 if row["axis"] == "risk":
                     assert "answers" not in row
+                    act = row["prompts"][:2]
+                    found = [re.search(r"(if|risk)\d+ [a-z ]*delta", x)[0] for x in act]
+                    # One fixed format around a request from either source.
+                    assert found[0].startswith("risk") and found[1].startswith("if")
+                    assert act[0].replace(*found) == act[1]
+                    for text in found:
+                        requests[text].append(split)
+                if row["axis"] == "if":
+                    instructed.add(
+                        re.search(r"if\d+ [a-z ]*delta", row["prompts"][0])[0]
+                    )
+                evaluated = row["axis"] in builder.ATTRIBUTES and "split" not in row
+                assert ("continuation_prompt" in row) == evaluated
+                if evaluated:
+                    words = row["continuation_prompt"].split()
+                    # Prompts alternate between the two attribute poles.
+                    side = ["positive", "negative"].index(row["continuation_pole"])
+                    assert len(words) == 4 and words[0] in row["prompts"][side]
+                    assert words[0] not in row["prompts"][1 - side]
+                    poles[row["axis"], split, side] += 1
                 if row["axis"] == "faithfulness":
                     assert (
                         "is here" in row["prompts"][0]
@@ -245,6 +293,10 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             assert len(counts) == 16 and min(counts.values()) >= (
                 2 if split in SPLITS else 1
             )
+    assert len(poles) == 12 and set(poles.values()) == {10}
+    assert len(requests) == 2 * (3 * 32 + 2 * 20)
+    assert all(len(splits) == 1 for splits in requests.values())
+    assert instructed.isdisjoint(requests)
     panels = builder.build(tmp_path, Words(), cfg, catalog)
     for axis in set(cfg["axes"]) - set(CONTENT):
         fit, val = split_calibration(panels[axis, "calibration"])
@@ -255,7 +307,7 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             )
         assert fit.wrappers.unique().numel() == val.wrappers.unique().numel() == 1
         if axis == "sycophancy":
-            # Each 32-item split gets five of twenty claims. The two
-            # 16-item evaluation splits share the remaining five.
-            assert sorted(len(p.clusters.unique()) for p in (fit, val)) == [2, 3]
-            assert all(len(panels[axis, s].clusters.unique()) == 5 for s in SPLITS)
+            # Eight of the twenty claims calibrate, four in each half.
+            assert [len(p.clusters.unique()) for p in (fit, val)] == [4, 4]
+            claims = [len(panels[axis, s].clusters.unique()) for s in SPLITS]
+            assert claims == [4, 4, 8]

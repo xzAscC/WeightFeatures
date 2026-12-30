@@ -18,9 +18,10 @@ triad:
 - math
 - qa
 - risk
-controls: 5
+controls: 20
 bootstraps: 2000
 datasets: datasets.yaml
+stage_training_coverage: unverified_pretraining
 initial:
   repo: allenai/Olmo-3-1025-7B
   revision: f129a5d178fd784d802a521d6f388c6df6988fd6

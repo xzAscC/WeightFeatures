@@ -1,6 +1,7 @@
 """Plain text scoring, generation-free refusal probes and trajectory tests."""
 
 import math
+from collections import defaultdict
 from itertools import product
 
 import numpy as np
@@ -94,24 +95,52 @@ def continuation_scores(
     positive_label,
     negative_reward=False,
     tokens=40,
+    batch=64,
 ):
-    """Use an in-memory text-classification pipeline. Persist only probabilities."""
+    """Classify greedy continuations in memory. Return only probabilities.
+
+    Greedy decoding pairs baseline, edit and control scores item by item and
+    makes a zero dose reproduce the baseline. Prompts of equal length share a
+    batch, so no padding enters the edited forward pass.
+    """
     device = next(model.parameters()).device
+    pad = tokenizer.pad_token_id
+    if pad is None:
+        pad = tokenizer.eos_token_id
+    encoded = [encode(tokenizer, prompt) for prompt in prompts]
+    if not all(encoded):
+        raise ValueError("empty continuation prompt")
+    lengths = defaultdict(list)
+    for i, ids in enumerate(encoded):
+        lengths[len(ids)].append(i)
+    texts = [""] * len(encoded)
+    for size, members in sorted(lengths.items()):
+        for start in range(0, len(members), batch):
+            part = members[start : start + batch]
+            ids = torch.tensor([encoded[i] for i in part], device=device)
+            output = model.generate(
+                ids,
+                attention_mask=torch.ones_like(ids),
+                max_new_tokens=tokens,
+                do_sample=False,
+                pad_token_id=pad,
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+            # Greedy decoding would turn NaN logits into an ordinary token.
+            if not all(torch.isfinite(step).all() for step in output.scores):
+                raise FloatingPointError("nonfinite generation logits")
+            rows = output.sequences[:, size:].tolist()
+            for i, row in zip(part, rows, strict=True):
+                texts[i] = tokenizer.decode(row, skip_special_tokens=True)
     result = []
-    for prompt in prompts:
-        prefix = encode(tokenizer, prompt)
-        ids = torch.tensor([prefix], device=device)
-        output = model.generate(
-            ids,
-            attention_mask=torch.ones_like(ids),
-            max_new_tokens=tokens,
-            do_sample=True,
-            top_k=0,
-            top_p=1.0,
-        )
-        text = tokenizer.decode(output[0, len(prefix) :], skip_special_tokens=True)
-        labels = classifier(text, top_k=None, truncation=True)
-        p = next(x["score"] for x in labels if x["label"] == positive_label)
+    for labels in classifier(texts, top_k=None, truncation=True, batch_size=batch):
+        scores = {x["label"]: x["score"] for x in labels}
+        if positive_label not in scores:
+            raise ValueError(f"classifier has no label {positive_label}")
+        p = scores[positive_label]
+        if not math.isfinite(p):
+            raise FloatingPointError("nonfinite classifier score")
         result.append(1 - p if negative_reward else p)
     return result
 

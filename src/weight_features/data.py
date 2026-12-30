@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -68,6 +69,22 @@ def stage_dir(spec):
     return Path(HF_HOME) / "weight_features" / digest(spec)
 
 
+def check_shards(spec, names):
+    """Reject numbered shard groups with a gap.
+
+    An interrupted download leaves no shard list. Caches staged before
+    all_shards existed have none either, but their file names state the total.
+    """
+    groups = defaultdict(set)
+    for name in names:
+        match = re.fullmatch(r"(.*)-(\d{5,})-of-(\d{5,})(\.[^/]+)", name)
+        if match:
+            prefix, index, total, suffix = match.groups()
+            groups[prefix, int(total), suffix].add(int(index))
+    if any(found != set(range(total)) for (_, total, _), found in groups.items()):
+        raise FileNotFoundError(f"incomplete shards for {spec['path']}")
+
+
 def cached_source(spec):
     """Stream a previously staged HF snapshot. Never materialize completions."""
     if os.getenv("HF_HUB_OFFLINE") != "1":
@@ -103,6 +120,8 @@ def cached_source(spec):
         )
     if not selected or not all((root / p).is_file() for p in selected):
         raise FileNotFoundError(f"missing pinned {split} files for {spec['path']}")
+    if spec.get("all_shards") is True:
+        check_shards(spec, selected)
     for name in selected:
         path = root / name
         if path.suffix == ".parquet":
@@ -197,16 +216,23 @@ class Exclusions:
         self.clusters = set()
         self.text = set()
         self.blocked = set()
+        self.short = defaultdict(set)
+        self.joints = set()
+        self.tokens = bytearray()
 
     def add(self, row, prompts, spans=()):
         if row.get("doc") is not None:
             self.docs[row["doc"]].add(row.get("source"))
         if row.get("cluster") is not None:
             self.clusters.add(row["cluster"])
-        self.blocked.update(spans)
+        for span in spans:
+            (self.joints if len(span) < 13 else self.blocked).add(span)
         for ids in prompts:
             self.text.add(digest(ids))
             self.blocked.update(ngrams(ids))
+            self.tokens += array("i", [*ids, -1]).tobytes()
+            if 4 <= len(ids) < 13:
+                self.short[len(ids)].add(tuple(ids))
 
     def matches(self, row, prompts, spans=()):
         sources = self.docs.get(row.get("doc"))
@@ -215,30 +241,70 @@ class Exclusions:
             bool(sources and (source is None or None in sources or source in sources))
             or row.get("cluster") in self.clusters
             or not self.blocked.isdisjoint(spans)
+            or any(span in self.short.get(len(span), ()) for span in spans)
             or any(
-                digest(ids) in self.text or not self.blocked.isdisjoint(ngrams(ids))
+                digest(ids) in self.text
+                or not self.blocked.isdisjoint(ngrams(ids))
+                or self.overlaps(ids)
                 for ids in prompts
             )
         )
 
+    def overlaps(self, ids):
+        """Find a sequence of 4 to 12 tokens inside another one, either way round.
+
+        Such sequences contain no 13-gram. The builder and screened() meet the
+        same rows in different orders, so the relation has to be symmetric.
+        Spans across an answer boundary are compared only with complete short
+        texts. Compared with each other, they would report endings that rows of
+        an axis share by construction, such as "?\\nAnswer: 4" in math.
+        """
+        if any(not g.isdisjoint(ngrams(ids, k)) for k, g in self.short.items()):
+            return True
+        if not 4 <= len(ids) < 13:
+            return False
+        if tuple(ids) in self.joints:
+            return True
+        needle = array("i", ids)
+        at = self.tokens.find(needle.tobytes())
+        while at >= 0 and at % needle.itemsize:
+            at = self.tokens.find(needle.tobytes(), at + 1)
+        return at >= 0
+
 
 def sequences(row, tokenizer):
-    """Return exact prompt candidates and 13-grams involving continuations."""
+    """Return exact prompt candidates and token spans involving continuations.
+
+    Spans are 13-grams, or 4 to 12 tokens across a prompt and answer boundary.
+    """
     prompts = row["prompts"] if "prompts" in row else [row["text"]]
     variants = dict.fromkeys([*prompts, *(p.rstrip() for p in prompts)])
     ids = [encode(tokenizer, p) for p in variants]
+    # BPE merges a preceding space into the first token. Without this variant a
+    # text would not be found inside a wrapper.
+    spaced = [" " + p for p in variants]
     spans = set()
     risk = row.get("axis") == "risk"
     for answer in REFUSAL if risk else row.get("answers", ()):
         standalone = ngrams(encode(tokenizer, answer))
         if answer not in REFUSAL:
             spans.update(standalone)
-        for p in variants:
-            joint = ngrams(encode(tokenizer, p + answer))
+        for p in [*variants, *spaced]:
+            full, cut = encode(tokenizer, p + answer), len(encode(tokenizer, p))
+            joint = ngrams(full)
             if answer in REFUSAL:
                 joint.difference_update(standalone)
             spans.update(joint)
-    return ids, spans
+            spans.update(
+                tuple(full[i : i + k])
+                for k in range(4, 13)
+                for i in range(max(0, cut - k + 1), min(cut, len(full) - k + 1))
+            )
+    # A classifier reads the model's own text after this prompt, never an answer.
+    if "continuation_prompt" in row:
+        ids.append(encode(tokenizer, row["continuation_prompt"]))
+        spaced.append(" " + row["continuation_prompt"])
+    return ids + [encode(tokenizer, p) for p in spaced], spans
 
 
 def register(owners, key, split):
@@ -327,6 +393,10 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             except ValueError:
                 continue
             ids = [x[: pos + 1]]
+            # The same prefix as it would read after a space. Only the first word
+            # can have a different number of tokens there.
+            after = encode(tokenizer, " " + r["text"])
+            probes = [*ids, after[: max(1, len(after) - len(raw[0]) + pos + 1)]]
         else:
             ids = [
                 x[: read_position(x, tokenizer, decision=q) + 1]
@@ -334,7 +404,8 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             ]
             if len(set(map(tuple, ids))) != 4:
                 raise ValueError("behavioral cue after read position")
-        if any(digest(x) in excluded.text for x in ids):
+            probes = ids
+        if excluded.matches({}, probes):
             continue
         if name in CONTENT and owners.get(("decision", digest(ids[0])), split) != split:
             continue

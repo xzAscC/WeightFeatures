@@ -400,7 +400,7 @@ def test_stiefel_draws_equal_to_the_observation_do_not_validate(monkeypatch):
     for given in (None, b):
         test = causal.validate_component(*args, given)
         assert test["trace"] == pytest.approx(test["null95"], rel=1e-6)
-        assert not test["validated"]
+        assert not test["validated"] and test["p"] == 1.0
 
 
 @torch.no_grad()
@@ -513,11 +513,13 @@ class Toy(torch.nn.Module):
         return SimpleNamespace(logits=torch.zeros(*x.shape, 8))
 
     def generate(self, x, **opts):
-        return torch.cat([x, x], 1)
+        return SimpleNamespace(sequences=torch.cat([x, x], 1), scores=())
 
 
 class Codec:
     all_special_ids = ()
+    pad_token_id = None
+    eos_token_id = 0
 
     def encode(self, s, **kwargs):
         return [ord(c) % 8 for c in s]
@@ -531,12 +533,15 @@ def test_teacher_forced_bpb_and_classifier():
     assert math.isclose(bpb(m, t, ["abc", "def"], [0]), 3, rel_tol=1e-6)
     assert behavior(m, t, [(["a", "b", "c", "d"], " aa", " b")])["A"] == 0.5
 
-    def classifier(text, **opts):
-        return [{"label": "pos", "score": 0.75}]
+    def classifier(texts, **opts):
+        assert opts == {"top_k": None, "truncation": True, "batch_size": 64}
+        return [[{"label": "pos", "score": 0.75}] for _ in texts]
 
     assert continuation_scores(
         m, t, ["a"], classifier, positive_label="pos", negative_reward=True
     ) == [0.25]
+    with pytest.raises(ValueError, match="no label"):
+        continuation_scores(m, t, ["a"], classifier, positive_label="POS")
 
 
 def test_association_keeps_short_chains_descriptive():
@@ -781,19 +786,35 @@ def test_transplant_uses_parent_null_and_rechecks_trimmed_rank(monkeypatch):
     spec = svd(layers(model)[1].W_down)
     panels = fixture(cfg)
     comp = Component(spec.u[:, :1], spec.v[:, :1].T, 1.0)
-    info = {"rank": 2, "validated": True}
+    before = {"parent_trace": 3.0, "parent_null95": 2.0, "parent_validated": True}
+    info = {"rank": 2, "validated": True, "current_validated": True, **before}
     ok = causal.validate_retained(
         comp, info, parent, model, 1, spec, panels, "risk", cfg, True, causal.direct
     )
-    assert info["trimmed_rank"] == 1 and "trimmed" in info
-    assert info["parent_null95"] < 0.01 * info["trimmed"]["null95"]
+    trimmed = info["trimmed"]
+    assert info["trimmed_rank"] == 1
+    # The tests at the fitted rank survive next to those after trimming.
+    assert {key: info[key] for key in before} == before
+    assert trimmed["parent_null95"] < 0.01 * trimmed["null95"]
     assert (
         ok
         == info["validated"]
-        == (info["trimmed"]["validated"] and info["parent_validated"])
+        == (trimmed["validated"] and trimmed["parent_validated"])
     )
     empty = Component(comp.q[:, :0], comp.read[:0], 1.0)
     assert not causal.validate_retained(
         empty, info, parent, model, 1, spec, panels, "risk", cfg, True, causal.direct
     )
     assert not info["validated"] and info["trimmed_rank"] == 0
+    assert "trimmed" not in info
+    # A later pass can restore the fitted rank without another null.
+    full = Component(spec.u[:, :2], spec.v[:, :2].T, 1.0)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("repeated a test at the fitted rank")
+
+    monkeypatch.setattr(causal, "validate_component", unexpected)
+    assert causal.validate_retained(
+        full, info, parent, model, 1, spec, panels, "risk", cfg, True, causal.direct
+    )
+    assert info["validated"] and info["trimmed_rank"] == 2

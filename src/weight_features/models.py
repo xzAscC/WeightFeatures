@@ -39,9 +39,18 @@ TOKENIZER_FILES = [
     "special_tokens_map.json",
     "added_tokens.json",
     "tokenizer.model",
+    "spiece.model",
+    "vocab.txt",
     "vocab.json",
     "merges.txt",
 ]
+VOCABULARIES = (
+    {"tokenizer.json"},
+    {"vocab.txt"},
+    {"tokenizer.model"},
+    {"spiece.model"},
+    {"vocab.json", "merges.txt"},
+)
 WEIGHT_FILES = [
     "config.json",
     "model.safetensors",
@@ -88,6 +97,64 @@ def weight_files(root, repo):
     if repo == "EleutherAI/pythia-2.8b":
         raise ValueError("require verified shards for Pythia 2.8B")
     return [root / "model.safetensors"]
+
+
+def classifier_files(spec):
+    """Return the pinned weights, preferring safetensors, and tokenizer files."""
+    root = snapshot(spec["repo"], spec["revision"])
+    weights = root / "model.safetensors"
+    if not weights.is_file():
+        weights = root / "pytorch_model.bin"
+    files = [root / "config.json", weights]
+    for path in files:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    names = [name for name in TOKENIZER_FILES if (root / name).is_file()]
+    # Without a vocabulary transformers builds one of only five special tokens.
+    if not any(vocabulary <= set(names) for vocabulary in VOCABULARIES):
+        raise FileNotFoundError(f"no tokenizer vocabulary for {spec['repo']}")
+    return files + [root / name for name in names if name != "config.json"]
+
+
+def load_classifier(spec, device="cpu"):
+    """Load a pinned reward classifier as an in-memory pipeline.
+
+    Two public reward models only ship pickled weights. These are read with the
+    restricted tensor unpickler and never execute repository code.
+    """
+    from transformers import (
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+        pipeline,
+    )
+
+    files = classifier_files(spec)
+    options = {"local_files_only": True, "trust_remote_code": False}
+    with tempfile.TemporaryDirectory() as tmp:
+        for f in files:
+            (Path(tmp) / f.name).symlink_to(f.resolve(strict=True))
+        model, info = AutoModelForSequenceClassification.from_pretrained(
+            tmp,
+            dtype=torch.float32,
+            use_safetensors=files[1].suffix == ".safetensors",
+            weights_only=True,
+            output_loading_info=True,
+            **options,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(tmp, **options)
+    for field in ("missing_keys", "mismatched_keys", "error_msgs"):
+        if info.get(field):
+            raise ValueError(f"incomplete classifier: {info[field]}")
+    if spec["positive_label"] not in model.config.id2label.values():
+        raise ValueError(f"classifier has no label {spec['positive_label']}")
+    embeddings = model.get_input_embeddings().num_embeddings
+    if tokenizer.vocab_size <= 16 or len(tokenizer) > embeddings:
+        raise ValueError(
+            f"classifier vocabulary of {len(tokenizer)} does not fit {embeddings}"
+        )
+    return pipeline(
+        "text-classification", model=model.eval(), tokenizer=tokenizer, device=device
+    )
 
 
 def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
