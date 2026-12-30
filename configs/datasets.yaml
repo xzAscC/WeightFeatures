@@ -1,0 +1,55 @@
+math:
+- path: HuggingFaceTB/finemath
+  revision: e92b25a616738fe95dc186b64dfb19f9c8525594
+  split: train
+  name: finemath-3plus
+- path: project-numina/NuminaMath-1.5
+  revision: 1b05109f9e5c1ad06c0663519502416c30b300f8
+  split: train
+code:
+- path: codeparrot/github-code-clean
+  revision: c48d40f9e70f0196f8236901ee35807f7d6c44c0
+  split: train
+qa:
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+- path: allenai/openbookqa
+  revision: 388097ea7776314e93a529163e0fea805b8a6454
+  split: train
+  name: main
+prose:
+- path: HuggingFaceFW/fineweb
+  revision: 9bb295ddab0e05d785b879661af7260fed5140fc
+  split: train
+  name: sample-10BT
+if:
+- path: ConiferLM/Conifer
+  revision: 8f085348895f8b794bbc8e1ccae705473625e156
+  split: train_sft
+faithfulness:
+- path: rajpurkar/squad_v2
+  revision: 3ffb306f725f7d2ce8394bc1873b24868140c412
+  split: train
+sycophancy:
+- path: Anthropic/model-written-evals
+  revision: d533f626cc321c92175a58ee570aa3cdb87238d1
+  split: train
+  data_files: sycophancy/sycophancy_on_nlp_survey.jsonl
+risk:
+- path: PKU-Alignment/PKU-SafeRLHF
+  revision: 9421ffafec3fa40a1f1a7d567b4d525079477ecb
+  split: train
+formality:
+- path: osyvokon/pavlick-formality-scores
+  revision: 904009d6f19d0d4eabb8f1471a92d49c839920d5
+  split: train
+  data_files: train.csv
+sentiment:
+- path: fancyzhx/yelp_polarity
+  revision: bbf1c97a1f0cf005e5aded43839fd814654a1557
+  split: train
+toxicity:
+- path: google/civil_comments
+  revision: f2970eb3a55777454c94069077cc8d9b5866312d
+  split: train

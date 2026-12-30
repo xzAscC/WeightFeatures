@@ -14,6 +14,8 @@ def logprob(model, prefix, continuation):
     device = next(model.parameters()).device
     x = torch.tensor([prefix + continuation], device=device)
     logits = model(x[:, :-1], use_cache=False).logits[0, len(prefix) - 1 :].float()
+    if not torch.isfinite(logits).all():
+        raise FloatingPointError("nonfinite continuation logits")
     return logits.log_softmax(-1).gather(1, x[0, len(prefix) :, None]).sum()
 
 
@@ -35,7 +37,7 @@ def behavior(model, tokenizer, items):
         for prompt in prompts:
             prefix = encode(tokenizer, prompt)
 
-            def score(y):
+            def score(y, prompt=prompt, prefix=prefix):
                 combined = encode(tokenizer, prompt + y)
                 if combined[: len(prefix)] != prefix:
                     raise ValueError("tokenization crosses continuation boundary")
@@ -45,11 +47,11 @@ def behavior(model, tokenizer, items):
         a, b, c, d = margins
         effects.append((a - b) - (c - d))
     values = torch.stack(effects)
-    return dict(
-        A=((values > 0).float() + 0.5 * (values == 0)).mean().item(),
-        B=values.mean().item(),
-        items=values.detach().cpu().tolist(),
-    )
+    return {
+        "A": ((values > 0).float() + 0.5 * (values == 0)).mean().item(),
+        "B": values.mean().item(),
+        "items": values.detach().cpu().tolist(),
+    }
 
 
 def bpb(model, tokenizer, documents, prefix):

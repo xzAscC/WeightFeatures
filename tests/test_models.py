@@ -22,17 +22,17 @@ from weight_features.models import (
 
 
 def tiny(kind):
-    opts = dict(
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        hidden_size=32,
-        vocab_size=64,
-        intermediate_size=48,
-        max_position_embeddings=64,
-        pad_token_id=0,
-        bos_token_id=1,
-        eos_token_id=2,
-    )
+    opts = {
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "hidden_size": 32,
+        "vocab_size": 64,
+        "intermediate_size": 48,
+        "max_position_embeddings": 64,
+        "pad_token_id": 0,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+    }
     if kind == "gpt2":
         cfg = hf.GPT2Config(
             n_layer=1, n_head=4, n_embd=32, n_positions=64, vocab_size=64
@@ -119,7 +119,7 @@ def test_pinned_cache_and_identity(tmp_path):
     root = tmp_path / "models--local--model" / "snapshots" / rev
     model.save_pretrained(root, max_shard_size="12KB")
     (root / "model.safetensors").write_bytes(b"wrong")
-    other = load_checkpoint(dict(repo=repo, revision=rev), cache=tmp_path)
+    other = load_checkpoint({"repo": repo, "revision": rev}, cache=tmp_path)
     verify_parent(model, other)
     with torch.no_grad():
         next(other.parameters()).add_(1)
@@ -147,7 +147,7 @@ def test_sources_filter_and_moments():
     torch.testing.assert_close(z.flatten(), torch.tensor([0.6, 0.3, 0.1]))
 
     class Tokens:
-        all_special_ids = [0, 1]
+        all_special_ids = (0, 1)
 
         def decode(self, ids):
             return ["a", "b", " ", "\n", "//"][ids[0]]

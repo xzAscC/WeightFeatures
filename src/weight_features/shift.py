@@ -53,20 +53,20 @@ def reuse(orderings, y0, u0):
     for part in orderings:
         routed = part.read + part.upstream
         details.append(
-            dict(
-                write=inner(part.write, part.total),
-                routed=inner(routed, part.total),
-                parent_span=fraction(routed),
-            )
+            {
+                "write": inner(part.write, part.total),
+                "routed": inner(routed, part.total),
+                "parent_span": fraction(routed),
+            }
         )
     baseline = fraction(y0)
-    return dict(
-        parent_span=baseline,
-        orderings=details,
-        reuse=all(
+    return {
+        "parent_span": baseline,
+        "orderings": details,
+        "reuse": all(
             t["routed"] > t["write"] and t["parent_span"] >= baseline for t in details
         ),
-    )
+    }
 
 
 @contextmanager

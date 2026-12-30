@@ -123,13 +123,13 @@ class Calibration:
         return (self.metrics - self.null.mean(0))[0].item()
 
     def summary(self):
-        return dict(
-            gain=self.gain,
-            phi=self.metrics[0].item(),
-            replicated_share=self.metrics[1].item(),
-            net_share=(self.metrics - self.null.mean(0))[1].item(),
-            uniform_ks=self.metrics[2].item(),
-        )
+        return {
+            "gain": self.gain,
+            "phi": self.metrics[0].item(),
+            "replicated_share": self.metrics[1].item(),
+            "net_share": (self.metrics - self.null.mean(0))[1].item(),
+            "uniform_ks": self.metrics[2].item(),
+        }
 
 
 def calibrate(observed, reference, evaluation):

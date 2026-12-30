@@ -117,17 +117,17 @@ def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
             y, z = calibrate(layer)
             delta = sign * z @ matrix.T
 
-            def energies(a):
+            def energies(a, layer=layer, y=y, delta=delta):
                 return dose_energy(layer.mlp_post, y, a * delta)
 
             alpha = match_scale(
                 lambda a: energies(a).mean().item(), target.mean().item()
             )
             report.append(
-                dict(
-                    scale=alpha,
-                    max_abs_mismatch=(energies(alpha) - target).abs().max().item(),
-                )
+                {
+                    "scale": alpha,
+                    "max_abs_mismatch": (energies(alpha) - target).abs().max().item(),
+                }
             )
             stack.enter_context(edit(layer, matrix, alpha, transplant=transplant))
         yield report
@@ -165,13 +165,13 @@ def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=Fa
             torch.tensor([0.025, 0.975], dtype=torch.double, device=base.device), dim=0
         )
     )
-    return dict(
-        delta=delta.mean().item(),
-        eta=eta.mean().item(),
-        delta_ci=bounds[:, 0].tolist(),
-        eta_ci=bounds[:, 1].tolist(),
-        control_cost=(base - controls).mean().item(),
-    )
+    return {
+        "delta": delta.mean().item(),
+        "eta": eta.mean().item(),
+        "delta_ci": bounds[:, 0].tolist(),
+        "eta_ci": bounds[:, 1].tolist(),
+        "control_cost": (base - controls).mean().item(),
+    }
 
 
 def triad(scores, rows, *, epsilon=0.03, **bootstrap):
@@ -203,4 +203,4 @@ def triad(scores, rows, *, epsilon=0.03, **bootstrap):
                     result["passes"] = valid
                 cell[space] = result
             report[row][col] = cell
-    return dict(cells=report, passes=passed)
+    return {"cells": report, "passes": passed}
