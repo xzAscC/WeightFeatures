@@ -1,0 +1,57 @@
+README.md
+  s_a7da5b96249cd6::t_20c53376b323fe 50-53,56-71,90-92,179-181,191-209
+configs/datasets.yaml
+  s_a7da5b96249cd6::t_6bd7b2364d56e2 44-47
+configs/olmo2-1b.yaml
+  s_a7da5b96249cd6::t_b3986855ee260d 21,24
+configs/olmo3-7b.yaml
+  s_a7da5b96249cd6::t_22f2a73bb29385 21,24
+configs/pythia-2.8b.yaml
+  s_a7da5b96249cd6::t_067628fbb9cd99 21,24
+configs/pythia-70m-pilot.yaml
+  s_a7da5b96249cd6::t_e558ee0ee22db0 24-46
+configs/smollm3-3b.yaml
+  s_a7da5b96249cd6::t_79f43c58ee6cb5 21,24
+scripts/build_real_data.py
+  s_a7da5b96249cd6::t_e7bfdb84103ff7 9,26,100-139,181,320-321,330-331,335,359-366,413,420-421,426,439-442,455-456,472
+scripts/stage_hf.py
+  s_a7da5b96249cd6::t_d6ee70aa4183da 28-33,217-218
+src/weight_features/causal.py
+  s_a7da5b96249cd6::t_a2dc0313c49454 8,22,122-124,164-169,178-191,244-248,251,255-261,265-268,270-314,397,400-411,414,425-431,446-448
+src/weight_features/data.py
+  s_a7da5b96249cd6::t_3c8d5d1d2d2d3a 241-243
+src/weight_features/evaluation.py
+  s_a7da5b96249cd6::t_a085582a9ede53 4,98,100-105,107-129,131-137
+src/weight_features/experiments.py
+  s_a7da5b96249cd6::t_a1aaaffda29341 1153,1180-1182,1190-1191
+src/weight_features/interventions.py
+  s_a7da5b96249cd6::t_d2aff6a9acb094 146-147,149
+src/weight_features/models.py
+  s_a7da5b96249cd6::t_c1a5c542f6c70a 93-145
+src/weight_features/pipeline.py
+  s_a7da5b96249cd6::t_a28b86335acd37 21-29,33-34,105-113,119-145,166-170,194-196,254-258,346-358,442,444-445,453-454,463,479-480
+tests/test_causal.py
+  s_a7da5b96249cd6::t_7292aa2a5528f2 1-448
+tests/test_interventions.py
+  s_a7da5b96249cd6::t_f9251559dc6456 403,521-522,536-538,543-544,789-790,794-798,802,809-820
+tests/test_pipeline.py
+  s_a7da5b96249cd6::t_cc2bfa907401d0 81,90-96,136,141-145
+tests/test_staging.py
+  s_a7da5b96249cd6::t_77fd41a8299842 4,172,214,225-236,251-266,278-280,291-294
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "940d3ed34f6fa4574f70efe3535fc8c510a65277",
+  "prompts": {},
+  "sessions": {
+    "s_a7da5b96249cd6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c833-6edc-77fe-a7c0-fc2c1545b49a",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
