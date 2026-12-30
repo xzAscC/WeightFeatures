@@ -23,7 +23,9 @@ def svd(matrix, *, head_dim=None, k=None):
     if not 1 <= k <= min(matrix.shape):
         raise ValueError("invalid rank")
     u, s, vh = torch.linalg.svd(matrix.float(), full_matrices=False)
-    gap = s[k - 1] - (s[k] if k < len(s) else 0)
+    tol = s[0] * max(matrix.shape) * torch.finfo(s.dtype).eps
+    k = min(k, int((s > tol).sum()))
+    gap = (s[k - 1] - (s[k] if k < len(s) else 0)) if k else s.new_zeros(())
     return Spectrum(u[:, :k].clone(), s[:k].clone(), vh[:k].T.contiguous(), gap.item())
 
 

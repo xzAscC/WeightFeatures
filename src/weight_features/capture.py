@@ -59,11 +59,33 @@ def head_inputs(h, alpha, ids, positions, bos=None, mask=None):
 
 @contextmanager
 def capture(
-    layer, ids, positions, consume, *, bos=None, mask=None, heads=None, mlp=True
+    layer,
+    ids,
+    positions,
+    consume,
+    *,
+    bos=None,
+    mask=None,
+    heads=None,
+    mlp=True,
+    verify=False,
 ):
     """consume(kind, head, z, source) is called with batch-major vectors."""
     handles = []
     rows = torch.arange(len(ids), device=ids.device)
+
+    native = {}
+
+    def remember(module, args, output):
+        native[module] = output[rows, positions].float()
+
+    def check_mlp(module, args, output):
+        from .models import bias
+
+        expected = args[0][rows, positions].float() @ layer.W_down.T + bias(module)
+        torch.testing.assert_close(
+            expected, output[rows, positions].float(), atol=2e-6, rtol=2e-5
+        )
 
     def on_mlp(module, args):
         consume("mlp", None, args[0][rows, positions].float(), None)
@@ -75,13 +97,25 @@ def capture(
                 "use eager attention with output_attentions=True and use_cache=False"
             )
         z, src = head_inputs(h, out[-1], ids, positions, bos, mask)
+        if verify:
+            expected = layer.attention_bias().expand(len(ids), -1).clone()
+            for p in range(layer.heads):
+                o, v, _ = layer.factors(p)
+                expected += (z[:, p] @ v.T) @ o.T
+            torch.testing.assert_close(
+                expected, native[layer.out], atol=2e-6, rtol=2e-5
+            )
         for p in range(layer.heads) if heads is None else heads:
             consume("ov", p, z[:, p], src[:, p])
 
     try:
         if mlp:
+            if verify:
+                handles.append(layer.down.register_forward_hook(check_mlp))
             handles.append(layer.down.register_forward_pre_hook(on_mlp))
         if heads is None or len(heads):
+            if verify:
+                handles.append(layer.out.register_forward_hook(remember))
             handles.append(layer.attn.register_forward_hook(on_attn, with_kwargs=True))
         yield
     finally:

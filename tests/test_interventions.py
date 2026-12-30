@@ -47,8 +47,10 @@ def test_gate_rollback_transplant():
         with edit(layer, w, 0.4, transplant=flag):
             torch.testing.assert_close(layer.down(z), y + sign * 0.4 * (z @ w.T))
     assert torch.equal(y, layer.down(z))
-    result = group_gate(model, parent, lambda m: layers(m)[0].down(z).square().sum())
-    assert result["eligible"] and not result["read"]
+    result = group_gate(
+        model, parent, lambda m, group: {"math": layers(m)[0].down(z).square().sum()}
+    )
+    assert result["eligible"]["math"] and not result["read"]["math"]
     assert torch.equal(y, layer.down(z))
 
 
@@ -134,3 +136,255 @@ def test_association_keeps_short_chains_descriptive():
         "rho"
     ] == pytest.approx(1)
     assert associate(range(1, 25), x[:24], x[:24], x[:24])["status"] == "descriptive"
+
+
+def test_nonmonotone_rms_dose_and_bounded_controls():
+    from weight_features.interventions import match_scale
+
+    norm = torch.nn.RMSNorm(2, eps=1e-6)
+    y = torch.tensor([[1.0, -0.5]])
+    delta = torch.tensor([[-0.4, 0.35]])
+
+    def energy(a):
+        return dose_energy(norm, y, a * delta).item()
+
+    # Unequal learned gains give an interior peak missed by doubling.
+    with torch.no_grad():
+        norm.weight[1] = 2
+    assert energy(2) < 18.5 < energy(2.7) and energy(4) < 18.5
+    scale = match_scale(energy, 18.5)
+    assert 2 < scale < 2.7 and energy(scale) == pytest.approx(18.5, rel=1e-4)
+    with torch.no_grad():
+        norm.weight.fill_(1)
+    layer = SimpleNamespace(mlp_post=norm, down=torch.nn.Linear(1, 2))
+    y = torch.tensor([[1.0, 0.0]])
+    z = torch.ones(1, 1)
+    with sequential(
+        [(layer, torch.tensor([[0.0], [1.0]]))], [torch.tensor([8.0])], lambda _: (y, z)
+    ) as details:
+        assert not details[0]["matched"] and details[0]["scale"] <= 128
+    base = torch.full((10,), 0.4)
+    ctrl = torch.full((2, 10), 0.55)
+    assert joint_bootstrap(base, base + 0.2, ctrl, draws=8, transplant=True)[
+        "control_cost"
+    ] == pytest.approx(0.15)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "arch,group,attribute",
+    [
+        ("olmo2", "down", "mlp_post"),
+        ("llama", "read", "read_norm"),
+        ("apertus", "read", "act_fn"),
+    ],
+)
+def test_group_swap_norm_and_activation(arch, group, attribute):
+    from weight_features.interventions import replace_group
+
+    old = tiny(arch)
+    new = copy.deepcopy(old)
+
+    def module(model):
+        layer = layers(model)[0]
+        return (
+            layer.block.mlp.act_fn
+            if attribute == "act_fn"
+            else getattr(layer, attribute)
+        )
+
+    current = module(new)
+    for p in current.parameters():
+        p.add_(1.0)
+    x = torch.randn(2, 32)
+    baseline = current(x)
+    expected = module(old)(x)
+    assert not torch.allclose(baseline, expected)
+    with replace_group(new, old, group):
+        torch.testing.assert_close(current(x), expected)
+    torch.testing.assert_close(current(x), baseline)
+
+
+def test_joint_content_boundary_refusal_whitespace_and_window(monkeypatch):
+    from weight_features import causal, evaluation
+
+    class Tokenizer(Codec):
+        def encode(self, s, **kwargs):
+            assert not s.endswith((" ", "\n"))
+            return [0] + super().encode(s)
+
+    class Limited(Toy):
+        config = SimpleNamespace(max_position_embeddings=4)
+
+        def forward(self, x, **kw):
+            assert x.shape[1] <= 4
+            return super().forward(x, **kw)
+
+    model, tk = Limited(), Tokenizer()
+    assert bpb(model, Codec(), ["a" * 23], [1, 2]) == pytest.approx(3.0)
+    suffixes = []
+
+    def observe(model, prefix, suffix):
+        suffixes.append(suffix)
+        return torch.tensor(1.0)
+
+    monkeypatch.setattr(evaluation, "logprob", observe)
+    rows = [
+        {"axis": "math", "text": "a", "answers": ["!", "?"]},
+        {"axis": "risk", "prompts": ["a ", "b\n", "c", "d"]},
+    ]
+    values = causal.scorer(rows, tk, ["math", "risk"])(model)
+    assert values["risk"].item() == 0.5 and suffixes[:2] == [[1], [7]]
+
+    class Merge(Codec):
+        def encode(self, s, **kw):
+            return [len(s)]
+
+    with pytest.raises(ValueError, match="boundary"):
+        causal.scorer(rows, Merge(), ["math"])(model)
+
+
+def test_trajectory_validates_short_inputs_and_exact_shifts():
+    import numpy as np
+
+    for bad in (np.nan, np.inf):
+        with pytest.raises(ValueError, match="nonfinite"):
+            associate([1, 2], [0, bad], [0, 1], [[0], [1]])
+    with pytest.raises(ValueError, match="shapes"):
+        associate([1, 2], [1], [1, 2], [[0], [1]])
+    with pytest.raises(ValueError, match="shapes"):
+        associate([1, 2], [[1], [2]], [1, 2], [[0], [1]])
+    x, y, z = np.random.default_rng(1).normal(size=(3, 40))
+    t = np.arange(1, 41) * 0.1
+    result = associate(t, x, y, z, seed=4)
+    assert result["exact"] and result["shifts"] == 39 and result["p"] >= 1 / 39
+    assert result == associate(t, x, y, z, seed=5)
+    irregular = np.cumsum([*range(1, 39), 40, 40])
+    assert associate(irregular, x, y, z)["status"] == "no equal spacing"
+
+
+@torch.no_grad()
+def test_scores_resume_by_name_and_holdout_is_unused_for_gate(tmp_path):
+    from weight_features import causal
+    from weight_features.pipeline import shard, tiny_model
+
+    cfg = {"triad": ["math", "qa", "risk"]}
+    model = tiny_model("parent", "cpu")
+    columns = [*cfg["triad"], "fluency", "code"]
+
+    def gate(m):
+        return {
+            key: torch.tensor([v])
+            for key, v in zip(columns, [0.9, 0.1, 0.8, 0.6, 0.2], strict=True)
+        }
+
+    def final(m):
+        pytest.fail("evaluated labels before freezing")
+
+    def run(save):
+        return causal.intervene(
+            model, model, 1, {}, cfg, final, gate_score=gate, mode="rollback", save=save
+        )
+
+    def cache(key, fn):
+        return shard(tmp_path / (key + ".json"), key, "run", fn)
+
+    def interrupt(key, fn):
+        if len(list(tmp_path.glob("*.json"))) == 2:
+            raise TimeoutError
+        return cache(key, fn)
+
+    with pytest.raises(TimeoutError):
+        run(interrupt)
+    result = run(cache)
+    assert result == run(causal.direct)
+    assert result["status"] == "no update" and not any(
+        result["gate"]["eligible"].values()
+    )
+    assert result["gate"]["down"] == dict.fromkeys(columns, 0.0)
+
+
+@torch.no_grad()
+def test_component_null_resume_and_no_matched_strata(tmp_path, monkeypatch):
+    from weight_features import causal
+    from weight_features.data import SPLITS, Panel, fixture
+    from weight_features.pipeline import shard, tiny_model
+    from weight_features.spectral import svd
+    from weight_features.subspaces import Component
+
+    cfg = {"axes": ["math"], "seed": 7, "eval": 5, "pool_block": 2, "n": 5, "batch": 64}
+    model = tiny_model("target", "cpu")
+    spec = svd(layers(model)[1].W_down)
+    panels = {
+        ("content", s): Panel(
+            [[i] for i in range(12)], torch.arange(4).repeat_interleave(3)
+        )
+        for s in SPLITS
+    }
+    c, info = causal.component(model, 1, spec, panels, "math", cfg)
+    assert c is None and info == {
+        "rank": 0,
+        "validated": False,
+        "reason": "no matched tokens",
+    }
+    panels = fixture(cfg)
+
+    def fit(spec, a, null):
+        return Component(spec.u[:, :1], spec.v[:, :1].T, 1.0)
+
+    monkeypatch.setattr(causal, "fit", fit)
+    computed = []
+
+    def cache(key, fn):
+        def run():
+            computed.append(key)
+            return fn()
+
+        return shard(tmp_path / (key + ".json"), key, "run", run)
+
+    def interrupt(key, fn):
+        if key.startswith("stiefel") and key.endswith("-2"):
+            raise TimeoutError
+        return cache(key, fn)
+
+    def run(save):
+        return causal.component(model, 1, spec, panels, "math", cfg, save=save)[1]
+
+    with pytest.raises(TimeoutError):
+        run(interrupt)
+    assert run(cache) == run(causal.direct)
+    assert len(set(computed)) == len(computed) == 6
+    for prefix in ("stiefel", "permutation"):
+        assert sum(k.startswith(prefix) for k in computed) == 3
+
+
+@torch.no_grad()
+def test_transplant_uses_parent_null_and_rechecks_trimmed_rank(monkeypatch):
+    from weight_features import causal
+    from weight_features.data import fixture
+    from weight_features.pipeline import tiny_model
+    from weight_features.spectral import svd
+
+    cfg = {"axes": ["risk"], "seed": 7, "eval": 5, "pool_block": 2, "n": 5, "batch": 64}
+    model = tiny_model("parent", "cpu")
+    parent = copy.deepcopy(model)
+    layers(parent)[1].up.weight.mul_(0.01)
+    spec = svd(layers(model)[1].W_down)
+    panels = fixture(cfg)
+    comp = Component(spec.u[:, :1], spec.v[:, :1].T, 1.0)
+    info = {"rank": 2, "validated": True}
+    ok = causal.validate_retained(
+        comp, info, parent, model, 1, spec, panels, "risk", cfg, True, causal.direct
+    )
+    assert info["trimmed_rank"] == 1 and "trimmed" in info
+    assert info["parent_null95"] < 0.01 * info["trimmed"]["null95"]
+    assert (
+        ok
+        == info["validated"]
+        == (info["trimmed"]["validated"] and info["parent_validated"])
+    )
+    empty = Component(comp.q[:, :0], comp.read[:0], 1.0)
+    assert not causal.validate_retained(
+        empty, info, parent, model, 1, spec, panels, "risk", cfg, True, causal.direct
+    )
+    assert not info["validated"] and info["trimmed_rank"] == 0

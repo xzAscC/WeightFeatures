@@ -100,13 +100,39 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     return model.eval().float().to(device)
 
 
+@torch.no_grad()
 def verify_parent(parent, step0):
+    if getattr(parent.config, "use_parallel_residual", None) != getattr(
+        step0.config, "use_parallel_residual", None
+    ):
+        raise ValueError("stage step0 residual architecture differs from parent")
     left, right = parent.state_dict(), step0.state_dict()
     if left.keys() != right.keys():
         raise ValueError("parent parameter sets differ")
     for key, value in left.items():
         if not torch.equal(value, right[key]):
             raise ValueError(f"stage step0 differs from parent at {key}")
+
+    from contextlib import ExitStack
+
+    from .capture import capture
+
+    def probe(model):
+        ids = torch.tensor([[1, 2, 3, 4]], device=next(model.parameters()).device)
+        with ExitStack() as hooks:
+            for layer in layers(model):
+                hooks.enter_context(
+                    capture(
+                        layer, ids, ids.new_tensor([3]), lambda *_: None, verify=True
+                    )
+                )
+            logits = model(ids, output_attentions=True, use_cache=False).logits.float()
+        if not torch.isfinite(logits).all():
+            raise ValueError("nonfinite parent probe")
+        return logits
+
+    if not torch.allclose(probe(parent), probe(step0), atol=1e-6, rtol=1e-5):
+        raise ValueError("stage step0 forward logits differ from parent")
 
 
 def weight(module):

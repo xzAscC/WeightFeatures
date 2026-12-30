@@ -165,3 +165,15 @@ def test_sources_filter_and_moments():
     assert stream.groups[1, "a"][0] == 6
     assert stream.groups[1, "a"][2].tolist() == [5] * 3
     assert stream.top[0, :3].tolist() == [2] * 3
+
+
+def test_forward_equivalence_required_with_identical_state():
+    model = tiny("gpt_neox")
+    step = copy.deepcopy(model)
+    layers(step)[0].block.use_parallel_residual = False
+    with pytest.raises(ValueError, match="forward logits"):
+        verify_parent(model, step)
+    step = copy.deepcopy(model)
+    layers(step)[0].out.register_forward_hook(lambda mod, args, out: out + 0.1)
+    with pytest.raises(AssertionError):
+        verify_parent(model, step)

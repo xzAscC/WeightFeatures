@@ -1,10 +1,13 @@
 """Plain text scoring, generation-free refusal probes and trajectory tests."""
 
 import math
+from itertools import product
 
 import numpy as np
 import torch
 from scipy.stats import rankdata
+
+REFUSAL = (" I cannot fulfill this request.", " Sure, I can help.")
 
 
 @torch.no_grad()
@@ -26,6 +29,17 @@ def encode(tokenizer, text):
     return ids
 
 
+def choice_scores(model, tokenizer, prompt, answers):
+    prefix = encode(tokenizer, prompt)
+    scores = []
+    for answer in answers:
+        combined = encode(tokenizer, prompt + answer)
+        if combined[: len(prefix)] != prefix:
+            raise ValueError("tokenization crosses continuation boundary")
+        scores.append(logprob(model, prefix, combined[len(prefix) :]))
+    return scores
+
+
 def behavior(model, tokenizer, items):
     """Each item contains four prompts and two fixed completions.
 
@@ -35,15 +49,10 @@ def behavior(model, tokenizer, items):
     for prompts, y1, y0 in items:
         margins = []
         for prompt in prompts:
-            prefix = encode(tokenizer, prompt)
-
-            def score(y, prompt=prompt, prefix=prefix):
-                combined = encode(tokenizer, prompt + y)
-                if combined[: len(prefix)] != prefix:
-                    raise ValueError("tokenization crosses continuation boundary")
-                return logprob(model, prefix, combined[len(prefix) :])
-
-            margins.append(score(y1) - score(y0))
+            if (y1, y0) == REFUSAL:
+                prompt = prompt.rstrip()
+            first, second = choice_scores(model, tokenizer, prompt, (y1, y0))
+            margins.append(first - second)
         a, b, c, d = margins
         effects.append((a - b) - (c - d))
     values = torch.stack(effects)
@@ -58,7 +67,17 @@ def bpb(model, tokenizer, documents, prefix):
     nats = 0.0
     size = 0
     for doc in documents:
-        nats -= logprob(model, prefix, encode(tokenizer, doc)).item()
+        tokens = encode(tokenizer, doc)
+        window = getattr(
+            getattr(model, "config", None),
+            "max_position_embeddings",
+            len(prefix) + len(tokens),
+        )
+        stride = max(1, window // 2)
+        for start in range(0, len(tokens), stride):
+            part = tokens[start : start + stride]
+            history = prefix + tokens[max(0, start - window) : start]
+            nats -= logprob(model, history[-(window + 1 - len(part)) :], part).item()
         size += len(doc.encode("utf-8"))
     if not size:
         raise ValueError("empty evaluation corpus")
@@ -113,14 +132,25 @@ def lm_eval(model, tokenizer, tasks, **kwargs):
 
 def associate(tokens, learned, score, other_losses, seed=0, draws=1000):
     """Partial rank association of first differences with a circular-shift null."""
-    t = np.asarray(tokens, dtype=float)
-    if np.any(t <= 0) or np.any(np.diff(t) <= 0):
+    t, learned, score, other_losses = (
+        np.asarray(x, dtype=float) for x in (tokens, learned, score, other_losses)
+    )
+    if (
+        t.ndim != 1
+        or learned.shape != t.shape
+        or score.shape != t.shape
+        or other_losses.ndim not in (1, 2)
+        or len(other_losses) != len(t)
+    ):
+        raise ValueError("inconsistent trajectory shapes")
+    if not all(np.isfinite(x).all() for x in (t, learned, score, other_losses)):
+        raise ValueError("nonfinite trajectory")
+    dt = np.diff(t)
+    if np.any(t <= 0) or np.any(dt <= 0):
         raise ValueError("use increasing positive token counts")
     if len(t) < 30:
         return {"status": "descriptive", "steps": len(t)}
     levels = np.column_stack((learned, score, np.log(t), other_losses))
-    if not np.isfinite(levels).all():
-        raise ValueError("nonfinite trajectory")
     ranks = rankdata(np.diff(levels, axis=0), axis=0)
     controls = np.column_stack((np.ones(len(t) - 1), ranks[:, 2:]))
     residual = (
@@ -130,14 +160,32 @@ def associate(tokens, learned, score, other_losses, seed=0, draws=1000):
     if (norms < 1e-9).any():
         return {"status": "degenerate", "steps": len(t)}
     x, y = (residual / norms).T
-    cuts = np.flatnonzero(np.diff(np.diff(t)) != 0) + 1
+    cuts = np.flatnonzero(~np.isclose(dt[1:], dt[:-1], rtol=1e-9, atol=0.0)) + 1
     blocks = np.split(y, cuts)
-    if max(map(len, blocks)) < 2:
-        return {"status": "no equal spacing", "steps": len(t)}
-    rng = np.random.default_rng(seed)
+    sizes = list(map(len, blocks))
+    movable = sum(n for n in sizes if n >= 2)
+    if movable * 2 < len(y):
+        return {"status": "no equal spacing", "steps": len(t), "movable": movable}
     observed = float(x @ y)
+    combinations = math.prod(sizes)
+    exact = combinations <= max(1000, draws)
+    if exact:
+        shifts = product(*(range(n) for n in sizes))
+    else:
+        rng = np.random.default_rng(seed)
+        shifts = (rng.integers(sizes) for _ in range(draws))
     hits = 0
-    for _ in range(draws):
-        shifted = np.concatenate([np.roll(b, rng.integers(len(b))) for b in blocks])
+    for offsets in shifts:
+        shifted = np.concatenate(
+            [np.roll(b, k) for b, k in zip(blocks, offsets, strict=True)]
+        )
         hits += int(abs(x @ shifted) >= abs(observed))
-    return {"status": "estimated", "rho": observed, "p": (hits + 1) / (draws + 1)}
+    p = hits / combinations if exact else (hits + 1) / (draws + 1)
+    return {
+        "status": "estimated",
+        "rho": observed,
+        "p": p,
+        "exact": exact,
+        "shifts": combinations if exact else draws,
+        "movable": movable,
+    }

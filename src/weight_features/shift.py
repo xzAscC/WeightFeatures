@@ -42,7 +42,9 @@ def norm_split(y0, yt, g0, gt, eps0, epst, parts):
     return scaled, (gt - g0) * y0 / rt, g0 * y0 * (1 / rt - 1 / r0)
 
 
-def reuse(orderings, y0, u0):
+def reuse(orderings, y0, u0, *, b0=0):
+    """Unnormalized writes. Exclude the intercept from the reference span."""
+
     def fraction(x):
         return ((x @ u0).square().sum() / x.square().sum().clamp_min(1e-30)).item()
 
@@ -54,12 +56,12 @@ def reuse(orderings, y0, u0):
         routed = part.read + part.upstream
         details.append(
             {
-                "write": inner(part.write, part.total),
+                "write": inner(part.write + part.bias, part.total),
                 "routed": inner(routed, part.total),
                 "parent_span": fraction(routed),
             }
         )
-    baseline = fraction(y0)
+    baseline = fraction(y0 - b0)
     return {
         "parent_span": baseline,
         "orderings": details,

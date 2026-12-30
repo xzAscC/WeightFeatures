@@ -47,6 +47,7 @@ class Axis:
     tokens: torch.Tensor | None = None
     source: torch.Tensor | None = None
     minimum: int = 5
+    keep: torch.Tensor | None = None
 
     @classmethod
     def paired(cls, items, device="cpu"):
@@ -55,16 +56,48 @@ class Axis:
     def score(self, projection, n):
         if len(projection) != len(self.label):
             raise ValueError("panel size")
-        paired = self.tokens is None
-        if paired:
-            items = projection.reshape(-1, 4, projection.shape[1])
-            projection = (items - items.mean(1, keepdim=True)).flatten(0, 1)
-        weights, enough = top_weights(torch.cat([projection, -projection], 1), n)
-        raw = weights.T @ (self.label > 0).double() / n
-        if paired:
-            return Scores(
-                weights.T @ self.label.double() / n, enough, raw, enough.double()
+        # Bound temporary signed projections, masks and tie weights independently
+        # of the number of columns in a rotation. Keep all + signs before all -.
+        width = max(1, (2 << 20) // max(len(projection), 1))
+        if projection.size(1) > width:
+            parts = [self.score(block, n) for block in projection.split(width, dim=1)]
+
+            def join(field):
+                return torch.cat(
+                    [getattr(p, field).view(2, -1) for p in parts], dim=1
+                ).flatten()
+
+            return Scores(*(join(field) for field in Scores.__annotations__))
+        if self.keep is not None and not self.keep.all():
+            kept = Axis(
+                self.label[self.keep],
+                self.tokens[self.keep],
+                None if self.source is None else self.source[self.keep],
+                self.minimum,
             )
+            return kept.score(projection[self.keep], n)
+        if n > len(projection):
+            zeros = torch.zeros(
+                2 * projection.size(1), device=projection.device, dtype=torch.double
+            )
+            return Scores(zeros, zeros.bool(), zeros, zeros)
+        signed = torch.cat([projection, -projection], 1)
+        weights, enough = top_weights(signed, n)
+        raw = weights.T @ (self.label > 0).double() / n
+        if self.tokens is None:
+            a, b, c, d = signed.reshape(-1, 4, signed.size(1)).unbind(1)
+            interaction = ((a - b) - (c - d)) * 0.25
+            # Suppress cancellation roundoff in a purely additive design.
+            tol = torch.finfo(signed.dtype).eps * (
+                a.abs() + b.abs() + c.abs() + d.abs()
+            )
+            interaction = interaction.masked_fill(interaction.abs() <= tol, 0)
+            effect = interaction.repeat_interleave(4, dim=0)
+            rank = (effect * self.label[:, None]).masked_fill(signed <= 0, 0)
+            weights, enough = top_weights(rank, n)
+            # Accumulate signed interaction strength, retaining its magnitude
+            # even when all selected cells have the same contrast sign.
+            return Scores((weights * effect).sum(0) / n, enough, raw, enough.double())
         strata = [self.tokens]
         if self.source is not None:
             pair = torch.stack((self.tokens, self.source), 1)
@@ -117,13 +150,17 @@ class Calibration:
     p: torch.Tensor
     selected: torch.Tensor
     replicated: torch.Tensor
+    eligibility: dict | None = None
+    decided: bool = True
 
     @property
     def gain(self):
-        return (self.metrics - self.null.mean(0))[0].item()
+        return (self.metrics - self.null.mean(0))[0].item() if self.decided else None
 
     def summary(self):
         return {
+            "status": "calibrated" if self.decided else "undecided",
+            "null_eligibility": self.eligibility,
             "gain": self.gain,
             "phi": self.metrics[0].item(),
             "replicated_share": self.metrics[1].item(),
@@ -132,17 +169,29 @@ class Calibration:
         }
 
 
+def eligible_nulls(pairs):
+    """Return only eligible reference columns, and report both denominators."""
+    pools, rates = [], {}
+    for label, split in zip(
+        ("discovery", "replication"), zip(*pairs, strict=True), strict=True
+    ):
+        values = torch.cat([s.value[s.eligible] for s in split])
+        pools.append(values)
+        rates[label] = len(values) / sum(s.value.numel() for s in split)
+    return pools[0], pools[1].quantile(0.95) if len(pools[1]) else None, rates
+
+
 def calibrate(observed, reference, evaluation):
     """Each argument consists of (D1, D2) scores, never pool eval into ref."""
-    first, second = zip(*reference, strict=True)
-    ref1 = torch.cat([s.value for s in first])
-    cutoff = torch.cat([s.value for s in second]).quantile(0.95)
+    ref1, cutoff, rates = eligible_nulls(reference)
+    _, _, ev_rates = eligible_nulls(evaluation)
+    decided = bool(len(ref1) and cutoff is not None and all(ev_rates.values()))
 
     def measure(pair):
         a, b = pair
         p = pvalues(a, ref1)
-        selected = bh(p)
-        replicated = selected & b.eligible & (b.value > cutoff)
+        selected = bh(p) if decided else torch.zeros_like(a.eligible)
+        replicated = selected & b.eligible & (b.value > cutoff) if decided else selected
         values = torch.stack(
             (
                 (b.value * selected).mean(),
@@ -154,7 +203,9 @@ def calibrate(observed, reference, evaluation):
 
     values, p, sel, rep = measure(observed)
     null = torch.stack([measure(row)[0] for row in evaluation])
-    return Calibration(values, null, p, sel, rep)
+    return Calibration(
+        values, null, p, sel, rep, {"reference": rates, "evaluation": ev_rates}, decided
+    )
 
 
 def score_basis(v, halves, n):
@@ -175,8 +226,8 @@ def cross_evaluate(v0, vt, old, new, **options):
     return [[two_pool(v, z, **options).gain for z in (old, new)] for v in (v0, vt)]
 
 
-def step_zero(by_axis, seed=0, draws=10000):
-    """Holm-correct across all axes and metrics after averaging over layers."""
+def step_zero(by_axis, seed=0, draws=10000, *, raw=False):
+    """Average over layers, correcting the three metrics within each axis."""
     tests = {}
     for name, results in sorted(by_axis.items()):
         values = torch.stack([r.metrics for r in results]).cpu().mean(0)
@@ -190,6 +241,18 @@ def step_zero(by_axis, seed=0, draws=10000):
             if j != 2:
                 observed, dist = observed.abs(), dist.abs()
             tests[f"{name}/{key}"] = (1 + int((dist >= observed).sum())) / (1 + draws)
+    if raw:
+        return tests
+    return {
+        k: p
+        for name in by_axis
+        for k, p in holm(
+            {k: v for k, v in tests.items() if k.startswith(name + "/")}
+        ).items()
+    }
+
+
+def holm(tests):
     adjusted = {}
     previous = 0.0
     for i, key in enumerate(sorted(tests, key=tests.get)):
@@ -201,17 +264,19 @@ def step_zero(by_axis, seed=0, draws=10000):
 def plant(v, j, signal, strength, rng):
     if not 0 <= strength <= 1:
         raise ValueError("mixture outside [0,1]")
-    others = torch.cat([v[:, :j], v[:, j + 1 :]], 1)
-
-    def residual(x):
-        r = x - others @ (others.T @ x)
-        if r.norm() < 1e-6:
-            raise ValueError("degenerate plant")
-        return r / r.norm()
-
-    noise = residual(torch.randn(len(v), device=v.device, generator=rng))
-    new = v.clone()
-    new[:, j] = residual(strength * residual(signal) + (1 - strength) * noise)
+    if not torch.isfinite(signal).all() or signal.norm() == 0:
+        raise ValueError("degenerate plant")
+    unit = signal / signal.norm()
+    noise = torch.randn(len(v), device=v.device, dtype=v.dtype, generator=rng)
+    noise -= unit * (unit @ noise)
+    direction = strength * unit + (1 - strength) * torch.nn.functional.normalize(
+        noise, dim=0
+    )
+    u = direction / direction.norm()
+    # Reflect the whole frame. Choose the sign to avoid subtracting near equals.
+    h = v[:, j] + torch.copysign(u.new_tensor(1.0), v[:, j] @ u) * u
+    new = v - torch.outer(h, (2 / (h @ h)) * (h @ v))
+    new[:, j] = u
     return new
 
 
@@ -228,8 +293,9 @@ def detection(
 ):
     rng = torch.Generator(device=v.device).manual_seed(seed)
     refs = [score_basis(stiefel(*v.shape, rng), halves, n) for _ in range(ref)]
-    ref1 = torch.cat([pair[0].value for pair in refs])
-    cutoff = torch.cat([pair[1].value for pair in refs]).quantile(0.95)
+    ref1, cutoff, _ = eligible_nulls(refs)
+    if not len(ref1) or cutoff is None:
+        return {}, None
     curve = {}
     for strength in strengths:
         hits = 0

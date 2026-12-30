@@ -5,7 +5,7 @@ from functools import partial
 
 import torch
 
-from .capture import ProjectionStream, capture
+from .capture import capture
 from .data import CONTENT, SPLITS, digest
 from .models import bias, layers
 from .selectivity import (
@@ -13,13 +13,15 @@ from .selectivity import (
     Scores,
     bh,
     calibrate,
-    detection,
+    eligible_nulls,
+    holm,
     kappa,
     plant,
     pvalues,
     step_zero,
 )
-from .shift import norm_split, residual_input, split
+from .shift import norm_split, residual_input
+from .shift import split as split_write
 from .spectral import neuron_basis, overlap, stiefel, svd
 from .subspaces import content_contrast, ledger, rotation
 
@@ -32,10 +34,9 @@ def run_model(model, ids, mask, attention=False):
 
 
 def project(model, layer, panel, basis, cfg, head=None):
-    projected = []
+    projected = torch.empty(len(panel.ids), basis.shape[1], dtype=torch.float32)
     sources = []
     second = 0.0
-    stream = ProjectionStream(basis, cfg["n"], emit=lambda x: projected.append(x.cpu()))
     offset = 0
     for ids, pos, mask in panel.batches(cfg["batch"], basis.device):
 
@@ -44,23 +45,10 @@ def project(model, layer, panel, basis, cfg, head=None):
             if source is not None:
                 sources.append(source.cpu())
             second = second + z.square().sum(0)
-            # Only the measured basis needs group moments, not every null draw.
-            labels = (
-                panel.domains[offset : offset + len(ids)].tolist()
-                if panel.domains is not None
-                else [0] * len(ids)
-            )
-            if basis.size(1) <= 512:
-                stream.update(
-                    z,
-                    ids[torch.arange(len(ids), device=ids.device), pos].tolist(),
-                    labels,
-                )
-            else:
-                x = z @ basis
-                if not torch.isfinite(x).all():
-                    raise FloatingPointError("nonfinite null projection")
-                projected.append(x.cpu())
+            x = z.float() @ basis
+            if not torch.isfinite(x).all():
+                raise FloatingPointError("nonfinite projection")
+            projected[offset : offset + len(ids)].copy_(x)
             offset += len(ids)
 
         with capture(
@@ -75,7 +63,7 @@ def project(model, layer, panel, basis, cfg, head=None):
         ):
             run_model(model, ids, mask, head is not None)
     return (
-        torch.cat(projected),
+        projected,
         torch.cat(sources) if sources else None,
         second / len(panel.ids),
     )
@@ -89,6 +77,17 @@ def coordinates(model, layer, panels, matrices, cfg, head):
     return [
         tuple((chunks[i], src) for chunks, src, _ in halves) for i in range(len(sizes))
     ], halves[0][2]
+
+
+def draw_blocks(model, layer, samples, matrices, cfg, head):
+    """Keep at most 32 MiB per half or one indivisible rotation at a time."""
+    rows = max(len(p.ids) for p in samples)
+    width = matrices[0].size(1)
+    chunk = max(1, (8 << 20) // (rows * width))
+    for start in range(0, len(matrices), chunk):
+        yield from coordinates(
+            model, layer, samples, matrices[start : start + chunk], cfg, head
+        )[0]
 
 
 def spectrum(layer, head):
@@ -123,11 +122,14 @@ def rotation_score(samples, draw, name, n):
         p = samples[0]
         try:
             c = content_contrast(x, p.axis(name).tokens, p.domains, CONTENT.index(name))
-        except ValueError:
+        except ValueError as exc:
+            if str(exc) != "no matched tokens":
+                raise
             return None
         r = rotation(x, c)
     else:
-        r = rotation(x.reshape(-1, 4, x.size(1)).diff(dim=1).flatten(0, 1))
+        a, b, c, d = x.reshape(-1, 4, x.size(1)).unbind(1)
+        r = rotation(((a - b) - (c - d)) * 0.25)
     return axis_scores(samples, [(x @ r, src) for x, src in draw], name, n)
 
 
@@ -201,7 +203,7 @@ def measure(
                     stiefel(*spec.v.shape, rng)
                     for _ in range(min(cfg["pool_block"], total - start))
                 ]
-                draws, _ = coordinates(model, layer, samples, matrices, cfg, head)
+                draws = draw_blocks(model, layer, samples, matrices, cfg, head)
                 packed = []
                 for i, draw in enumerate(draws, start):
                     scores = {
@@ -242,13 +244,16 @@ def measure(
             result = compare(primary)
             gates[name] = result
             row = result.summary()
-            row.update(
-                raw=primary[1].raw.tolist(),
-                contextual=primary[1].value.tolist(),
-                coverage=primary[1].coverage.tolist(),
-                p=result.p.tolist(),
-                energy=(observed[0][1][0] * spec.s.cpu()).square().mean(0).tolist(),
-            )
+            for split, scores in zip(SPLITS[:2], primary, strict=True):
+                row[split] = {
+                    "raw": scores.raw.tolist(),
+                    "contextual": scores.value.tolist(),
+                    "coverage": scores.coverage.tolist(),
+                    "eligible": scores.eligible.tolist(),
+                }
+            row["discovery"]["p"] = result.p.tolist() if result.decided else None
+            row["replication"]["replicated"] = result.replicated.tolist()
+            row["energy"] = (observed[0][1][0] * spec.s.cpu()).square().mean(0).tolist()
             if not sanity:
                 if rotated[name][0] is not None:
                     row["rotated"] = calibrate(
@@ -264,9 +269,17 @@ def measure(
                     row["other_weights"] = compare(
                         axis_scores(samples, observed[1], name, n)
                     ).summary()
-                    row["update"] = compare(
-                        axis_scores(samples, observed[2], name, n)
-                    ).summary()
+                    rank = len(weights[2].s)
+                    row["update"] = (
+                        {
+                            "rank": rank,
+                            **compare(
+                                axis_scores(samples, observed[2], name, n)
+                            ).summary(),
+                        }
+                        if rank
+                        else {"rank": 0, "status": "no update"}
+                    )
                 if null_energy:
                     obs = ledger(
                         observed[0][1][0] * spec.s.cpu(),
@@ -290,19 +303,25 @@ def measure(
                     pool[:ref],
                     cfg,
                     seed,
+                    head,
                 )
             report[name] = row
     return report, gates
 
 
-def empirical_plant(model, layer, spec, cal, name, samples, observed, refs, cfg, seed):
+def empirical_plant(
+    model, layer, spec, cal, name, samples, observed, refs, cfg, seed, head=None
+):
     """Estimate a within-stratum contrast on calibration, never on either test half."""
+    ref, cutoff, _ = eligible_nulls(refs)
+    if not len(ref) or cutoff is None:
+        return {"status": "no eligible nulls", "limit": None, "curve": {}}
     axis = cal.axis(name)
-    contrast = (
-        axis.label.float()
-        if axis.tokens is None
-        else kappa(axis.label, axis.tokens)[0].float()
-    )
+    contrast = axis.label.float()
+    if axis.tokens is not None:
+        keep = axis.keep
+        contrast = torch.zeros_like(contrast)
+        contrast[keep] = kappa(axis.label[keep], axis.tokens[keep])[0].float()
     signal = torch.zeros(spec.v.shape[0], device=spec.v.device)
     start = 0
     for ids, pos, mask in cal.batches(cfg["batch"], spec.v.device):
@@ -310,29 +329,40 @@ def empirical_plant(model, layer, spec, cal, name, samples, observed, refs, cfg,
         def add(kind, p, z, source, start=start, ids=ids):
             signal.add_(contrast[start : start + len(ids)].to(z) @ z)
 
-        with capture(layer, ids, pos, add, heads=[]):
-            run_model(model, ids, mask)
+        with capture(
+            layer,
+            ids,
+            pos,
+            add,
+            mask=mask,
+            bos=model.config.bos_token_id,
+            heads=[] if head is None else [head],
+            mlp=head is None,
+        ):
+            run_model(model, ids, mask, head is not None)
         start += len(ids)
     if signal.norm() < 1e-6:
-        return {"status": "no calibration contrast", "limit": None}
+        return {"status": "no calibration contrast", "limit": None, "curve": {}}
     rng = torch.Generator(device=spec.v.device).manual_seed(seed + 999)
     trials = []
     for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
         for index in range(20):
             j = index % spec.v.size(1)
-            trials.append(
-                (fraction, j, plant(spec.v, j, signal, fraction, rng)[:, j : j + 1])
-            )
-    draws, _ = coordinates(model, layer, samples, [v for _, _, v in trials], cfg, None)
-    ref = torch.cat([a.value for a, b in refs])
-    cutoff = torch.cat([b.value for a, b in refs]).quantile(0.95)
+            u = plant(spec.v, j, signal, fraction, rng)[:, j : j + 1].clone()
+            trials.append((fraction, j, u))
+    draws = draw_blocks(model, layer, samples, [v for _, _, v in trials], cfg, head)
     hits = defaultdict(int)
-    for (fraction, j, _), draw in zip(trials, draws, strict=True):
+    for (fraction, j, u), draw in zip(trials, draws, strict=True):
+        # Apply the same Householder reflection to the observed projections.
+        # Only one new column needs a forward pass for each trial.
+        sign = 1 if spec.v[:, j] @ u[:, 0] >= 0 else -1
+        h = spec.v[:, j] + sign * u[:, 0]
+        coeff = ((2 / (h @ h)) * (h @ spec.v)).cpu()
         mixed = []
         for (x, src), (column, _) in zip(observed, draw, strict=True):
-            x = x.clone()
-            x[:, j : j + 1] = column
-            mixed.append((x, src))
+            moved = x - (x[:, j : j + 1] + sign * column) * coeff
+            moved[:, j : j + 1] = column
+            mixed.append((moved, src))
         a, b = axis_scores(samples, mixed, name, cfg["n"])
         good = bh(pvalues(a, ref)) & b.eligible & (b.value > cutoff)
         hits[fraction] += int(good[j] | good[j + spec.v.size(1)])
@@ -342,45 +372,50 @@ def empirical_plant(model, layer, spec, cal, name, samples, observed, refs, cfg,
     }
 
 
-def known_plant(seed):
-    """Positive control with a known separating coordinate and independent halves."""
-    rng = torch.Generator().manual_seed(seed)
-    v = stiefel(32, 2, rng)
-    from .selectivity import Axis
-
-    a = Axis.paired(64)
-    halves = []
-    for _ in range(2):
-        z = torch.randn(256, 32, generator=rng)
-        z[:, 0] = a.label + 0.15 * z[:, 0]
-        halves.append((z, a))
-    return detection(v, torch.eye(32)[0], halves, 80, 60, repeats=10, seed=seed + 123)
-
-
-def sanity(model, panels, cfg, save):
+def sanity(model, panels, cfg, save, head=None):
     by_axis = defaultdict(list)
-    maximum = 0.0
-    missing_coverage = []
+    maximum = None
+    missing, undecided, plants, eligibility = set(), set(), {}, {}
     for index, layer in enumerate(layers(model)):
 
         def check(index=index):
-            report, gates = measure(model, index, panels, cfg, sanity=True, save=save)
+            report, gates = measure(
+                model,
+                index,
+                panels,
+                cfg,
+                sanity=True,
+                save=save,
+                head=head,
+                plants=index == cfg["layer"],
+            )
             return {
                 k: {
                     "metrics": g.metrics.tolist(),
                     "null": g.null.tolist(),
-                    "contextual": report[k]["contextual"],
-                    "coverage": report[k]["coverage"],
+                    "eligibility": g.eligibility,
+                    "decided": g.decided,
+                    "plant": report[k].get("plant"),
+                    **{s: report[k][s] for s in SPLITS[:2]},
                 }
                 for k, g in gates.items()
             }
 
         result = save(f"layer-{index}", check)
         for name, r in result.items():
-            if not index and layer.parallel and name in CONTENT:
-                maximum = max(maximum, max(map(abs, r["contextual"])))
-                if max(r["coverage"]) < 0.5:
-                    missing_coverage.append(name)
+            if name in CONTENT:
+                for split in SPLITS[:2]:
+                    if max(r[split]["coverage"]) < 0.5:
+                        missing.add(f"{name}/{split}")
+                    if not index and layer.parallel and head is None:
+                        maximum = max(
+                            maximum or 0.0, max(map(abs, r[split]["contextual"]))
+                        )
+            if not r["decided"]:
+                undecided.add(name)
+            eligibility.setdefault(name, []).append(r["eligibility"])
+            if r["plant"] is not None:
+                plants[name] = r["plant"]
             by_axis[name].append(
                 Calibration(
                     torch.tensor(r["metrics"], dtype=torch.double),
@@ -390,18 +425,26 @@ def sanity(model, panels, cfg, save):
                     None,
                 )
             )
+    raw = step_zero(by_axis, cfg["seed"], raw=True)
     adjusted = step_zero(by_axis, cfg["seed"])
-    curve, limit = known_plant(cfg["seed"])
+    limits = {name: plants.get(name, {}).get("limit") for name in cfg["axes"]}
     return {
+        "head": head,
+        "p": raw,
         "holm": adjusted,
+        "global_holm": holm(raw),
+        "layer0_identity": maximum,
         "layer_zero_max": maximum,
-        "missing_coverage": missing_coverage,
-        "planted": {str(k): v for k, v in curve.items()},
-        "detection_limit": limit,
+        "missing_coverage": sorted(missing),
+        "undecided": sorted(undecided),
+        "null_eligibility": eligibility,
+        "planted": plants,
+        "detection_limit": limits,
         "passed": min(adjusted.values()) > 0.01
-        and not missing_coverage
-        and maximum <= 1e-6
-        and limit is not None,
+        and not missing
+        and not undecided
+        and (maximum is None or maximum <= 1e-6)
+        and all(limit is not None for limit in limits.values()),
     }
 
 
@@ -426,11 +469,11 @@ def track(parent, current, index, panels, cfg, head, save=None):
         head=head,
         save=save,
         label="current",
-        plants=head is None,
+        plants=True,
     )
     for name, row in b.items():
         if index == 0 and head is None and new.parallel and name in CONTENT:
-            for result in [row, a[name]]:
+            for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2]):
                 if (
                     max(map(abs, result["contextual"])) > 1e-6
                     or max(result["coverage"]) < 0.5
@@ -440,7 +483,8 @@ def track(parent, current, index, panels, cfg, head, save=None):
             [a[name]["gain"], row["other_weights"]["gain"]],
             [a[name]["other_weights"]["gain"], row["gain"]],
         ]
-        row["learned"] = row["gain"] - row["other_weights"]["gain"]
+        gains = (row["gain"], row["other_weights"]["gain"])
+        row["learned"] = None if None in gains else gains[0] - gains[1]
     return {"axes": b, "overlap": overlap(spectrum(old, head), spectrum(new, head))}
 
 
@@ -460,6 +504,7 @@ def replay(model, layer, ids, pos, mask, kind, h=None):
             mask=mask,
             heads=[] if kind == "mlp" else None,
             mlp=kind == "mlp",
+            verify=True,
         ),
     ):
         run_model(model, ids, mask, kind == "ov")
@@ -515,16 +560,26 @@ def shift(parent, current, index, panel, cfg, kind):
         ht, zt = replay(current, new, *args)
         _, counter = replay(parent, old, *args, ht)
         _, rev = replay(current, new, *args, h0)
-        y0, yt = write(old, z0) + b0, write(new, zt) + bt
+        linear = write(old, z0)
+        y0, yt = linear + b0, write(new, zt) + bt
         received = post0(y0)
-        energies["parent"] += energy(received)
-        energies["projected"] += energy(received @ u)
+        delta = postt(yt) - received
+        rho = (
+            (yt.square().mean(-1, keepdim=True) + postt.variance_epsilon).sqrt()
+            if old.post
+            else 1.0
+        )
+        # U0 describes the linear write in pre-gain coordinates. Apply the
+        # same per-example target scale to both energy ratios.
+        baseline = linear / rho
+        energies["parent"] += energy(baseline)
+        energies["projected"] += energy(baseline @ u)
         count += len(ids)
         for i, (first, other) in enumerate(
             ((False, None), (False, rev), (True, None), (True, rev))
         ):
             if kind == "mlp":
-                parts = split(
+                parts = split_write(
                     old.W_down,
                     new.W_down,
                     z0,
@@ -549,6 +604,7 @@ def shift(parent, current, index, panel, cfg, kind):
                     write(w, upstream),
                     (bt - b0).expand_as(yt),
                 )
+            pre_gain = (parts.read + parts.upstream) / rho
             extras = 0
             if old.post:
                 parts, gain, scale = norm_split(
@@ -564,7 +620,7 @@ def shift(parent, current, index, panel, cfg, kind):
                 if i == 0:
                     energies["gain"] += energy(gain)
                     energies["scale"] += energy(scale)
-            error = (postt(yt) - received - parts.total - extras).abs().max()
+            error = (delta - parts.total - extras).abs().max()
             if not torch.isfinite(error):
                 raise FloatingPointError("nonfinite shift")
             max_error = max(max_error, error.item())
@@ -572,12 +628,12 @@ def shift(parent, current, index, panel, cfg, kind):
                 for key, value in vars(parts).items():
                     energies[key] += energy(value)
             routed = parts.read + parts.upstream
-            stats[i]["routed"] += (routed * parts.total).sum(dtype=torch.float64).item()
+            stats[i]["routed"] += (routed * delta).sum(dtype=torch.float64).item()
             stats[i]["write"] += (
-                (parts.write * parts.total).sum(dtype=torch.float64).item()
+                ((parts.write + parts.bias) * delta).sum(dtype=torch.float64).item()
             )
-            stats[i]["span"] += energy(routed @ u)
-            stats[i]["energy"] += energy(routed)
+            stats[i]["span"] += energy(pre_gain @ u)
+            stats[i]["energy"] += energy(pre_gain)
     baseline = energies.pop("projected") / max(1e-30, energies.pop("parent"))
     orders = [
         {

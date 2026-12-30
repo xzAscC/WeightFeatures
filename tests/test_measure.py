@@ -90,8 +90,8 @@ def test_paired_byte_stability():
     assert run(["if"])["if"] == run(["risk", "if"])["if"]
     z, axis = data[0]
     assert not axis.label.reshape(-1, 4).sum(1).any()
-    shifts = torch.randn(40, 24).repeat_interleave(4, dim=0)
-    assert torch.equal(axis.score(z, 5).value, axis.score(z + shifts, 5).value)
+    # A common offset preserves the interaction but can change raw eligibility.
+    assert not axis.score(z - 10, 5).eligible[:24].any()
 
 
 def test_exchangeability_and_reference_denominator():
@@ -224,3 +224,173 @@ def test_both_shift_orders_and_post_rms():
                 update.total + gain + scale - (norm(yt, gt, 0.03) - norm(y0, g0, 0.01))
             ).abs().max() < 1e-12
     assert len(reuse(orders, y0, torch.eye(8, dtype=y0.dtype))["orderings"]) == 4
+
+
+def test_interaction_excludes_main_effects_and_check_raw_sign(monkeypatch):
+    from weight_features import experiments
+    from weight_features.data import Panel
+
+    axis = Axis.paired(3)
+    # Columns are additive, opposite-sign, and genuine interactions.
+    x = torch.tensor(
+        [[9.0, -1.0, 4.0], [4.0, -5.0, 1.0], [5.0, -5.0, 1.0], [0.0, -1.0, 4.0]]
+    ).repeat(3, 1)
+    scores = axis.score(x, 4)
+    assert scores.value[:3].tolist() == pytest.approx([0.0, 0.0, 1.5])
+    assert not scores.eligible[:2].any()
+    assert scores.raw[0] == pytest.approx(0.75)
+    assert scores.value[3] == 0
+    seen = []
+    monkeypatch.setattr(
+        experiments, "rotation", lambda t: seen.append(t) or torch.eye(3)
+    )
+    p = Panel([[1]] * 12)
+    experiments.rotation_score([p, p], [(x, None)] * 2, "risk", 4)
+    torch.testing.assert_close(seen[0], torch.tensor([[0.0, 2.0, 1.5]]).repeat(3, 1))
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_excluded_content_domain_never_affects_score_or_fit(index):
+    from weight_features.data import CONTENT, Panel
+
+    domains = torch.arange(4).repeat_interleave(12)
+    tokens = torch.arange(48) % 2
+    p = Panel([[int(i)] for i in tokens], domains)
+    axis = p.axis(CONTENT[index])
+    z = torch.randn(48, 5)
+    changed = z.clone()
+    changed[domains == 1 - index] = 1000
+    for key in ("value", "eligible", "coverage", "raw"):
+        assert torch.equal(
+            getattr(axis.score(z, 5), key), getattr(axis.score(changed, 5), key)
+        )
+    torch.testing.assert_close(
+        content_contrast(z, tokens, domains, index),
+        content_contrast(changed, tokens, domains, index),
+    )
+
+
+def test_unbiased_token_moments():
+    # Construct token-specific pairs whose corrected moments are I in
+    # expectation along different axes, using unequal background sizes.
+    xs, ts, ds = [], [], []
+    for t, b in enumerate((2, 20)):
+        direction = torch.eye(2)[t]
+        for sign in (-1, 1):
+            xs.append(sign * direction * ((b + 1) / b) ** 0.5)
+        for i in range(b):
+            xs.append((-1) ** i * direction * ((b - 1) / b) ** 0.5)
+        ts.extend([t] * (b + 2))
+        ds.extend([0, 0] + [2] * b)
+    actual = content_contrast(torch.stack(xs), torch.tensor(ts), torch.tensor(ds), 0)
+    torch.testing.assert_close(actual, torch.zeros(2, 2), atol=1e-6, rtol=0)
+
+
+def test_eligible_null_pool_cutoff_and_empty_decision():
+    from weight_features.selectivity import Scores
+
+    def scores(values, n):
+        x = torch.tensor(values, dtype=torch.double)
+        return Scores(x, torch.arange(len(values)) < n, None, None)
+
+    ref = [
+        (
+            scores([0.1] * 20 + [0.0] * 80, 20),
+            scores([0.4] * 19 + [1.0] + [0.0] * 80, 20),
+        )
+    ]
+    observed = (scores([0.5], 1), scores([0.41], 1))
+    result = calibrate(observed, ref, ref)
+    assert result.p.item() == pytest.approx(1 / 21)
+    assert result.selected and not result.replicated
+    assert result.summary()["null_eligibility"]["reference"]["discovery"] == 0.2
+    empty = [(scores([0.0], 0), scores([0.0], 0))]
+    result = calibrate(observed, empty, ref)
+    assert not result.decided and result.gain is None and not result.selected
+    assert result.summary()["status"] == "undecided"
+
+
+def test_step_zero_holm_is_local_and_plant_preserves_existing_signal():
+    from weight_features.selectivity import Calibration
+
+    rng = torch.Generator().manual_seed(7)
+    v = stiefel(16, 5, rng)
+    for j in range(5):
+        planted = plant(v, j, v[:, 0], 1.0, rng)
+        torch.testing.assert_close(planted[:, j], v[:, 0])
+        torch.testing.assert_close(planted.T @ planted, torch.eye(5))
+    mixed = plant(v, 2, v[:, 0], 0.5, rng)
+    assert float(mixed[:, 2] @ v[:, 0]) == pytest.approx(2**-0.5)
+    test = Calibration(
+        torch.tensor([2.0, 1.0, 3.0]), torch.randn(20, 3), None, None, None
+    )
+    for raw in (True, False):
+        a = step_zero({"a": [test]}, raw=raw)
+        b = step_zero({"b": [test], "a": [test]}, raw=raw)
+        assert all(b[k] == p for k, p in a.items())
+
+
+def test_zero_and_numerically_rank_deficient_svd():
+    spec = svd(torch.zeros(12, 24))
+    assert spec.v.shape == (24, 0) and not spec.matrix.any()
+    low = svd(torch.diag(torch.tensor([1.0, 1e-10, 0.0])))
+    assert len(low.s) == 1 and low.s.item() == 1.0
+
+
+@torch.no_grad()
+def test_postnorm_reuse_includes_normalization_and_uses_pregain_span():
+    import copy
+
+    from weight_features import experiments
+    from weight_features.data import fixture
+
+    torch.manual_seed(0)
+    old = tiny("olmo2")
+    new = copy.deepcopy(old)
+    a, b = layers(old)[0], layers(new)[0]
+    b.up.weight.mul_(2)
+    b.mlp_post.weight.mul_(torch.linspace(0.1, 0.4, 32))
+    cfg = {"axes": ["math"], "seed": 7, "batch": 192}
+    p = fixture(cfg)["content", "replication"]
+    report = experiments.shift(old, new, 0, p, cfg, "mlp")
+    args = next(p.batches(192, "cpu"))
+    _, z = experiments.replay(old, a, *args, "mlp")
+    y = a.down(z)
+    rho = ((2 * y).square().mean(-1, keepdim=True) + b.mlp_post.variance_epsilon).sqrt()
+    delta = b.mlp_post(2 * y) - a.mlp_post(y)
+    truth = ((y * b.mlp_post.weight / rho) * delta).sum(-1).mean()
+    assert report["orderings"][0]["routed"] == pytest.approx(truth.item(), abs=1e-11)
+    assert not report["reuse"]
+    u = svd(a.W_down).u
+    span = ((y / rho) @ u).square().sum() / (y / rho).square().sum()
+    assert report["parent_span"] == pytest.approx(span.item(), abs=1e-6)
+    assert report["orderings"][0]["parent_span"] == pytest.approx(span.item(), abs=1e-6)
+
+
+@torch.no_grad()
+def test_replay_detects_native_output_change_and_bias_is_write():
+    import copy
+
+    from weight_features import experiments
+    from weight_features.data import fixture
+
+    old = tiny("gpt_neox")
+    new = copy.deepcopy(old)
+    a, b = layers(old)[0], layers(new)[0]
+    a.down.bias.fill_(10)
+    b.down.bias.fill_(11)
+    cfg = {"axes": ["math"], "seed": 7, "batch": 192}
+    p = fixture(cfg)["content", "replication"]
+    report = experiments.shift(old, new, 0, p, cfg, "mlp")
+    assert report["orderings"][0]["write"] == pytest.approx(32)
+    _, z = experiments.replay(old, a, *next(p.batches(192, "cpu")), "mlp")
+    y = z @ a.W_down.T
+    span = (y @ svd(a.W_down).u).square().sum() / y.square().sum()
+    assert report["parent_span"] == pytest.approx(span.item(), abs=2e-6)
+    for kind, module in (("mlp", a.down), ("ov", a.out)):
+        handle = module.register_forward_hook(lambda mod, args, out: out + 1)
+        try:
+            with pytest.raises(AssertionError):
+                experiments.shift(old, new, 0, p, cfg, kind)
+        finally:
+            handle.remove()

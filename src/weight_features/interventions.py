@@ -1,5 +1,6 @@
 """Reversible edits, calibration on held-out prefixes and paired decisions."""
 
+import math
 from contextlib import ExitStack, contextmanager
 
 import torch
@@ -15,8 +16,18 @@ def replace_group(current, parent, group):
         raise ValueError(group)
     with ExitStack() as stack:
         for a, b in zip(layers(current), layers(parent), strict=True):
-            for attr in ["down"] if group == "down" else ["gate", "up"]:
-                mod, prev = getattr(a, attr), getattr(b, attr)
+            attrs = (
+                ["down", "mlp_post"] if group == "down" else ["read_norm", "gate", "up"]
+            )
+            pairs = [(getattr(a, attr), getattr(b, attr)) for attr in attrs]
+            activation = getattr(a.block.mlp, "act_fn", None)
+            if (
+                group == "read"
+                and isinstance(activation, torch.nn.Module)
+                and any(True for _ in activation.parameters())
+            ):
+                pairs.append((activation, b.block.mlp.act_fn))
+            for mod, prev in pairs:
                 if mod is None and prev is None:
                     continue
 
@@ -30,13 +41,13 @@ def replace_group(current, parent, group):
 @torch.no_grad()
 def group_gate(current, parent, scorer, epsilon=0.03):
     """scorer returns an oriented, higher-is-better score for each concept."""
-    baseline = scorer(current)
+    baseline = scorer(current, "baseline")
     result = {}
     for group in ("down", "read"):
         with replace_group(current, parent, group):
-            delta = baseline - scorer(current)
-            result[group] = delta
-    result["eligible"] = result["down"] > epsilon
+            replaced = scorer(current, group)
+            result[group] = {key: baseline[key] - replaced[key] for key in baseline}
+    result["eligible"] = {key: value > epsilon for key, value in result["down"].items()}
     return result
 
 
@@ -82,16 +93,37 @@ def dose_energy(post, y, delta):
     return (post(y + delta) - post(y)).square().sum(-1)
 
 
-def match_scale(energy, target, *, maximum=128.0):
-    if target < 0:
-        raise ValueError("negative energy")
+def dose_grid(energy, maximum=128.0):
+    """Resolve interior peaks before bisection, including beyond unit scale."""
+    grid = [(0.0, 0.0)]
+    lo, hi = 0.0, min(1.0, maximum)
+    while lo < maximum:
+        for i in range(1, 65):
+            scale = lo + (hi - lo) * i / 64
+            value = energy(scale)
+            if not math.isfinite(value):
+                raise FloatingPointError("nonfinite control energy")
+            grid.append((scale, value))
+        lo, hi = hi, min(2 * hi, maximum)
+    return grid
+
+
+def match_scale(energy, target, *, maximum=128.0, grid=None):
+    if not math.isfinite(target) or target < 0:
+        raise ValueError("invalid energy")
     if target == 0:
         return 0.0
-    lo, hi = 0.0, min(1.0, maximum)
-    while energy(hi) < target and hi < maximum:
-        lo, hi = hi, min(hi * 2, maximum)
-    if energy(hi) < target:
-        raise ValueError("unreachable dose")
+    if grid is None:
+        grid = dose_grid(energy, maximum)
+    # No crossing is possible above the achievable sampled ceiling.
+    peak, ceiling = max(grid, key=lambda pair: pair[1])
+    if target > ceiling:
+        return peak
+    lo = 0.0
+    for hi, value in grid:
+        if value >= target:
+            break
+        lo = hi
     for _ in range(32):
         mid = (lo + hi) / 2
         if energy(mid) < target:
@@ -120,12 +152,17 @@ def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
             def energies(a, layer=layer, y=y, delta=delta):
                 return dose_energy(layer.mlp_post, y, a * delta)
 
-            alpha = match_scale(
-                lambda a: energies(a).mean().item(), target.mean().item()
-            )
+            def mean_energy(a, energies=energies):
+                return energies(a).mean().item()
+
+            grid = dose_grid(mean_energy)
+            requested = target.mean().item()
+            ceiling = max(v for _, v in grid)
+            alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
             report.append(
                 {
                     "scale": alpha,
+                    "matched": requested <= ceiling,
                     "max_abs_mismatch": (energies(alpha) - target).abs().max().item(),
                 }
             )
@@ -156,8 +193,10 @@ def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=Fa
             len(controls), (b, len(controls)), generator=rng, device=base.device
         )
         d = delta[items].mean(1)
+        control = controls[idx[:, :, None], items[:, None, :]].mean((1, 2))
+        edit_mean = edited[items].mean(1)
         e = eta[idx[:, :, None], items[:, None, :]].mean((1, 2))
-        values.append(torch.stack([d, e], 1))
+        values.append(torch.stack([d, e, base[items].mean(1), edit_mean, control], 1))
     bounds = (
         torch.cat(values)
         .double()
@@ -170,7 +209,13 @@ def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=Fa
         "eta": eta.mean().item(),
         "delta_ci": bounds[:, 0].tolist(),
         "eta_ci": bounds[:, 1].tolist(),
-        "control_cost": (base - controls).mean().item(),
+        "base": base.mean().item(),
+        "edited": edited.mean().item(),
+        "control": controls.mean().item(),
+        "base_ci": bounds[:, 2].tolist(),
+        "edited_ci": bounds[:, 3].tolist(),
+        "control_ci": bounds[:, 4].tolist(),
+        "control_cost": abs((base - controls).mean().item()),
     }
 
 

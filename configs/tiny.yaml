@@ -1,6 +1,6 @@
 fixture: true
 seed: 7
-n: 12
+n: 24
 ref: 40
 eval: 200
 batch: 64

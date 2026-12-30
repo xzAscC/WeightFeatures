@@ -2,12 +2,13 @@ math:
 - path: HuggingFaceTB/finemath
   revision: e92b25a616738fe95dc186b64dfb19f9c8525594
   split: train
-  name: finemath-3plus
+  data_files: "finemath-3plus/**/*.parquet"
 - path: project-numina/NuminaMath-1.5
   revision: 1b05109f9e5c1ad06c0663519502416c30b300f8
   split: train
 code:
 - path: codeparrot/github-code-clean
+  data_files: "data/train*.parquet"
   revision: c48d40f9e70f0196f8236901ee35807f7d6c44c0
   split: train
 qa:
@@ -22,7 +23,7 @@ prose:
 - path: HuggingFaceFW/fineweb
   revision: 9bb295ddab0e05d785b879661af7260fed5140fc
   split: train
-  name: sample-10BT
+  data_files: "sample/10BT/**/*.parquet"
 if:
 - path: ConiferLM/Conifer
   revision: 8f085348895f8b794bbc8e1ccae705473625e156

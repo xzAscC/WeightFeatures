@@ -4,23 +4,23 @@ from collections import defaultdict
 
 import torch
 
-from .data import CONTENT, REFUSAL, SPLITS, digest, records
-from .evaluation import behavior, encode, logprob
-from .experiments import coordinates, run_model
+from .data import CONTENT, REFUSAL, SPLITS, Panel, digest
+from .evaluation import behavior, choice_scores
+from .experiments import coordinates, draw_blocks, run_model
 from .interventions import (
     dose_energy,
+    dose_grid,
     edit,
     group_gate,
     joint_bootstrap,
     match_scale,
     prefix_mismatch,
     random_write,
-    sequential,
     triad,
 )
 from .models import layers
 from .spectral import stiefel, svd
-from .subspaces import content_contrast, fit, paired_contrast, remove_shared
+from .subspaces import content_contrast, fit, paired_contrast, population, remove_shared
 
 
 def statistic(sample, name, y, shuffle=None):
@@ -29,10 +29,9 @@ def statistic(sample, name, y, shuffle=None):
         tokens = sample.axis(name).tokens
         if shuffle is not None:
             domains = domains.clone()
+            keep = population(domains, CONTENT.index(name))
             for t in tokens.unique():
-                idx = torch.where(tokens == t)[0]
-                if name == "math":
-                    idx = idx[domains[idx] != 1]
+                idx = torch.where((tokens == t) & keep)[0]
                 domains[idx] = domains[idx[torch.randperm(len(idx), generator=shuffle)]]
         return content_contrast(y, tokens, domains, CONTENT.index(name))
     templates = sample.templates
@@ -49,62 +48,91 @@ def statistic(sample, name, y, shuffle=None):
     return paired_contrast(y, templates, half)
 
 
-def component(model, index, spec, panels, name, cfg):
+def direct(key, compute):
+    return compute()
+
+
+def null_blocks(cfg, label, seed, device, compute, save):
+    for start in range(0, cfg["eval"], cfg["pool_block"]):
+
+        def block(start=start):
+            rng = torch.Generator(device=device).manual_seed(seed + start)
+            return compute(rng, min(cfg["pool_block"], cfg["eval"] - start))
+
+        yield from save(f"{label}-{start}", block)
+
+
+def validate_component(model, index, spec, panels, name, cfg, comp, role, save, b=None):
+    """Test the actual retained left basis against refits of the same rank."""
+    layer = layers(model)[index]
+    samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
+    m = comp.q.size(1)
+    scale = spec.s.cpu()
+    if b is None:
+        x = coordinates(model, layer, samples[1:], [spec.v], cfg, None)[0][0][0][0]
+        b = statistic(samples[1], name, x * scale)
+    coords = (spec.u.T @ comp.q).cpu()
+    trace = float((coords.T @ b @ coords).trace())
+
+    def stiefel_block(rng, count):
+        vs = [stiefel(*spec.v.shape, rng) for _ in range(count)]
+        null = []
+        for draw in draw_blocks(model, layer, samples, vs, cfg, None):
+            a0, b0 = [
+                statistic(p, name, x * scale)
+                for p, (x, _) in zip(samples, draw, strict=True)
+            ]
+            q = torch.linalg.eigh(a0).eigenvectors[:, -m:]
+            null.append(float((q.T @ b0 @ q).trace()))
+        return null
+
+    seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
+    label = f"stiefel-{role}-{index}-{name}-{m}"
+    null = list(null_blocks(cfg, label, seed, spec.v.device, stiefel_block, save))
+    threshold = torch.tensor(null).quantile(0.95).item()
+    return {"trace": trace, "null95": threshold, "validated": trace > threshold}
+
+
+def component(model, index, spec, panels, name, cfg, *, save=direct):
     """Rank from label permutations, then D2 trace compared with Stiefel fits."""
+    empty = {"rank": 0, "validated": False}
+    if not len(spec.s):
+        return None, {**empty, "reason": "no update"}
     layer = layers(model)[index]
     samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
     seed = int(digest([cfg["seed"], index, name])[:15], 16)
-    rng = torch.Generator().manual_seed(seed)
-
-    def contrast(draw):
-        return [
-            statistic(p, name, x * spec.s.cpu())
-            for p, (x, _) in zip(samples, draw, strict=True)
-        ]
-
     observed = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0]
     y = observed[0][0] * spec.s.cpu()
-    eigen = torch.stack(
-        [
-            torch.linalg.eigvalsh(statistic(samples[0], name, y, rng)).flip(0)
-            for _ in range(cfg["eval"])
+    try:
+        a = statistic(samples[0], name, y)
+        b = statistic(samples[1], name, observed[1][0] * spec.s.cpu())
+    except ValueError as exc:
+        if str(exc) != "no matched tokens":
+            raise
+        return None, {**empty, "reason": str(exc)}
+
+    def permutation(rng, count):
+        return [
+            torch.linalg.eigvalsh(statistic(samples[0], name, y, rng)).flip(0).tolist()
+            for _ in range(count)
         ]
-    )
-    a, b = contrast(observed)
-    comp = fit(spec, a.to(spec.u), eigen.to(spec.u))
+
+    label = f"permutation-current-{index}-{name}"
+    eigen = list(null_blocks(cfg, label, seed, "cpu", permutation, save))
+    comp = fit(spec, a.to(spec.u), spec.u.new_tensor(eigen))
     m = comp.q.size(1)
     if not m:
-        return None, {"rank": 0, "validated": False}
-
-    def heldout(c, d):
-        q = torch.linalg.eigh(c).eigenvectors[:, -m:]
-        return (q.T @ d @ q).trace()
-
-    test = heldout(a, b)
-    null = []
-    gr = torch.Generator(device=spec.v.device).manual_seed(seed + 1)
-    for start in range(0, cfg["eval"], cfg["pool_block"]):
-        vs = [
-            stiefel(*spec.v.shape, gr)
-            for _ in range(min(cfg["eval"] - start, cfg["pool_block"]))
-        ]
-        for draw in coordinates(model, layer, samples, vs, cfg, None)[0]:
-            null.append(heldout(*contrast(draw)))
-    threshold = torch.stack(null).quantile(0.95)
-    valid = bool(test > threshold)
-    return comp if valid else None, {
-        "rank": m,
-        "gap": comp.gap,
-        "validated": valid,
-        "trace": test.item(),
-        "null95": threshold.item(),
-    }
+        return None, empty
+    test = validate_component(
+        model, index, spec, panels, name, cfg, comp, "current", save, b
+    )
+    return comp if test["validated"] else None, {"rank": m, "gap": comp.gap, **test}
 
 
-def scorer(root, tokenizer, names):
+def scorer(rows, tokenizer, names):
     """Return per-item probabilities or tied correctness on fixed choices."""
     items = defaultdict(list)
-    for row in records(root / "benchmarks.jsonl"):
+    for row in rows:
         if row["axis"] in names:
             items[row["axis"]].append(row)
 
@@ -121,11 +149,7 @@ def scorer(root, tokenizer, names):
                 else:
                     if name == "risk":
                         raise ValueError("risk requires a paired item")
-                    prefix = encode(tokenizer, row["text"])
-                    a, b = [
-                        logprob(model, prefix, encode(tokenizer, y))
-                        for y in row["answers"]
-                    ]
+                    a, b = choice_scores(model, tokenizer, row["text"], row["answers"])
                     results.append(float(a > b) + 0.5 * float(a == b))
             if not results:
                 raise ValueError(f"missing benchmark: {name}")
@@ -135,9 +159,11 @@ def scorer(root, tokenizer, names):
     return score
 
 
-def fixture_score(model):
+def fixture_score(model, *, gate=False):
     device = next(model.parameters()).device
     ids = torch.arange(1, 51, device=device).view(10, 5)
+    if gate:
+        ids = ids.flip(1)
     logits = model(ids, use_cache=False).logits[:, -1]
     return {
         name: logits[:, j].sigmoid().cpu()
@@ -163,52 +189,138 @@ def read_calibration(model, layer, panel, cfg):
     return torch.cat(outputs), torch.cat(inputs)
 
 
-def intervene(parent, current, index, panels, cfg, score, *, mode="ablate"):
+def validate_retained(
+    comp, info, parent, current, index, spec, panels, name, cfg, transplant, save
+):
+    """Record separate current, parent and final D2 decisions."""
+    rank = comp.q.size(1)
+    info["trimmed_rank"] = rank
+    if not rank:
+        info["validated"] = False
+        return False
+    # With unchanged rank remove_shared only rotates q within the same
+    # span. The trace and the rank-matched null are exactly invariant.
+    if rank == info["rank"] and (not transplant or "parent_validated" in info):
+        return info["validated"]
+    if rank < info["rank"]:
+        check = validate_component(
+            current, index, spec, panels, name, cfg, comp, "current", save
+        )
+        info["trimmed"] = check
+        info["validated"] = check["validated"]
+    if transplant:
+        check = validate_component(
+            parent, index, spec, panels, name, cfg, comp, "parent", save
+        )
+        info.update(
+            parent_trace=check["trace"],
+            parent_null95=check["null95"],
+            parent_validated=check["validated"],
+        )
+        info["validated"] &= check["validated"]
+    return info["validated"]
+
+
+def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
+    """Freeze control directions and their achievable post-norm energy ranges."""
+    y, z = read_calibration(model, layer, cal, cfg)
+    delta = sign * z @ c.matrix.T
+    rng = torch.Generator(device=z.device).manual_seed(seed)
+    controls = []
+    ceiling = dose_energy(layer.mlp_post, y, delta).mean().item()
+    for space, span in (("full", None), ("within", spec.u)):
+        for draw in range(cfg["controls"]):
+            ctrl = random_write(c, rng, span)
+            mismatch = prefix_mismatch(c, ctrl, z)
+            if mismatch > 1e-5 * max(1.0, delta.norm(dim=-1).max().item()):
+                raise ArithmeticError("single-layer control changed read energy")
+            move = sign * z @ ctrl.matrix.T
+            grid = None
+            if layer.post:
+                grid = dose_grid(
+                    lambda a, move=move: (
+                        dose_energy(layer.mlp_post, y, a * move).mean().item()
+                    )
+                )
+                ceiling = min(ceiling, max(v for _, v in grid))
+            controls.append((space, draw, ctrl, grid, mismatch))
+    return ceiling, (c, y, z, delta, controls)
+
+
+def intervene(
+    parent,
+    current,
+    index,
+    panels,
+    cfg,
+    score,
+    *,
+    gate_score,
+    mode="ablate",
+    save=direct,
+):
     names = cfg["triad"]
-    before = score(current)
-    gate = group_gate(
-        current, parent, lambda m: torch.stack([v.mean() for v in score(m).values()])
-    )
-    report = {
-        "mode": mode,
-        "columns": list(before),
-        "gate": {k: v.tolist() for k, v in gate.items()},
-    }
-    old, trained = layers(parent)[index], layers(current)[index]
+    columns = [*names, "fluency", "code"]
     transplant = mode == "transplant"
+    role = "parent" if transplant else "current"
     model = parent if transplant else current
-    layer = layers(model)[index]
+
+    def evaluate(fn, m, identity):
+        key = "scores-" + digest([mode, index, columns, identity])
+
+        def compute():
+            values = fn(m)
+            return {k: values[k].tolist() for k in columns}
+
+        values = save(key, compute)
+        return {k: torch.tensor(values[k]) for k in columns}
+
+    def screen(m, group):
+        values = evaluate(gate_score, m, ["gate", "current", group])
+        return {key: values[key].mean().item() for key in columns}
+
+    gate = group_gate(current, parent, screen)
+    report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
+    old, trained = layers(parent)[index], layers(current)[index]
+    layer = old if transplant else trained
     spec = svd(trained.W_down if mode == "ablate" else trained.W_down - old.W_down)
+    if not len(spec.s):
+        return {**report, "rank": 0, "status": "no update"}
     comps = {}
-    report["fit"] = {}
     for name in names:
-        if mode != "ablate" and not gate["eligible"][list(before).index(name)]:
-            report["fit"][name] = {"eligible": False}
+        if mode != "ablate" and not gate["eligible"][name]:
+            report["fit"][name] = {"eligible": False, "validated": False}
             continue
-        c, info = component(current, index, spec, panels, name, cfg)
-        if c is not None and transplant:
-            # Test the very same fitted component on parent inputs.
-            samples = [panels["content" if name in CONTENT else name, "replication"]]
-            x = coordinates(parent, layer, samples, [spec.v], cfg, None)[0][0][0][0]
-            b = statistic(samples[0], name, x * spec.s.cpu())
-            coords = (spec.u.T @ c.q).cpu()
-            info["parent_trace"] = float((coords.T @ b @ coords).trace())
-            if info["parent_trace"] <= info["null95"]:
-                c = None
+        c, info = component(current, index, spec, panels, name, cfg, save=save)
+        info["current_validated"] = info["validated"]
         report["fit"][name] = info
-        if c is not None:
-            comps[name] = c
-    frozen = {}
-    energies = {}
+        if c is None:
+            continue
+        if transplant and not validate_retained(
+            c, info, parent, current, index, spec, panels, name, cfg, True, save
+        ):
+            continue
+        comps[name] = c
+    frozen, ceilings = {}, {}
     sign = 1 if transplant else -1
     for name, c in comps.items():
         trimmed = remove_shared(c, [q for other, q in comps.items() if other != name])
-        if not trimmed.q.size(1):
+        if not validate_retained(
+            trimmed,
+            report["fit"][name],
+            parent,
+            current,
+            index,
+            spec,
+            panels,
+            name,
+            cfg,
+            transplant,
+            save,
+        ):
             continue
         cal = panels["content" if name in CONTENT else name, "calibration"]
         if name in CONTENT:
-            from .data import Panel
-
             cal = Panel(
                 [
                     x
@@ -216,68 +328,113 @@ def intervene(parent, current, index, panels, cfg, score, *, mode="ablate"):
                     if d == CONTENT.index(name)
                 ]
             )
-        y, z = read_calibration(model, layer, cal, cfg)
-        delta = sign * z @ trimmed.matrix.T
-        frozen[name] = (trimmed, cal, y, z, delta)
-        energies[name] = dose_energy(layer.mlp_post, y, delta).mean().item()
+        seed = int(digest([cfg["seed"], index, name])[:15], 16)
+        ceilings[name], frozen[name] = calibrate_row(
+            model, layer, cal, trimmed, spec, cfg, seed, sign
+        )
     if not frozen:
         return {**report, "status": "no validated component"}
-    target = min(energies.values())
+    target = min(ceilings.values())
     if target <= 0:
         return {**report, "status": "zero energy"}
-    baseline = score(model)
-    rows = {}
-    report["dose"] = {}
-    for name, (c, cal, y, z, delta) in frozen.items():
-
-        def energy(a, y=y, delta=delta):
-            return dose_energy(layer.mlp_post, y, a * delta)
-
-        beta = match_scale(lambda a: energy(a).mean().item(), target, maximum=1.0)
-        with edit(layer, c.matrix, beta, transplant=transplant):
-            edited = score(model)
-        draws = []
-        errors = []
-        rng = torch.Generator(device=z.device).manual_seed(
-            int(digest([cfg["seed"], index, name])[:15], 16)
+    # Freeze every working point before consulting any evaluation labels.
+    betas = {}
+    for name, (_, y, _, delta, _) in frozen.items():
+        betas[name] = match_scale(
+            lambda a, y=y, delta=delta: (
+                dose_energy(layer.mlp_post, y, a * delta).mean().item()
+            ),
+            target,
+            maximum=1.0,
         )
-        for span in (None, spec.u):
-            estimates = []
-            for _ in range(cfg["controls"]):
-                ctrl = random_write(c, rng, span)
-                mismatch = prefix_mismatch(c, ctrl, z)
-                if mismatch > 1e-5 * max(1.0, delta.norm(dim=-1).max().item()):
-                    raise ArithmeticError("single-layer control changed read energy")
-                errors.append(mismatch)
-                with sequential(
-                    [(layer, ctrl.matrix)],
-                    [energy(beta)],
-                    lambda layer, cal=cal: read_calibration(model, layer, cal, cfg),
-                    transplant=transplant,
-                ) as details:
-                    estimates.append(score(model))
-                    errors.append(details[0]["max_abs_mismatch"])
-            draws.append(
-                {key: torch.stack([x[key] for x in estimates]) for key in baseline}
-            )
-        report["dose"][name] = {
-            "beta": beta,
-            "energy": target,
-            "max_mismatch": max(errors),
-        }
-        rows[name] = {
-            col: (base, edited[col], draws[0][col], draws[1][col])
-            for col, base in baseline.items()
-        }
+
     opts = {"seed": cfg["seed"], "draws": cfg["bootstraps"], "transplant": transplant}
+    grid = cfg.get("beta_grid", [0.0, 0.25, 0.5, 0.75, 1.0])
+    if not grid or any(not 0 <= beta <= 1 for beta in grid):
+        raise ValueError("invalid beta grid")
+    baseline = evaluate(score, model, ["evaluation", role, "baseline"])
+    report.update(beta_grid=grid, dose={})
+    rows = {}
+    for name, (c, y, z, delta, controls) in frozen.items():
+        curve = []
+        for beta in dict.fromkeys([*grid, betas[name]]):
+            identity = ["evaluation", role, name, beta]
+            energy = dose_energy(layer.mlp_post, y, beta * delta)
+            requested = energy.mean().item()
+            with edit(layer, c.matrix, beta, transplant=transplant):
+                edited = evaluate(score, model, [*identity, "edit"])
+            draws = defaultdict(list)
+            errors, details = [], []
+            for space, draw, ctrl, samples, mismatch in controls:
+                move = sign * z @ ctrl.matrix.T
+
+                def control_energy(a, move=move, y=y):
+                    return dose_energy(layer.mlp_post, y, a * move)
+
+                # At fixed grid doses keep the requested edit, explicitly
+                # marking any control capped at its attainable ceiling.
+                alpha = beta
+                matched = True
+                if samples is not None:
+                    ceiling = max(v for _, v in samples)
+                    matched = requested <= ceiling + max(1e-12, 1e-4 * requested)
+                    alpha = match_scale(
+                        lambda a: control_energy(a).mean().item(),
+                        min(requested, ceiling),
+                        grid=samples,
+                    )
+                actual = control_energy(alpha)
+                errors.extend([mismatch, (actual - energy).abs().max().item()])
+                details.append(
+                    {
+                        "space": space,
+                        "draw": draw,
+                        "scale": alpha,
+                        "energy": actual.mean().item(),
+                        "matched": matched,
+                    }
+                )
+                with edit(layer, ctrl.matrix, alpha, transplant=transplant):
+                    draws[space].append(
+                        evaluate(score, model, [*identity, space, draw, alpha])
+                    )
+            cells = {
+                col: (
+                    baseline[col],
+                    edited[col],
+                    *(
+                        torch.stack([x[col] for x in draws[space]])
+                        for space in ("full", "within")
+                    ),
+                )
+                for col in columns
+            }
+            point = {
+                "beta": beta,
+                "energy": requested,
+                "max_mismatch": max(errors),
+                "controls": details,
+            }
+            if beta == betas[name]:
+                rows[name] = cells
+                report["dose"][name] = {**point, "curve": curve}
+            if beta in grid:
+                point["scores"] = summarize(cells, opts)
+                curve.append(point)
     if len(rows) == 3:
         report["triad"] = triad(rows, names, **opts)
     else:
         report["partial"] = {
-            name: {
-                col: [joint_bootstrap(b, e, ctl, **opts) for ctl in controls]
-                for col, (b, e, *controls) in cells.items()
-            }
-            for name, cells in rows.items()
+            name: summarize(cells, opts) for name, cells in rows.items()
         }
     return report
+
+
+def summarize(cells, opts):
+    return {
+        col: {
+            "full": joint_bootstrap(base, edit, full, **opts),
+            "within": joint_bootstrap(base, edit, within, **opts),
+        }
+        for col, (base, edit, full, within) in cells.items()
+    }

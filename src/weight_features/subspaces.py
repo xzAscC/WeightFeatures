@@ -13,6 +13,10 @@ def group_means(x, key):
 
 def ledger(y, tokens, domains):
     """y = z @ V * s. Orthonormal U preserves all four energies."""
+    width = max(1, (2 << 20) // len(y))
+    if y.size(1) > width:
+        parts = [ledger(block, tokens, domains) for block in y.split(width, dim=1)]
+        return {key: sum(row[key] for row in parts) for key in parts[0]}
     y = y.double()
     token = group_means(y, tokens)
     nested = group_means(y, torch.stack([tokens, domains], 1))
@@ -35,10 +39,19 @@ def calibrated_ledger(y, null, tokens, domains):
     }
 
 
-def content_contrast(y, tokens, domains, axis, *, math=0, code=1):
-    """Harmonic token weights, equal on both sides. Code never enters Math."""
-    if axis == math:
-        keep = domains != code
+def population(domains, axis):
+    """Math and code both use QA and prose as their background."""
+    return (
+        domains != 1 - axis
+        if axis in (0, 1)
+        else torch.ones_like(domains, dtype=torch.bool)
+    )
+
+
+def content_contrast(y, tokens, domains, axis):
+    """Harmonic token weights, equal on both sides."""
+    keep = population(domains, axis)
+    if not keep.all():
         y, tokens, domains = y[keep], tokens[keep], domains[keep]
     _, idx = torch.unique(tokens, return_inverse=True)
     mask = domains == axis
@@ -54,8 +67,9 @@ def content_contrast(y, tokens, domains, axis, *, math=0, code=1):
     )
     weights = valid * a.float() * b / count
     centered = y - means[idx]
-    # (x_i - mean_{-i}) = n/(n-1) * (x_i - mean).
-    centered[~mask] *= (b / (b - 1).clamp_min(1))[idx[~mask], None]
+    # Equalize the null second moments of independent and in-sample residuals.
+    centered[mask] *= (b / (b + 1)).sqrt()[idx[mask], None]
+    centered[~mask] *= (b / (b - 1).clamp_min(1)).sqrt()[idx[~mask], None]
 
     def moment(side, n):
         x = centered[side]
