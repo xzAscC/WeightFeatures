@@ -18,8 +18,8 @@ from weight_features.interventions import (
     triad,
 )
 from weight_features.models import layers
-from weight_features.spectral import stiefel
-from weight_features.subspaces import Component
+from weight_features.spectral import Spectrum, overlap, stiefel, svd
+from weight_features.subspaces import Component, fit, remove_shared
 
 
 def test_two_controls_match_each_prefix():
@@ -32,6 +32,79 @@ def test_two_controls_match_each_prefix():
         if span is not None:
             torch.testing.assert_close(u @ (u.T @ ctrl.q), ctrl.q)
         assert prefix_mismatch(c, ctrl, torch.randn(64, 24)) < 5e-6
+
+
+def gram_error(q):
+    q = q.double()
+    return (q.T @ q - torch.eye(q.shape[1])).abs().max().item()
+
+
+def test_controls_survive_solver_orthogonality_defect():
+    rng = torch.Generator().manual_seed(3)
+
+    def defective(d, shift):
+        # Gram errors reported by the CUDA FP32 solver on an H100.
+        noise = 3e-5 * torch.randn(24, 24, generator=rng)
+        return stiefel(d, 24, rng) @ (torch.eye(24) * (1 + shift / 2) + noise)
+
+    u, v = defective(64, 2.3e-4), defective(256, -3.0e-4)
+    assert 2e-4 < gram_error(u) < 5e-4 and 2e-4 < gram_error(v) < 5e-4
+    spec = Spectrum(u, torch.linspace(3, 1, 24), v, 0.0)
+    basis = stiefel(24, 24, rng)
+
+    def select(columns):
+        values = -torch.ones(24)
+        values[columns] = 1.0
+        return fit(spec, (basis * values) @ basis.T, torch.zeros(2, 24))
+
+    comp, other = select(slice(0, 6)), select(slice(4, 9))
+    coords = basis[:, :6]
+    assert comp.q.dtype == comp.read.dtype == torch.float32
+    torch.testing.assert_close(
+        comp.matrix, (u @ coords) @ (coords.T * spec.s) @ v.T, atol=1e-6, rtol=0
+    )
+    trimmed = remove_shared(comp, [other])
+    assert comp.q.shape == (64, 6) and trimmed.q.shape == (64, 4)
+    z = torch.randn(512, 256, generator=rng)
+    for c in (comp, trimmed):
+        assert gram_error(c.q) < 1e-6
+        limit = 1e-6 * max(1.0, (z @ c.matrix.T).norm(dim=-1).max().item())
+        for span in (None, u):
+            ctrl = random_write(c, rng, span)
+            assert (c.q.T @ ctrl.q).abs().max() < 1e-6
+            assert prefix_mismatch(c, ctrl, z) <= limit
+
+
+def test_random_write_rejects_invalid_spans(monkeypatch):
+    rng = torch.Generator().manual_seed(4)
+    u = stiefel(32, 12, rng)
+    c = Component(u[:, :3], torch.randn(3, 8, generator=rng), 1.0)
+    with pytest.raises(ValueError, match="outside span"):
+        random_write(c, rng, u[:, 3:])
+    for span in (torch.cat([c.q, c.q], 1), 1.01 * u):
+        with pytest.raises(ValueError, match="not orthonormal"):
+            random_write(c, rng, span)
+    monkeypatch.setattr(torch, "randn", lambda *a, **kw: c.q.double())
+    with pytest.raises(ValueError, match="insufficient orthogonal"):
+        random_write(c, rng, u)
+
+
+def test_svd_is_orthonormal_and_keeps_fp32_rank():
+    rng = torch.Generator().manual_seed(5)
+    a, b = torch.randn(2, 96, 160, generator=rng)
+    x, y = svd(a, k=40, nested=True), svd(b, k=40, nested=True)
+    for spec in (x, y):
+        for basis in (spec.u, spec.v, spec.v20):
+            assert basis.dtype == torch.float32 and gram_error(basis) < 1e-6
+        assert spec.s.dtype == spec.full_s.dtype == torch.float32
+        assert max(overlap(spec, spec)) <= 1 + 1e-6
+    assert max(overlap(x, y)) <= 1 + 1e-6
+    # FP32 storage noise is visible to an FP64 rank test but is not signal.
+    low = torch.randn(96, 7, generator=rng) @ torch.randn(7, 160, generator=rng)
+    assert torch.linalg.matrix_rank(low.double()) > 7
+    spec = svd(low, k=40)
+    assert spec.rank == len(spec.s) == 7
+    torch.testing.assert_close(spec.matrix, low, atol=2e-5, rtol=0)
 
 
 @torch.no_grad()

@@ -105,15 +105,25 @@ class Component:
         return self.q @ self.read
 
 
+def orthonormal(q, read, gap, like):
+    """Refactor an FP64 product q @ read so that q has orthonormal columns."""
+    if q.shape[1]:
+        q, r = torch.linalg.qr(q)
+        read = r @ read
+    return Component(q.to(like), read.to(like), gap)
+
+
 def fit(spec, contrast, null_eigenvalues, cap=16):
     """Select the leading contiguous block exceeding a rank-wise 95% null."""
+    contrast = contrast.double()
     values, basis = torch.linalg.eigh((contrast + contrast.T) / 2)
     values = values.flip(0)
     threshold = null_eigenvalues.quantile(0.95, dim=0).clamp_min(0)
     m = min(cap, len(values) // 2, int((values > threshold).cumprod(0).sum()))
     gap = float(values[m - 1] - values[m]) if m else 0.0
     coords = basis.flip(1)[:, :m]
-    return Component(spec.u @ coords, (coords.T * spec.s) @ spec.v.T, gap)
+    read = (coords.T * spec.s.double()) @ spec.v.double().T
+    return orthonormal(spec.u.double() @ coords, read, gap, spec.u)
 
 
 def remove_shared(component, others):
@@ -123,12 +133,14 @@ def remove_shared(component, others):
     span = torch.cat([x.q for x in others], dim=1)
     if span.shape[1] == 0:
         return component
-    basis, s, _ = torch.linalg.svd(span, full_matrices=False)
+    basis, s, _ = torch.linalg.svd(span.double(), full_matrices=False)
     basis = basis[:, s > max(span.shape) * torch.finfo(span.dtype).eps * s[0]]
-    inner = component.q.T @ basis
+    q = component.q.double()
+    inner = q.T @ basis
     cos2, rot = torch.linalg.eigh(inner @ inner.T)
     rot = rot[:, cos2 <= 0.5]
-    return Component(component.q @ rot, rot.T @ component.read, component.gap)
+    read = rot.T @ component.read.double()
+    return orthonormal(q @ rot, read, component.gap, component.q)
 
 
 def rotation(x, contrast=None, iterations=30):

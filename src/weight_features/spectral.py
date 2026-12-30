@@ -25,21 +25,23 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
     k = k or max(2, round(0.1 * d))
     if not 1 <= k <= min(matrix.shape):
         raise ValueError("invalid rank")
-    u, s, vh = torch.linalg.svd(matrix.float(), full_matrices=False)
-    tol = s[0] * max(matrix.shape) * torch.finfo(s.dtype).eps
+    # The FP32 CUDA driver can return singular vectors 3e-4 from orthonormal.
+    u, s, vh = torch.linalg.svd(matrix.double(), full_matrices=False)
+    # The weights are at most FP32, so rounding noise sits at that precision.
+    tol = s[0] * max(matrix.shape) * torch.finfo(torch.float32).eps
     rank = int((s > tol).sum())
     k = min(k, rank)
     k20 = min(rank, max(k, round(0.2 * d)))
-    v20 = vh[:k20].T.contiguous() if nested else None
+    v20 = vh[:k20].T.float().contiguous() if nested else None
     gap = (s[k - 1] - (s[k] if k < len(s) else 0)) if k else s.new_zeros(())
     return Spectrum(
-        u[:, :k].clone(),
-        s[:k].clone(),
-        vh[:k].T.contiguous(),
+        u[:, :k].float(),
+        s[:k].float(),
+        vh[:k].T.float().contiguous(),
         gap.item(),
         rank,
         v20,
-        s if nested else None,
+        s.float() if nested else None,
     )
 
 

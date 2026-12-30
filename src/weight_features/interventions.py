@@ -73,20 +73,30 @@ def random_write(component, rng, span=None):
     d, m = q.shape
     if m == 0 or 2 * m > (d if span is None else span.size(1)):
         raise ValueError("insufficient orthogonal dimensions")
-    if span is not None and not torch.allclose(span @ (span.T @ q), q, atol=2e-5):
-        raise ValueError("component outside span")
+    qd = q.double()
     x = torch.randn(d, m, device=q.device, dtype=torch.double, generator=rng)
     if span is not None:
-        u = span.double()
+        # Remove solver error from the projector, but reject any other basis.
+        u, r = torch.linalg.qr(span.double())
+        if (r.diagonal().abs() - 1).abs().max() > 1e-3:
+            raise ValueError("span is not orthonormal")
+        if not torch.allclose(u @ (u.T @ qd), qd, atol=2e-5):
+            raise ValueError("component outside span")
         x = u @ (u.T @ x)
-    basis = torch.linalg.qr(q.double()).Q
+    basis = torch.linalg.qr(qd).Q
     x = x - basis @ (basis.T @ x)
+    if torch.linalg.matrix_rank(x, atol=1e-6) < m:
+        raise ValueError("insufficient orthogonal dimensions")
     return Component(torch.linalg.qr(x).Q.to(q), component.read, component.gap)
 
 
 def prefix_mismatch(component, control, z):
-    diff = (z @ component.matrix.T).norm(dim=-1) - (z @ control.matrix.T).norm(dim=-1)
-    return diff.abs().max().item()
+    z = z.double()
+    a, b = [
+        ((z @ c.read.double().T) @ c.q.double().T).norm(dim=-1)
+        for c in (component, control)
+    ]
+    return (a - b).abs().max().item()
 
 
 def dose_energy(post, y, delta):
