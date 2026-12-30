@@ -1,0 +1,52 @@
+src/weight_features/experiments.py
+  s_478b2d252eddb5::t_30f9b7b9f8e389 409-424,429-442,445,447,451-456,458-460,462-497,501-504,508-519,522,525,544-545,547-550
+  s_478b2d252eddb5::t_5870c6a2faeb31 425-428,598-606
+  s_478b2d252eddb5::t_befa962934a403 612,632
+  s_478b2d252eddb5::t_589811ac74ed91 8,10,316-318,331-332,396,401-404,785
+  s_478b2d252eddb5::t_45b45636ee64d9 27-28,443-444,446,448-450,457,461,505-507
+  s_478b2d252eddb5::t_abf538a46eb8f8 553-597,607-609,617-620,631,641,666-668,677-678,693,697,699,704,713-715,719
+  s_478b2d252eddb5::t_5bdb5f26120971 720-722
+  s_478b2d252eddb5::t_f23a8d5228f81b 551-552
+tests/test_measure.py
+  s_478b2d252eddb5::t_19836a612c83f3 11-12,16,24,164-165,167-168,171,461-463,478,676-677,718
+  s_478b2d252eddb5::t_263fe58ccda07e 227
+  s_478b2d252eddb5::t_90b18397b63ae0 81-129
+  s_478b2d252eddb5::t_aa5215a4cb47dd 194-226,228-262,268-286
+  s_478b2d252eddb5::t_5870c6a2faeb31 263-267
+src/weight_features/data.py
+  s_478b2d252eddb5::t_e33b773d9e869e 366,370,377-378,380-381
+src/weight_features/selectivity.py
+  s_478b2d252eddb5::t_05da74285876a8 174
+  s_478b2d252eddb5::t_16f6c11e0d5a45 38-40,57-74,85-86,92-94,99-100,103,117-121,123-124,127,132,134,146-153,161,163-166,195,215,228-229,260,269,335-336
+  s_478b2d252eddb5::t_5870c6a2faeb31 135-137,220-222
+tests/test_pipeline.py
+  s_478b2d252eddb5::t_3936f275f8a18d 33,97-98,459-462,744,756,761-762,764-767
+  s_478b2d252eddb5::t_667290b388555d 518-599
+  s_478b2d252eddb5::t_592e45197d5a8d 31-32,34-38,464-465,467-468,512,515,629
+  s_478b2d252eddb5::t_70cf1628ce7ae7 516-517
+src/weight_features/pipeline.py
+  s_478b2d252eddb5::t_cba77fb69dddde 314-315
+  s_478b2d252eddb5::t_f4d03a2abc81df 22,128,235-237,239-247,344,354-359
+  s_478b2d252eddb5::t_5870c6a2faeb31 345-353
+src/weight_features/models.py
+  s_478b2d252eddb5::t_0e430ff0da918a 14-15,249-258
+  s_478b2d252eddb5::t_1b242224edd807 259
+scripts/build_real_data.py
+  s_478b2d252eddb5::t_1e85adb5c2a504 399-400
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b765c54ae1d75d30f9976d514dc7d74dde079ee1",
+  "prompts": {},
+  "sessions": {
+    "s_478b2d252eddb5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5d5-12b4-7533-95a8-271e1a99466a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
