@@ -1,0 +1,31 @@
+src/weight_features/subspaces.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 108-115,118,125-126,136,138-139,142-143
+tests/test_interventions.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 21-22,37-43,52,66,69-75
+  s_33f4301fd0ff0b::t_18c95db7c0221c 44-51,53-65,67-68,76-107
+  s_33f4301fd0ff0b::t_31b86b6827cba2 108-109
+src/weight_features/spectral.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 28-31,35,38-40,44
+src/weight_features/experiments.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 1066
+src/weight_features/interventions.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 76,79-84,86,88-89,94-99
+src/weight_features/pipeline.py
+  s_33f4301fd0ff0b::t_4e345a5f4dd367 349-351
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22bdcf56be33a1018c2f1144d5dadc6fd6302d21",
+  "prompts": {},
+  "sessions": {
+    "s_33f4301fd0ff0b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c6a1-e0f3-73c5-b487-b16381df8176",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
