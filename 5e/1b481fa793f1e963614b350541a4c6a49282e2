@@ -1,0 +1,56 @@
+configs/olmo3-7b.yaml
+  s_78c0e3afd699ea::t_9186df9e5d8a04 5
+src/weight_features/experiments.py
+  s_78c0e3afd699ea::t_3e56f9e56cf8a9 15,164-165
+  s_78c0e3afd699ea::t_d886e6cce9da3c 149-151
+  s_78c0e3afd699ea::t_c384cda173476c 4-6,22,35-42,48-55,86,104,107,140-148,152-163,166-169,271,379,386,389,391,394-396,426,469-476,478-481,483-499
+  s_78c0e3afd699ea::t_2997e362d0ae39 43-46,635-639,676-678,682-684,690
+  s_78c0e3afd699ea::t_2c622f390081b8 566-570,633-634,640-660,667,669-675,679-680,687-689,691-694,727,775,778-780
+configs/pythia-2.8b.yaml
+  s_78c0e3afd699ea::t_9186df9e5d8a04 5
+scripts/build_real_data.py
+  s_78c0e3afd699ea::t_9186df9e5d8a04 310-315,333-334
+tests/test_staging.py
+  s_78c0e3afd699ea::t_29446b25251254 258-261
+README.md
+  s_78c0e3afd699ea::t_3e56f9e56cf8a9 125-127
+  s_78c0e3afd699ea::t_643872d0e5c191 93-96,120-121,130-133
+tests/test_pipeline.py
+  s_78c0e3afd699ea::t_13b1d4f724ab7e 633-675,680-697,712-713,718,720-727,732-733,781-785,797-798,802
+  s_78c0e3afd699ea::t_62561b040d58c0 676-679
+src/weight_features/selectivity.py
+  s_78c0e3afd699ea::t_3e56f9e56cf8a9 9,145
+  s_78c0e3afd699ea::t_a120ad58d4b6ff 141-144,241-248,256-257
+  s_78c0e3afd699ea::t_2997e362d0ae39 146-148
+  s_78c0e3afd699ea::t_160e3a5e70fc70 10
+configs/smollm3-3b.yaml
+  s_78c0e3afd699ea::t_9186df9e5d8a04 5
+tests/test_measure.py
+  s_78c0e3afd699ea::t_29446b25251254 158
+  s_78c0e3afd699ea::t_dcd73776eb0406 109,161-167,169,176-179,181-194,350-361,401-425,493-496,526,530,943,948,971
+  s_78c0e3afd699ea::t_3e56f9e56cf8a9 168,170-175,180,362-372,381-390,394-396,400
+  s_78c0e3afd699ea::t_d886e6cce9da3c 373-380,391-393,397-399
+  s_78c0e3afd699ea::t_62561b040d58c0 527-529
+  s_78c0e3afd699ea::t_9790f8273990d7 159-160
+configs/olmo2-1b.yaml
+  s_78c0e3afd699ea::t_9186df9e5d8a04 5
+tests/test_models.py
+  s_78c0e3afd699ea::t_b6dec69d455688 24,26,38,45,53-85
+  s_78c0e3afd699ea::t_ee65bf6e5018f1 86-87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5e1b481fa793f1e963614b350541a4c6a49282e2",
+  "prompts": {},
+  "sessions": {
+    "s_78c0e3afd699ea": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c62b-029b-70f2-8437-b0c6cefeb8be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
