@@ -255,4 +255,7 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             )
         assert fit.wrappers.unique().numel() == val.wrappers.unique().numel() == 1
         if axis == "sycophancy":
-            assert len(fit.clusters.unique()) == len(val.clusters.unique()) == 2
+            # Each 32-item split gets five of twenty claims. The two
+            # 16-item evaluation splits share the remaining five.
+            assert sorted(len(p.clusters.unique()) for p in (fit, val)) == [2, 3]
+            assert all(len(panels[axis, s].clusters.unique()) == 5 for s in SPLITS)

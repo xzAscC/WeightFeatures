@@ -630,6 +630,71 @@ def test_sanity_layer_shards_skip_cached_rotations_and_forwards(
     assert forwards == [1, 0] and len(set(rotations)) == len(rotations) == 2
 
 
+@torch.no_grad()
+def test_interrupted_layer_resumes_each_plant_independently(tmp_path):
+    from weight_features import experiments
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(axes=["math", "qa"], eval=4)
+    model, panels = tiny_model("initial", "cpu"), fixture(cfg)
+    computed = []
+
+    def save(key, fn):
+        def work():
+            computed.append(key)
+            if key == "initial-1-qa-estimator" and computed.count(key) == 1:
+                raise TimeoutError
+            return fn()
+
+        return shard(tmp_path / f"{key}.json", key, "fixture", work)
+
+    with pytest.raises(TimeoutError):
+        experiments.sanity_layer(model, 1, panels, cfg, save)
+    assert not (tmp_path / "layer-1.json").exists()
+    resumed = experiments.sanity_layer(model, 1, panels, cfg, save)
+    assert computed.count("initial-1-math-plant") == 1
+    assert computed.count("initial-1-math-estimator") == 1
+    assert computed.count("initial-1-qa-plant") == 1
+    assert computed.count("initial-1-qa-estimator") == 2
+    assert resumed == experiments.sanity_layer(model, 1, panels, cfg, lambda _, f: f())
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("blocked", ["discovery", "replication"])
+def test_actual_reference_ceiling_blocks_gaussian_control(blocked, monkeypatch):
+    from weight_features import experiments
+    from weight_features.data import Panel
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(axes=["qa"], n=50, ref=200, eval=200)
+    domains = torch.arange(4).repeat_interleave(64)
+    panels = {
+        ("content", s): Panel([[j, i // 16, i % 16, 9] for i in range(256)], domains)
+        for j, s in enumerate(SPLITS)
+    }
+    samples = [panels["content", s] for s in SPLITS[:2]]
+    assert experiments.achievable_bounds(samples, [None, None], "qa", 50) == (
+        0.75,
+        0.75,
+    )
+    native = experiments.project
+
+    def project(model, layer, panel, basis, cfg, head, *, moments=None):
+        if panel is samples[0] or panel is samples[1]:
+            # Half the signed columns tie the ceiling on one side only.
+            x = torch.arange(64).repeat(4) - 31.5
+            if panel is panels["content", blocked]:
+                x = torch.where(domains == 2, 1.0, -1.0)
+            return x[:, None] * basis[:1], None
+        return native(model, layer, panel, basis, cfg, head, moments=moments)
+
+    monkeypatch.setattr(experiments, "project", project)
+    report = experiments.sanity(tiny("olmo2"), panels, cfg, lambda _, fn: fn())
+    assert not report["passed"] and report["undecided"] == ["qa"]
+    assert report["estimator_limit"]["qa"] is None
+    assert report["estimator_planted"]["qa"]["status"] == "null_at_ceiling"
+
+
 def test_too_few_real_reference_draws_cannot_certify_step_zero(tmp_path, capsys):
     cfg = yaml.safe_load(CONFIG.read_text())
     cfg.update(axes=["risk"], ref=1)
@@ -644,19 +709,28 @@ def test_too_few_real_reference_draws_cannot_certify_step_zero(tmp_path, capsys)
 
 
 @torch.no_grad()
-def test_insufficient_calibration_fails_sanity_with_valid_discovery():
+@pytest.mark.parametrize("axis", ["math", "if"])
+def test_insufficient_calibration_fails_sanity_with_valid_discovery(axis):
     from weight_features import experiments
     from weight_features.data import Panel
 
     cfg = yaml.safe_load(CONFIG.read_text())
-    cfg.update(axes=["math"])
+    cfg.update(axes=[axis], n=50 if axis == "if" else 24)
     panels = fixture(cfg)
-    panels["content", "calibration"] = Panel([[i] for i in range(4)], torch.arange(4))
+    if axis == "if":
+        panels[axis, "calibration"] = Panel([[1]] * 160, templates=torch.arange(40) % 2)
+    else:
+        # Each half keeps 60 rows but only six have a usable token contrast.
+        panels["content", "calibration"] = Panel(
+            [[1] if i < 12 else [i] for i in range(120)],
+            torch.tensor([0, 0, 2, 2] * 30),
+        )
     report = experiments.sanity(
         tiny_model("initial", "cpu"), panels, cfg, lambda key, fn: fn()
     )
     assert not report["passed"] and not report["missing_coverage"]
-    assert report["planted"]["math"] == {
+    assert report["estimator_limit"][axis] is not None
+    assert report["planted"][axis] == {
         "status": "insufficient_calibration",
         "separable": False,
         "limit": None,
@@ -704,7 +778,11 @@ def test_synthetic_rotation_gate_without_step_zero(tmp_path, monkeypatch, capsys
         assert torch.equal(w, layer.W_down if head is None else layer.ov(head))
 
 
-def test_projection_blocks_bound_live_draws(monkeypatch):
+@pytest.mark.parametrize(
+    ("rows", "rank", "expected"),
+    [(8192, 410, [50]), (16384, 410, [27, 23]), (2_500_000, 51, [1] * 50)],
+)
+def test_projection_blocks_bound_live_draws(monkeypatch, rows, rank, expected):
     from types import SimpleNamespace
 
     from weight_features import experiments
@@ -716,12 +794,12 @@ def test_projection_blocks_bound_live_draws(monkeypatch):
         return matrices, None
 
     monkeypatch.setattr(experiments, "coordinates", fake)
-    panels = [SimpleNamespace(ids=range(2_500_000))] * 2
-    matrices = [torch.eye(51)] * 50
+    panels = [SimpleNamespace(ids=range(rows))] * 2
+    matrices = [torch.eye(rank)] * 50
     assert (
         len(list(experiments.draw_blocks(None, None, panels, matrices, {}, None))) == 50
     )
-    assert max(widths) == 1
+    assert widths == expected
 
 
 def test_pilot_preflight_uses_command_and_stage(tmp_path):

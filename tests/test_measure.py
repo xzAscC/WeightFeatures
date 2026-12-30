@@ -106,7 +106,7 @@ def test_binary_behavior_and_mentions_only_exchangeability():
     reference = [(null, null)]
     _, cutoff, _ = eligible_nulls(reference)
     perfect = axis.score(axis.label.float()[:, None], 50)
-    assert perfect.value[0] == 1.0 and perfect.stat[0] > cutoff
+    assert perfect.value[0] == 1.0 and perfect.stat[0] == 1000.0 > cutoff
     # Vary the interaction magnitude without changing the binary contrast.
     scale = torch.linspace(0.5, 3, 128).repeat_interleave(4)
     assert axis.score((axis.label * scale)[:, None], 50).value[0] == 1.0
@@ -155,7 +155,43 @@ def test_shared_behavior_direction_beats_saturated_binary_null():
 
     phi, stat = measure(1.0)
     scaled_phi, scaled_stat = measure(7.5)
-    assert scaled_phi == phi and scaled_stat == pytest.approx(7.5 * stat)
+    assert scaled_phi == phi and scaled_stat == pytest.approx(stat.item(), rel=2e-6)
+
+
+def test_behavior_rescaling_one_noise_column_against_fixed_haar_draws():
+    rng = torch.Generator().manual_seed(8)
+    axis = Axis.paired(128)
+    halves = torch.randn(2, 512, 32, generator=rng)
+    halves -= halves.mean(1, keepdim=True)
+    haar = torch.cat([stiefel(32, 32, rng) for _ in range(16)], dim=1)
+    ref = tuple(axis.score(x @ haar, 50) for x in halves)
+    evaluation = score_basis(stiefel(32, 32, rng), [(x, axis) for x in halves], 50)
+    original = tuple(axis.score(x, 50) for x in halves)
+    baseline = calibrate(original, [ref], [evaluation])
+    # This noise column clears the replication cutoff but misses discovery.
+    j = 28
+    assert original[0].eligible[j] and baseline.p[j] > 0.05
+    assert original[1].stat[j] > eligible_nulls([ref])[1]
+    halves[:, :, j] *= 30
+    scaled = tuple(axis.score(x, 50) for x in halves)
+    for x, a, b in zip(halves, original, scaled, strict=True):
+        torch.testing.assert_close(a.stat, b.stat, atol=1e-7, rtol=1e-5)
+        assert torch.equal(b.stat.roll(32), axis.score(-x, 50).stat)
+    result = calibrate(scaled, [ref], [evaluation])
+    assert torch.equal(result.p, baseline.p)
+    assert torch.equal(result.replicated, baseline.replicated)
+    assert not result.replicated[j]
+
+
+def test_behavior_stat_survives_column_chunk_boundary():
+    axis = Axis.paired(128)
+    x = torch.randn(512, 4097)
+    scores = axis.score(x, 50)
+    edge = axis.score(x[:, -2:], 50)
+    for field in ("stat", "eligible", "value"):
+        assert torch.equal(
+            getattr(scores, field).view(2, -1)[:, -2:], getattr(edge, field).view(2, -1)
+        )
 
 
 def test_conditional_bh_sparse_and_empty_eligibility():
@@ -311,6 +347,82 @@ def test_heldout_detector_needs_positive_firing_and_matched_sources():
     assert valid and score == 0.5 and p == 1 / 201
 
 
+def test_calibration_support_matches_positive_mass_and_coverage():
+    from weight_features.experiments import calibration_support
+
+    assert not calibration_support(Axis.paired(24), 50)
+    assert calibration_support(Axis.paired(25), 50)
+    labels = torch.arange(60) % 2
+    tokens = torch.arange(60)
+    tokens[:6] = 0
+    assert not calibration_support(Axis(labels, tokens), 50)
+    common = torch.zeros_like(tokens)
+    assert not calibration_support(Axis(labels, common, tokens), 13)
+    assert calibration_support(Axis(labels, common, tokens), 12)
+
+
+def test_behavior_ceiling_when_every_positive_cell_is_needed():
+    from weight_features.data import Panel
+    from weight_features.experiments import achievable_bounds, estimator_plant
+
+    panel = Panel([[1]] * 100)
+    axis = panel.axis("if")
+    scores = axis.score(axis.label.float()[:, None].expand(-1, 20), 50)
+    assert achievable_bounds([panel] * 2, [None] * 2, "if", 50) == (1000, 1000)
+    result = estimator_plant(
+        [panel] * 2,
+        [None] * 2,
+        "if",
+        2,
+        50,
+        7,
+        ref_draws=20,
+        actual_refs=[(scores, scores)],
+    )
+    assert result["status"] == "null_at_ceiling" and result["limit"] is None
+
+
+def test_cluster_permutations_switch_to_sampling_above_eight_claims():
+    from weight_features.experiments import validate_signal
+
+    for count in (8, 9):
+        clusters = (torch.arange(count) * 10).repeat(8)
+        axis = Axis.paired(len(clusters))
+        valid, _, p = validate_signal(
+            axis, axis.label.float()[:, None], 24, 7, clusters
+        )
+        if count == 8:
+            assert valid and p == 1 / 256
+        else:
+            swaps = torch.randint(
+                2, (count, 200), generator=torch.Generator().manual_seed(7)
+            )
+            assert p == (1 + int((swaps.sum(0) == 0).sum())) / 201
+
+
+def test_ov_validation_keeps_rare_token_source_cells_intact():
+    from weight_features.experiments import validate_signal
+
+    rows = torch.arange(12 * 12 * 4)
+    tokens, sources = rows // 48, rows // 4 % 12
+    x = (tokens < 6).float() + (sources < 6).float()
+    labels = rows % 4 < torch.where(x == 2, 3, 1)
+    axis = Axis(labels, tokens, sources)
+    assert axis.content_strata()[3].all()
+    valid, score, p = validate_signal(axis, x[:, None], 50, 7)
+    assert score > 0 and not valid and p == 1.0
+
+
+def test_content_validation_permutations_keep_document_clusters_intact():
+    from weight_features.experiments import validate_signal
+
+    clusters = torch.arange(2).repeat_interleave(32)
+    axis = Axis(clusters, torch.zeros_like(clusters))
+    x = clusters.float()[:, None]
+    assert validate_signal(axis, x, 24, 7)[0]
+    assert not validate_signal(axis, x, 24, 7, clusters)[0]
+
+
 @pytest.mark.parametrize("confounded", ["fit", "validation"])
 def test_ov_fit_removes_source_means_and_requires_both_halves(monkeypatch, confounded):
     from weight_features import experiments as exp
@@ -378,6 +490,10 @@ def test_empirical_plant_requires_heldout_separation(monkeypatch):
     positive = run()
     assert positive["separable"] and positive["val_p"] <= 0.01
     assert positive["status"] == "resolved" and positive["curve"]["1.0"] == 1
+    # Each half contains three independent claims under eight personas each.
+    cal.clusters = torch.arange(48) % 6
+    clustered = run()
+    assert clustered["status"] == "not_separable" and clustered["val_p"] == 1 / 8
     validation_sign = -1
     negative = run()
     assert negative["status"] == "not_separable" and negative["val_score"] == 0
@@ -407,7 +523,11 @@ def test_estimator_plant_needs_positive_support_in_both_ov_strata():
     result = run(common)
     assert result == run(common) and result["limit"] is not None
     assert result["curve"]["1.0"] >= 0.8 and result["curve"]["0.0"] < 0.05
-    assert run(torch.arange(192)) == {"limit": None, "curve": {}}
+    assert run(torch.arange(192)) == {
+        "status": "null_at_ceiling",
+        "limit": None,
+        "curve": {},
+    }
     assert run(common, draws=1)["limit"] is None
     for score in refs[0]:
         before = score.eligible.clone()
@@ -820,12 +940,12 @@ def test_zero_rank_and_rank_matched_track(monkeypatch):
     layers(other)[1].down.weight[:, 0].add_(0.01)
     ranks = []
 
-    def check(pair, reference, evaluation):
+    def check(pair, reference, evaluation, *, bounds):
         size = len(pair[0].value)
         ranks.append(size)
         assert all(len(s.value) == size for p in evaluation for s in p)
         assert all(len(s.value) == 6 for p in reference for s in p)
-        return calibrate(pair, reference, evaluation)
+        return calibrate(pair, reference, evaluation, bounds=bounds)
 
     monkeypatch.setattr(exp, "calibrate", check)
     row = exp.track(m, other, 1, panels, cfg, None)["axes"]["if"]
@@ -848,7 +968,7 @@ def test_masked_energies_neurons_and_detection(monkeypatch):
     cfg = {
         "axes": ["math"],
         "seed": 5,
-        "n": 8,
+        "n": 24,
         "batch": 64,
         "ref": 8,
         "eval": 4,

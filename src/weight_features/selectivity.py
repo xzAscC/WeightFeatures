@@ -6,6 +6,8 @@ import torch
 
 from .spectral import stiefel
 
+INTERACTION_FLOOR = 1e-3
+
 
 def top_weights(scores, n):
     if n <= 0 or n > len(scores) or not torch.isfinite(scores).all():
@@ -136,9 +138,14 @@ class Axis:
             role_ok = (iw * (a - c).double()).sum(0) > margin
             enough = enough & act_ok & role_ok
             value = (weights.T @ label.double() / n) * enough
-            # The binary contrast can saturate for many Haar columns. Test
-            # interaction magnitudes on the same selected mass instead.
-            stat = (iw * raw_int).sum(0) / n * enough
+            # Center the scale so a shared interaction survives normalization.
+            # The relative floor also scales with the column for constant quads.
+            int_std = raw_int.std(0, unbiased=False)
+            x_rms = signed.double().square().mean(0).sqrt()
+            denom = torch.maximum(int_std, INTERACTION_FLOOR * x_rms)
+            stat = (
+                (iw * raw_int).sum(0) / (n * denom.masked_fill(denom == 0, 1)) * enough
+            )
             return Scores(value, enough, raw, enough.double(), stat=stat)
         values = []
         coverage = []
@@ -231,7 +238,14 @@ def eligible_nulls(pairs, *, minimum=1):
     return pools[0], pools[1].quantile(0.95) if supported else None, rates
 
 
-def calibrate(observed, reference, evaluation):
+def null_at_ceiling(ref1, cutoff, bounds):
+    """Discovery counts ties and replication must strictly exceed its cutoff."""
+    upper_1, upper_2 = bounds
+    min_p = (1 + int((ref1 >= upper_1 - 1e-12).sum())) / (1 + len(ref1))
+    return min_p > 0.05 or upper_2 <= cutoff.item() + 1e-12
+
+
+def calibrate(observed, reference, evaluation, *, bounds=None):
     """Each argument consists of (D1, D2) scores, never pool eval into ref."""
     total_ref = sum(s.value.numel() for s, _ in reference)
     # Only micro-tests may have fewer than 20 columns in the entire design.
@@ -239,6 +253,8 @@ def calibrate(observed, reference, evaluation):
     ref1, cutoff, rates = eligible_nulls(reference, minimum=minimum)
     _, _, ev_rates = eligible_nulls(evaluation)
     decided = cutoff is not None and (total_ref < 20 or 1 / (1 + len(ref1)) <= 0.05)
+    if decided and bounds is not None:
+        decided = not null_at_ceiling(ref1, cutoff, bounds)
 
     def measure(pair):
         a, b = pair

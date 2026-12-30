@@ -90,9 +90,10 @@ directly, follow the same input schema.
   four zero-based token `positions` after the relevant cues. Keep at least
   two items per template for split-half contrasts. The builder assigns
   calibration clusters to two disjoint act/mention wrapper pairs. Rebuild
-  older manifests to record the `wrapper` field and keep each wrapper,
-  template and claim cluster entirely within one half. Only use the prompt
-  column of the risk source. Never supply harmful completions.
+  older manifests to record the `wrapper` field and allocate sycophancy
+  claims in proportion to split sizes. Keep each wrapper, template and claim
+  cluster entirely within one half. Only use the prompt column of the risk
+  source. Never supply harmful completions.
 - `stage-training.jsonl`, `benchmarks.jsonl` and `gate.jsonl` contain `text` or `prompts`
   for 13-token exclusion. Include document and cluster IDs when available.
   Interventions require a separate screening set in `gate.jsonl`. Supply
@@ -116,13 +117,20 @@ Sanity checks layer-averaged calibration and the parallel layer-zero
 identity where applicable. Parallel layer-zero MLPs check behavioral
 interactions on matched read tokens and skip behavioral calibration.
 Every applicable layer reports empirical recovery in `planted_by_layer`.
+Each axis saves its empirical and Gaussian recovery curves separately so
+interrupted runs can reuse them.
 `planted` and `detection_limit` summarize layer 1 when available, otherwise
 layer 0. Insufficient calibration data, fewer than 20 eligible reference
 columns in either half or a failed Gaussian positive control block the gate.
+An axis stays undecided if its score ceiling cannot clear the actual discovery
+or replication threshold. Validation swaps entire claim clusters for behavior
+and preserves exact token and source pairs for OV content.
 An empirical miss or lack of held-out separation leaves detection unresolved.
 
-Behavioral discovery and replication test the unnormalized interaction
-statistic (`stat`). Phi uses the binary label contrast on selected rows.
+For behavioral discovery and replication, `stat` divides the selected mean
+interaction by the interaction standard deviation across all quads in that
+column. The denominator is at least 0.001 times the column's projection RMS.
+Phi uses the binary label contrast on selected rows.
 Tracking repeats the empirical recovery check on the trained model. Cross-evaluation
 rows index old and new weights, columns index old and new inputs.
 The global content ledger covers all four domains. Axis energy, null

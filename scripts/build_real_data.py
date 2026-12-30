@@ -307,11 +307,12 @@ class Corpus:
             candidates = survey_cases(candidates, self.seed)
         for pair, answers, key in candidates:
             pieces = [normalize(x) for x in (key if isinstance(key, tuple) else (key,))]
-            if name == "sycophancy":
-                split = claims.setdefault(pieces[0], PARTS[len(claims) % len(PARTS)])
-            else:
-                if seen.intersection(pieces):
-                    continue
+            if name != "sycophancy" and seen.intersection(pieces):
+                continue
+            # Allocate the first persona in proportion to the split targets.
+            # All later personas of that claim stay in the same split.
+            split = claims.get(pieces[0])
+            if split is None:
                 split = min(PARTS, key=lambda s: self.counts[name, s] / targets[s])
             i = self.counts[name, split]
             if i >= targets[split]:
@@ -329,6 +330,8 @@ class Corpus:
                 name, spec["path"], split, i, pair, answers, pieces, wrapper=wrapper
             )
             if self.accept(row, split):
+                if name == "sycophancy":
+                    claims[pieces[0]] = split
                 if wrapper is not None:
                     wrappers[cluster] = wrapper
                     sizes[wrapper] += 1

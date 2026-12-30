@@ -1,6 +1,9 @@
 """Native forward experiments. Only projected coordinates survive a batch."""
 
 from collections import defaultdict
+from contextlib import nullcontext
+from functools import partial
+from math import sqrt
 
 import torch
 
@@ -9,12 +12,14 @@ from .data import CONTENT, SPLITS, Panel, digest
 from .models import bias, layers
 from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
+    INTERACTION_FLOOR,
     Calibration,
     Scores,
     bh,
     calibrate,
     eligible_nulls,
     holm,
+    null_at_ceiling,
     plant,
     pvalues,
     step_zero,
@@ -27,11 +32,27 @@ from .subspaces import content_contrast, ledger, rotation
 STRENGTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
-def run_model(model, ids, mask, attention=False):
-    # Use the backbone to avoid allocating logits over the entire vocabulary.
-    model.base_model(
-        ids, attention_mask=mask, use_cache=False, output_attentions=attention
+class _StopForward(Exception):
+    """The target block has finished and its capture hooks have run."""
+
+
+def run_model(model, ids, mask, attention=False, *, stop_after=None):
+    def stop(*_):
+        raise _StopForward
+
+    hook = (
+        stop_after.register_forward_hook(stop)
+        if stop_after is not None
+        else nullcontext()
     )
+    with hook:
+        try:
+            # Use the backbone to avoid allocating logits over the vocabulary.
+            model.base_model(
+                ids, attention_mask=mask, use_cache=False, output_attentions=attention
+            )
+        except _StopForward:
+            pass
 
 
 def project(model, layer, panel, basis, cfg, head=None, *, moments=None):
@@ -62,7 +83,7 @@ def project(model, layer, panel, basis, cfg, head=None, *, moments=None):
             heads=[] if head is None else [head],
             mlp=head is None,
         ):
-            run_model(model, ids, mask, head is not None)
+            run_model(model, ids, mask, head is not None, stop_after=layer.block)
     return projected, torch.cat(sources) if sources else None
 
 
@@ -80,10 +101,10 @@ def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
 
 
 def draw_blocks(model, layer, samples, matrices, cfg, head):
-    """Keep at most 32 MiB per half or one indivisible rotation at a time."""
+    """Keep at most 704 MiB per half or one indivisible rotation at a time."""
     rows = max(len(p.ids) for p in samples)
     width = matrices[0].size(1)
-    chunk = max(1, (8 << 20) // (rows * width))
+    chunk = max(1, (176 << 20) // (rows * width))
     for start in range(0, len(matrices), chunk):
         yield from coordinates(
             model, layer, samples, matrices[start : start + chunk], cfg, head
@@ -114,6 +135,36 @@ def axis_scores(samples, draw, name, n):
         panel.axis(name, source).score(x, n)
         for panel, (x, source) in zip(samples, draw, strict=True)
     )
+
+
+def achievable_bounds(samples, actual_sources, name, n):
+    """Upper bounds on the positive-sign test statistic in each half."""
+    bounds = []
+    for sample, source in zip(samples, actual_sources, strict=True):
+        axis = sample.axis(name, source)
+        if axis.tokens is None:
+            # The mean is bounded by the projection RMS. The centered part
+            # has top-n mean at most sqrt(2J/n - 1) SDs (two cells per quad).
+            cells = 2 * (len(axis.label) // 4)
+            bounds.append(
+                1 / INTERACTION_FLOOR + sqrt(cells / n - 1) if cells >= n else 0.0
+            )
+            continue
+        contrasts = axis.content_contrasts()
+        token, usable = next(contrasts)
+        required = (n + 1) // 2
+        if len(token) < n or int(usable.sum()) < required:
+            bounds.append(0.0)
+            continue
+        # Reserve enough usable rows to satisfy token coverage, then fill
+        # the remaining slots freely. OV cannot beat either marginal maximum.
+        best = token.masked_fill(~usable, -torch.inf).topk(required)
+        rest = token.index_fill(0, best.indices, -torch.inf).topk(n - required)
+        upper = (best.values.sum() + rest.values.sum()) / n
+        for adjusted, _ in contrasts:
+            upper = torch.minimum(upper, adjusted.topk(n).values.mean())
+        bounds.append(upper.item())
+    return tuple(bounds)
 
 
 def rotation_score(samples, draw, name, n):
@@ -217,6 +268,7 @@ def measure(
     readout=False,
 ):
     """Project a population once per bounded block of Stiefel draws."""
+    unit = save or (lambda _, fn: fn())
     layer = layers(model)[index]
     weights = spectra or [spectrum(layer, head, nested=readout)]
     spec = weights[0]
@@ -324,20 +376,24 @@ def measure(
                 return packed
 
             key = f"{label}-{index}-{population}-{start}"
-            for scores, rot, stats in save(key, block) if save else block():
+            for scores, rot, stats in unit(key, block):
                 for name in names:
                     pools[name].append(unpack(scores[name]))
                     if not sanity:
                         rotated[name].append(unpack(rot[name]))
                 if stats:
                     null_energy.append(stats)
+        sources = [src for _, src in observed[0]]
         for name in names:
             ref = cfg["ref"]
+            bounds = achievable_bounds(samples, sources, name, n)
 
-            def compare(pair, rank=k, draws=pools[name], ref=ref):
+            def compare(pair, rank=k, draws=pools[name], ref=ref, bounds=bounds):
                 # All Haar columns share a marginal. Only the joint evaluation
                 # statistic needs the observed rank, even for a rank-one update.
-                return calibrate(pair, draws[:ref], matched_pool(draws[ref:], rank))
+                return calibrate(
+                    pair, draws[:ref], matched_pool(draws[ref:], rank), bounds=bounds
+                )
 
             primary = axis_scores(samples, observed[0], name, n)
             result = compare(primary)
@@ -367,6 +423,7 @@ def measure(
                         rotation_score(samples, observed[0], name, n),
                         rotated[name][:ref],
                         rotated[name][ref:],
+                        bounds=bounds,
                     ).summary()
                 if head is None:
                     row["neurons"] = compare(
@@ -409,29 +466,37 @@ def measure(
                     )
             if plants:
                 cal = panels[population, "calibration"]
-                row["plant"] = empirical_plant(
-                    model,
-                    layer,
-                    spec,
-                    cal,
-                    name,
-                    samples,
-                    observed[0],
-                    pools[name][:ref],
-                    cfg,
-                    seed,
-                    head,
+                row["plant"] = unit(
+                    f"{label}-{index}-{name}-plant",
+                    partial(
+                        empirical_plant,
+                        model,
+                        layer,
+                        spec,
+                        cal,
+                        name,
+                        samples,
+                        observed[0],
+                        pools[name][:ref],
+                        cfg,
+                        seed,
+                        head,
+                    ),
                 )
                 if sanity:
-                    row["estimator_plant"] = estimator_plant(
-                        samples,
-                        [src for _, src in observed[0]],
-                        name,
-                        k,
-                        n,
-                        seed,
-                        ref_draws=ref,
-                        actual_refs=pools[name][:ref],
+                    row["estimator_plant"] = unit(
+                        f"{label}-{index}-{name}-estimator",
+                        partial(
+                            estimator_plant,
+                            samples,
+                            sources,
+                            name,
+                            k,
+                            n,
+                            seed,
+                            ref_draws=ref,
+                            actual_refs=pools[name][:ref],
+                        ),
                     )
             report[name] = row
     return report, gates
@@ -497,10 +562,12 @@ def split_calibration(cal):
 
 
 def calibration_support(axis, n):
-    if axis.tokens is None:
-        return len(axis.label) >= n
     kept = len(axis.label) if axis.keep is None else int(axis.keep.sum())
-    return kept >= n and all(c.any() for c, _ in axis.content_contrasts())
+    if axis.tokens is None:
+        return 2 * (kept // 4) >= n
+    return kept >= n and all(
+        int(usable.sum()) >= (n + 1) // 2 for _, usable in axis.content_contrasts()
+    )
 
 
 def fit_signal(model, layer, basis, sample, name, cfg, head):
@@ -563,32 +630,68 @@ def fit_signal(model, layer, basis, sample, name, cfg, head):
     return signal
 
 
-def validate_signal(axis, x, n, seed):
+def content_permutation_blocks(axis, clusters):
+    """Group equal-sized document clusters within exact, unpooled strata."""
+    kept = (
+        range(len(axis.label))
+        if axis.keep is None
+        else torch.where(axis.keep)[0].tolist()
+    )
+    tokens = axis.tokens.tolist()
+    sources = axis.source.tolist() if axis.source is not None else None
+    documents = clusters.tolist() if clusters is not None else range(len(axis.label))
+    groups = defaultdict(lambda: defaultdict(list))
+    for i in kept:
+        token, source = tokens[i], sources[i] if sources is not None else 0
+        if token >= 0 and source >= 0:
+            groups[token, source][documents[i]].append(i)
+    for key in sorted(groups):
+        sizes = defaultdict(list)
+        for rows in groups[key].values():
+            sizes[len(rows)].append(rows)
+        for blocks in sizes.values():
+            if len(blocks) > 1:
+                rows = torch.tensor(blocks)
+                labels = axis.label[rows]
+                if labels.any() and not labels.all():
+                    yield rows
+
+
+def validate_signal(axis, x, n, seed, clusters=None):
     """Apply the same positive-sign detector to held-out and permuted rows."""
     obs = axis.score(x, n)
     score = obs.test_value[0].item()
     if not obs.eligible[0] or score <= 0:
         return False, score, 1.0
     rng = torch.Generator().manual_seed(seed)
+    exact = False
     if axis.tokens is None:
-        # Swap both act and mention alternatives together within each item.
-        swap = torch.randint(2, (len(x) // 4, 1, 200), generator=rng).bool()
+        # Swap both alternatives together for every persona of the same claim.
+        if clusters is None:
+            clusters = torch.arange(len(x) // 4)
+        ids, group = torch.unique(clusters, return_inverse=True)
+        count = len(ids)
+        exact = count <= 8
+        if exact:
+            swap = (
+                torch.arange(1 << count) & (1 << torch.arange(count)[:, None])
+            ).bool()
+        else:
+            swap = torch.randint(2, (count, 200), generator=rng).bool()
         quads = x.view(-1, 4, 1)
-        permuted = torch.where(swap, quads[:, [1, 0, 3, 2]], quads).flatten(0, 1)
+        permuted = torch.where(
+            swap[group, None], quads[:, [1, 0, 3, 2]], quads
+        ).flatten(0, 1)
     else:
         permuted = x.expand(-1, 200).clone()
-        _, tokens, pair, _ = axis.content_strata()
-        strata = tokens if pair is None else pair
-        _, group, counts = torch.unique(
-            strata, dim=0, return_inverse=True, return_counts=True
-        )
-        kept = torch.arange(len(x)) if axis.keep is None else torch.where(axis.keep)[0]
-        for rows in kept[group.argsort()].split(counts.tolist()):
-            if len(rows) > 1:
-                order = torch.rand(len(rows), 200, generator=rng).argsort(0)
-                permuted[rows] = x[rows[order], 0]
-    null = axis.score(permuted, n).test_value[:200]
-    val_p = (1 + int((null >= score).sum())) / (1 + len(null))
+        for rows in content_permutation_blocks(axis, clusters):
+            order = torch.rand(len(rows), 200, generator=rng).argsort(0)
+            permuted[rows] = x[rows, 0][order].transpose(1, 2)
+    null = axis.score(permuted, n).test_value[: permuted.size(1)]
+    # Identical columns tie even if batched reductions differ by a few ulps.
+    ties_or_larger = (null >= score) | (permuted == x).all(0)
+    correction = 0 if exact else 1
+    val_p = (correction + int(ties_or_larger.sum())) / (correction + len(null))
     return val_p <= 0.01, score, val_p
 
 
@@ -621,7 +724,7 @@ def empirical_plant(
             and (src is None or not calibration_support(axis, n))
         ):
             return insufficient
-        separable, score, p = validate_signal(axis, x, n, seed)
+        separable, score, p = validate_signal(axis, x, n, seed, val.clusters)
     result = {
         "status": "missed" if separable else "not_separable",
         "separable": separable,
@@ -669,10 +772,12 @@ def estimator_plant(
     samples, sources, name, k, n, seed, *, ref_draws, actual_refs, repeats=100
 ):
     """Gaussian positive control on the observed tokens and sources, without forwards."""
-    # Twenty eligible columns per half also bound the minimum p by 1/21.
-    _, actual_cutoff, _ = eligible_nulls(actual_refs, minimum=20)
+    actual_ref, actual_cutoff, _ = eligible_nulls(actual_refs, minimum=20)
     if actual_cutoff is None:
         return {"limit": None, "curve": {}}
+    bounds = achievable_bounds(samples, sources, name, n)
+    if null_at_ceiling(actual_ref, actual_cutoff, bounds):
+        return {"status": "null_at_ceiling", "limit": None, "curve": {}}
     rng = torch.Generator().manual_seed(int(digest([seed, name, "estimator"])[:15], 16))
     axes, signals = [], []
     for sample, src in zip(samples, sources, strict=True):
