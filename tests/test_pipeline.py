@@ -205,6 +205,8 @@ def test_frozen_triad_integration(monkeypatch):
         return Component(q, q.T @ spec.matrix, 1.0), {"rank": 1, "validated": True}
 
     monkeypatch.setattr(causal, "component", freeze)
+    # The dose, the energy gate and the edit must all use Component.apply.
+    monkeypatch.delattr(Component, "matrix")
     report = causal.intervene(
         parent,
         current,
@@ -298,6 +300,102 @@ def test_fixture_requires_exclusive_boolean(bad):
 
     with pytest.raises(ValueError, match="fixture"):
         checkpoints(bad, "cpu")
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_main_disables_tf32_and_restores_it(tmp_path, monkeypatch, allowed):
+    from weight_features import pipeline
+
+    backends = torch.backends.cuda.matmul, torch.backends.cudnn
+    precision = torch.get_float32_matmul_precision()
+    before = backends[1].allow_tf32
+    seen = []
+
+    def execute(*args):
+        seen.append([backend.allow_tf32 for backend in backends])
+        if len(seen) == 2:
+            raise RuntimeError("failed shard")
+        return {}
+
+    monkeypatch.setattr(pipeline, "execute", execute)
+    flags = ["--config", str(CONFIG), "--output"]
+    try:
+        for backend in backends:
+            backend.allow_tf32 = allowed
+        main(["prepare-data", *flags, str(tmp_path / "a")])
+        assert [backend.allow_tf32 for backend in backends] == [allowed] * 2
+        with pytest.raises(RuntimeError, match="failed shard"):
+            main(["prepare-data", *flags, str(tmp_path / "b")])
+        assert [backend.allow_tf32 for backend in backends] == [allowed] * 2
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        backends[1].allow_tf32 = before
+    assert seen == [[False, False]] * 2
+
+
+@pytest.mark.parametrize("precision", ["highest", "high", "medium"])
+def test_main_restores_the_full_matmul_precision(tmp_path, monkeypatch, precision):
+    from weight_features import pipeline
+
+    before = torch.get_float32_matmul_precision()
+    seen = []
+
+    def execute(*args):
+        seen.append(torch.get_float32_matmul_precision())
+        if len(seen) == 2:
+            raise RuntimeError("failed shard")
+        return {}
+
+    monkeypatch.setattr(pipeline, "execute", execute)
+    flags = ["prepare-data", "--config", str(CONFIG), "--output"]
+    try:
+        torch.set_float32_matmul_precision(precision)
+        main([*flags, str(tmp_path / "a")])
+        assert torch.get_float32_matmul_precision() == precision
+        with pytest.raises(RuntimeError, match="failed shard"):
+            main([*flags, str(tmp_path / "b")])
+        assert torch.get_float32_matmul_precision() == precision
+    finally:
+        torch.set_float32_matmul_precision(before)
+    assert seen == ["highest"] * 2
+
+
+def test_main_accepts_mixed_matmul_precision_apis(tmp_path, monkeypatch):
+    from weight_features import pipeline
+
+    before = torch.get_float32_matmul_precision()
+    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    try:
+        torch.set_float32_matmul_precision("medium")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with pytest.raises(RuntimeError, match="mix"):
+            torch.get_float32_matmul_precision()
+        main(["prepare-data", "--config", str(CONFIG), "--output", str(tmp_path)])
+        assert not torch.backends.cuda.matmul.allow_tf32
+    finally:
+        torch.set_float32_matmul_precision(before)
+
+
+def test_code_is_hashed_before_inputs_are_resolved(tmp_path, monkeypatch):
+    from weight_features import pipeline
+
+    calls = []
+    file_hash, resolve = pipeline.file_hash, pipeline.resolve_inputs
+
+    def hashed(path):
+        calls.append(Path(path).name)
+        return file_hash(path)
+
+    def resolved(*args):
+        assert {"pipeline.py", "causal.py", "uv.lock"} <= set(calls)
+        calls.append("resolved")
+        return resolve(*args)
+
+    monkeypatch.setattr(pipeline, "file_hash", hashed)
+    monkeypatch.setattr(pipeline, "resolve_inputs", resolved)
+    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    main(["prepare-data", "--config", str(CONFIG), "--output", str(tmp_path)])
+    assert "resolved" in calls
 
 
 def test_fingerprints_use_panel_lock_and_head(tmp_path, monkeypatch, capsys):

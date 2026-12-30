@@ -346,6 +346,13 @@ def main(argv=None):
         parser.error("--mode is only valid for intervene")
     torch.set_num_threads(1 if cfg.get("fixture") else min(8, torch.get_num_threads()))
     torch.manual_seed(cfg["seed"])
+    # Setting cuda.matmul.allow_tf32 would lose a caller's "medium" precision,
+    # but only that flag is readable once a caller has mixed both APIs.
+    try:
+        matmul = torch.get_float32_matmul_precision()
+    except RuntimeError:
+        matmul = "high" if torch.backends.cuda.matmul.allow_tf32 else "highest"
+    cudnn = torch.backends.cudnn.allow_tf32
 
     def expired(*_):
         raise TimeoutError("shard exceeded 55 minutes")
@@ -353,10 +360,14 @@ def main(argv=None):
     previous = signal.signal(signal.SIGALRM, expired)
     signal.alarm(3300)
     try:
-        resolved = resolve_inputs(args, cfg)
-        inputs = resolved[0]
+        # TF32 rounds matmul inputs to 10 mantissa bits on recent GPUs.
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+        # Hash the imported code before the slow input stage, not after it.
         code = {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")}
         code["uv.lock"] = file_hash(Path(__file__).resolve().parents[2] / "uv.lock")
+        resolved = resolve_inputs(args, cfg)
+        inputs = resolved[0]
 
         def fingerprint(kind, mode, *, sanity=False):
             config = cfg.copy()
@@ -416,3 +427,5 @@ def main(argv=None):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+        torch.set_float32_matmul_precision(matmul)
+        torch.backends.cudnn.allow_tf32 = cudnn

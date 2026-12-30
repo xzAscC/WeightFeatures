@@ -61,23 +61,25 @@ def content_contrast(y, tokens, domains, axis):
     valid = (a >= 2) & (b >= 2)
     if not valid.any():
         raise ValueError("no matched tokens")
+    # Integer division would round to FP32 and separate tied FP64 contrasts.
+    af, bf, countf = a.to(y), b.to(y), count.to(y)
     means = (
         y.new_zeros(len(count), y.shape[1]).index_add_(0, idx[~mask], y[~mask])
-        / b.clamp_min(1)[:, None]
+        / bf.clamp_min(1)[:, None]
     )
-    weights = valid * a.float() * b / count
+    weights = valid.to(y) * af * bf / countf
     centered = y - means[idx]
     # Equalize the null second moments of independent and in-sample residuals.
-    centered[mask] *= (b / (b + 1)).sqrt()[idx[mask], None]
-    centered[~mask] *= (b / (b - 1).clamp_min(1)).sqrt()[idx[~mask], None]
+    centered[mask] *= (bf / (bf + 1)).sqrt()[idx[mask], None]
+    centered[~mask] *= (bf / (bf - 1).clamp_min(1)).sqrt()[idx[~mask], None]
 
     def moment(side, n):
         x = centered[side]
-        w = (weights / n.clamp_min(1))[idx[side]].to(y)
+        w = (weights / n.clamp_min(1))[idx[side]]
         cov = x.T @ (x * w[:, None])
         return cov / cov.trace().clamp_min(torch.finfo(y.dtype).tiny)
 
-    return moment(mask, a) - moment(~mask, b)
+    return moment(mask, af) - moment(~mask, bf)
 
 
 def paired_contrast(y, templates, half):
@@ -104,16 +106,36 @@ class Component:
     def matrix(self):
         return self.q @ self.read
 
+    def apply(self, x):
+        """The FP32 edit vectors (x @ read.T) @ q.T, accumulated in FP64.
+
+        The dense FP32 product loses the energy match when z @ read.T cancels.
+        """
+        return ((x.double() @ self.read.double().T) @ self.q.double().T).float()
+
+
+def orthonormal(q, read, gap, like):
+    """Refactor an FP64 product q @ read so that q has orthonormal columns."""
+    if q.shape[1]:
+        q, r = torch.linalg.qr(q)
+        read = r @ read
+    return Component(q.to(like), read.to(like), gap)
+
 
 def fit(spec, contrast, null_eigenvalues, cap=16):
     """Select the leading contiguous block exceeding a rank-wise 95% null."""
+    contrast = contrast.double()
     values, basis = torch.linalg.eigh((contrast + contrast.T) / 2)
     values = values.flip(0)
-    threshold = null_eigenvalues.quantile(0.95, dim=0).clamp_min(0)
-    m = min(cap, len(values) // 2, int((values > threshold).cumprod(0).sum()))
+    threshold = null_eigenvalues.to(values).quantile(0.95, dim=0).clamp_min(0)
+    # eigh and eigvalsh may differ by rounding at the scale of the spectral
+    # norm. A permutation equal to the observation must remain a tie.
+    tol = 1e-12 * torch.maximum(values.abs().max(), threshold.max())
+    m = min(cap, len(values) // 2, int((values > threshold + tol).cumprod(0).sum()))
     gap = float(values[m - 1] - values[m]) if m else 0.0
-    coords = basis.flip(1)[:, :m]
-    return Component(spec.u @ coords, (coords.T * spec.s) @ spec.v.T, gap)
+    coords = basis.flip(1)[:, :m].to(spec.u.device)
+    read = (coords.T * spec.s.double()) @ spec.v.double().T
+    return orthonormal(spec.u.double() @ coords, read, gap, spec.u)
 
 
 def remove_shared(component, others):
@@ -123,12 +145,14 @@ def remove_shared(component, others):
     span = torch.cat([x.q for x in others], dim=1)
     if span.shape[1] == 0:
         return component
-    basis, s, _ = torch.linalg.svd(span, full_matrices=False)
+    basis, s, _ = torch.linalg.svd(span.double(), full_matrices=False)
     basis = basis[:, s > max(span.shape) * torch.finfo(span.dtype).eps * s[0]]
-    inner = component.q.T @ basis
+    q = component.q.double()
+    inner = q.T @ basis
     cos2, rot = torch.linalg.eigh(inner @ inner.T)
     rot = rot[:, cos2 <= 0.5]
-    return Component(component.q @ rot, rot.T @ component.read, component.gap)
+    read = rot.T @ component.read.double()
+    return orthonormal(q @ rot, read, component.gap, component.q)
 
 
 def rotation(x, contrast=None, iterations=30):

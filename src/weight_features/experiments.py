@@ -1063,7 +1063,7 @@ def attention_span(layer):
         o, v, _ = layer.factors(p)
         gram.add_((o @ (v @ v.T)) @ o.T)
     k = max(2, round(0.1 * len(gram)))
-    return torch.linalg.eigh(gram).eigenvectors[:, -k:]
+    return torch.linalg.eigh(gram.double()).eigenvectors[:, -k:].to(gram)
 
 
 def apply_ov(layer, z):
