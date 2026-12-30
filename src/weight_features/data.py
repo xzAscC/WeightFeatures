@@ -363,22 +363,22 @@ def fixture(cfg):
     panels = {}
     for split in SPLITS:
         rng = torch.Generator().manual_seed(int(digest([split, cfg["seed"]])[:15], 16))
-        # A repeated domain cue and two independent contexts per domain/token
-        # give the tiny model a positive control with matched decision tokens.
+        # Each even/odd calibration half has two contexts per domain/token.
         labels = torch.arange(4).repeat_interleave(48)
         ids = torch.randint(1, 60, (len(labels), 10), generator=rng)
         ids[:, :4] = labels[:, None] + 1
-        ids[:, -1] = torch.arange(len(labels)) % 24 + 4
+        ids[:, -1] = torch.arange(len(labels)) // 2 % 12 + 4
         panels["content", split] = Panel(ids.tolist(), labels)
         for name in cfg["axes"]:
             if name not in CONTENT:
                 local = torch.Generator().manual_seed(
                     int(digest([split, cfg["seed"], name])[:15], 16)
                 )
-                # Sparse interactions amid noise are identifiable after RMS
-                # normalization. A constant cue on every item saturates it.
+                # A weak contextual cue in the positive act cell, with a
+                # matched decision token in every quad of both halves.
                 seq = torch.randint(1, 60, (48, 4, 8), generator=local)
-                seq[:12, :, -1] = torch.tensor([4, 5, 5, 4])
+                seq[:, 0, 0] = 4
+                seq[:, :, -1] = 27
                 panels[name, split] = Panel(
                     seq.flatten(0, 1).tolist(),
                     templates=torch.zeros(48, dtype=torch.long),

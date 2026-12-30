@@ -396,8 +396,8 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage")
     parser.add_argument("--output", type=Path, default=Path("data/raw"))
-    parser.add_argument("--content", type=int, default=1024)
-    parser.add_argument("--behavior", type=int, default=64)
+    parser.add_argument("--content", type=int, default=2048)
+    parser.add_argument("--behavior", type=int, default=128)
     parser.add_argument("--evaluation", type=int, default=16)
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"

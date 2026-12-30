@@ -35,8 +35,9 @@ def kappa(label, strata, minimum=5):
 class Scores:
     value: torch.Tensor
     eligible: torch.Tensor
-    raw: torch.Tensor
-    coverage: torch.Tensor
+    raw: torch.Tensor | None
+    coverage: torch.Tensor | None
+    rare_source: torch.Tensor | None = None
 
 
 @dataclass
@@ -53,6 +54,24 @@ class Axis:
     def paired(cls, items, device="cpu"):
         return cls(torch.tensor([1, -1, -1, 1], device=device).repeat(items))
 
+    def content_contrasts(self):
+        """Last-token and optional source-adjusted contrasts on the kept rows."""
+        label, tokens, source = self.label, self.tokens, self.source
+        if self.keep is not None:
+            label, tokens = label[self.keep], tokens[self.keep]
+            if source is not None:
+                source = source[self.keep]
+        yield kappa(label, tokens, self.minimum)
+        if source is not None:
+            pair = torch.stack((tokens, source), 1)
+            _, ix, counts = torch.unique(
+                pair, dim=0, return_counts=True, return_inverse=True
+            )
+            pair[counts[ix] < self.minimum, 0] = -1
+            contrast, usable = kappa(label, pair, self.minimum)
+            usable &= source >= 0
+            yield contrast * usable, usable
+
     def score(self, projection, n):
         if len(projection) != len(self.label):
             raise ValueError("panel size")
@@ -63,27 +82,25 @@ class Axis:
             parts = [self.score(block, n) for block in projection.split(width, dim=1)]
 
             def join(field):
+                if getattr(parts[0], field) is None:
+                    return None
                 return torch.cat(
                     [getattr(p, field).view(2, -1) for p in parts], dim=1
                 ).flatten()
 
             return Scores(*(join(field) for field in Scores.__annotations__))
-        if self.keep is not None and not self.keep.all():
-            kept = Axis(
-                self.label[self.keep],
-                self.tokens[self.keep],
-                None if self.source is None else self.source[self.keep],
-                self.minimum,
-            )
-            return kept.score(projection[self.keep], n)
+        label = self.label
+        if self.keep is not None:
+            projection, label = projection[self.keep], label[self.keep]
         if n > len(projection):
             zeros = torch.zeros(
                 2 * projection.size(1), device=projection.device, dtype=torch.double
             )
-            return Scores(zeros, zeros.bool(), zeros, zeros)
+            rare = 1.0 - zeros if self.source is not None else None
+            return Scores(zeros, zeros.bool(), zeros, zeros, rare)
         signed = torch.cat([projection, -projection], 1)
         weights, enough = top_weights(signed, n)
-        raw = weights.T @ (self.label > 0).double() / n
+        raw = weights.T @ (label > 0).double() / n
         if self.tokens is None:
             a, b, c, d = signed.reshape(-1, 4, signed.size(1)).unbind(1)
             interaction = ((a - b) - (c - d)) * 0.25
@@ -97,30 +114,27 @@ class Axis:
             effect = interaction.repeat_interleave(4, dim=0)
             rank = (effect * self.label[:, None]).masked_fill(signed <= 0, 0)
             weights, enough = top_weights(rank, n)
-            # Rank and accumulate in units of the column's interaction RMS.
-            return Scores((weights * effect).sum(0) / n, enough, raw, enough.double())
-        strata = [self.tokens]
-        if self.source is not None:
-            pair = torch.stack((self.tokens, self.source), 1)
-            _, ix, c = torch.unique(
-                pair, dim=0, return_counts=True, return_inverse=True
+            w = weights.view(-1, 4, signed.size(1))
+            enough = (
+                enough
+                & ((w[:, 0] - w[:, 1]).sum(0) > 0)
+                & ((w[:, 0] - w[:, 2]).sum(0) > 0)
             )
-            pair[c[ix] < self.minimum, 0] = -1
-            strata.append(pair)
+            value = (weights.T @ self.label.double() / n) * enough
+            return Scores(value, enough, raw, enough.double())
         values = []
         coverage = []
-        for groups in strata:
-            contrast, usable = kappa(self.label, groups, self.minimum)
-            if self.source is not None and groups.ndim == 2:
-                usable &= self.source >= 0
-                contrast = contrast * usable
+        for contrast, usable in self.content_contrasts():
             coverage.append(weights.T @ usable.double() / n)
             value = weights.T @ contrast / n
             # Cancellation of exact token ties can leave a few summation ulps.
             values.append(torch.where(value.abs() < 1e-14, 0.0, value))
-        covered = torch.stack(coverage).amin(0)
+        covered = coverage[0]
         eligible = enough & (covered >= 0.5 - 1e-14)
-        return Scores(torch.stack(values).amin(0) * eligible, eligible, raw, covered)
+        rare = 1.0 - coverage[1] if len(coverage) > 1 else None
+        return Scores(
+            torch.stack(values).amin(0) * eligible, eligible, raw, covered, rare
+        )
 
 
 def pvalues(sample, reference):
@@ -129,7 +143,14 @@ def pvalues(sample, reference):
     return torch.where(sample.eligible, p, 1.0)
 
 
-def bh(p, q=0.05):
+def bh(p, q=0.05, *, eligible=None):
+    if eligible is not None:
+        out = torch.zeros_like(eligible)
+        if eligible.any():
+            out[eligible] = bh(p[eligible], q=q)
+        return out
+    if not len(p):
+        return torch.zeros_like(p, dtype=torch.bool)
     ranked = p.sort().values
     accepted = ranked <= q * torch.arange(
         1, len(p) + 1, device=p.device, dtype=p.dtype
@@ -137,8 +158,12 @@ def bh(p, q=0.05):
     return p <= torch.where(accepted, ranked, 0.0).max()
 
 
-def uniform_distance(p):
+def uniform_distance(p, *, eligible=None):
     """KS discrepancy. Use the evaluation draws to account for ties/dependence."""
+    if eligible is not None:
+        p = p[eligible]
+    if not len(p):
+        return p.new_tensor(0.0)
     ordered = p.sort().values
     grid = torch.arange(1, len(p) + 1, device=p.device, dtype=p.dtype) / len(p)
     return torch.maximum((grid - ordered).max(), (ordered - grid + 1 / len(p)).max())
@@ -146,7 +171,7 @@ def uniform_distance(p):
 
 @dataclass
 class Calibration:
-    metrics: torch.Tensor  # Phi, replicated share, D1 uniform discrepancy
+    metrics: torch.Tensor  # Phi, replicated share, D1 KS and eligible share
     null: torch.Tensor
     p: torch.Tensor
     selected: torch.Tensor
@@ -167,6 +192,7 @@ class Calibration:
             "replicated_share": self.metrics[1].item(),
             "net_share": (self.metrics - self.null.mean(0))[1].item(),
             "uniform_ks": self.metrics[2].item(),
+            "eligible_share": self.metrics[3].item(),
         }
 
 
@@ -186,18 +212,21 @@ def calibrate(observed, reference, evaluation):
     """Each argument consists of (D1, D2) scores, never pool eval into ref."""
     ref1, cutoff, rates = eligible_nulls(reference)
     _, _, ev_rates = eligible_nulls(evaluation)
-    decided = bool(len(ref1) and cutoff is not None and all(ev_rates.values()))
+    decided = bool(len(ref1) and cutoff is not None)
 
     def measure(pair):
         a, b = pair
         p = pvalues(a, ref1)
-        selected = bh(p) if decided else torch.zeros_like(a.eligible)
+        selected = (
+            bh(p, eligible=a.eligible) if decided else torch.zeros_like(a.eligible)
+        )
         replicated = selected & b.eligible & (b.value > cutoff) if decided else selected
         values = torch.stack(
             (
                 (b.value * selected).mean(),
                 replicated.double().mean(),
-                uniform_distance(p),
+                uniform_distance(p, eligible=a.eligible),
+                a.eligible.double().mean(),
             )
         )
         return values, p, selected, replicated
@@ -228,7 +257,7 @@ def cross_evaluate(v0, vt, old, new, **options):
 
 
 def step_zero(by_axis, seed=0, draws=10000, *, raw=False):
-    """Average over layers, correcting the three metrics within each axis."""
+    """Average over layers, optionally correcting the metrics within each axis."""
     tests = {}
     for name, results in sorted(by_axis.items()):
         values = torch.stack([r.metrics for r in results]).cpu().mean(0)
@@ -237,7 +266,7 @@ def step_zero(by_axis, seed=0, draws=10000, *, raw=False):
         idx = torch.randint(pools.size(1), (draws, len(results)), generator=rng)
         samples = pools[torch.arange(len(results)), idx].mean(1)
         center = pools.mean((0, 1))
-        for j, key in enumerate(("gain", "share", "uniform")):
+        for j, key in enumerate(("gain", "share", "uniform", "eligible")):
             observed, dist = values[j] - center[j], samples[:, j] - center[j]
             if j != 2:
                 observed, dist = observed.abs(), dist.abs()
@@ -303,7 +332,8 @@ def detection(
         for r in range(repeats):
             j = r % v.shape[1]
             a, b = score_basis(plant(v, j, signal, strength, rng), halves, n)
-            replicated = bh(pvalues(a, ref1)) & b.eligible & (b.value > cutoff)
+            selected = bh(pvalues(a, ref1), eligible=a.eligible)
+            replicated = selected & b.eligible & (b.value > cutoff)
             hits += int(replicated[j] | replicated[j + v.shape[1]])
         curve[strength] = hits / repeats
     return curve, min((s for s, h in curve.items() if h >= 0.8), default=None)

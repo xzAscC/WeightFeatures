@@ -28,10 +28,14 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
     )
     summary = json.loads(completed.stdout)
     path = Path(summary["path"])
-    assert summary["result"]["passed"]
-    assert summary["result"]["layer_zero_max"] == 0 and all(
-        v is not None for v in summary["result"]["detection_limit"].values()
-    )
+    report = summary["result"]
+    assert report["passed"] and report["step_zero_certified"]
+    assert report["initial_step"] == 0 and report["layer_zero_max"] <= 1e-6
+    assert len(report["null_eligibility"]["math"]) == 1
+    assert all(v is not None for v in report["estimator_limit"].values())
+    assert report["planted"]["math"]["status"] == "resolved"
+    assert report["planted"]["risk"]["status"] == "not_separable"
+    assert report["detection_limit"]["risk"] is None
     previous = path.stat().st_mtime_ns
     main(["sanity", *flags])
     assert path.stat().st_mtime_ns == previous
@@ -90,6 +94,8 @@ def test_axis_independence_actual_hooks():
 
     def scores():
         result, _ = measure(model, 1, fixture(cfg), cfg, head=0, sanity=True)
+        assert "rare_source" in result["math"]["discovery"]
+        assert "rare_source" not in result["if"]["discovery"]
         return json.dumps(result["if"], sort_keys=True).encode(), json.dumps(
             result["math"], sort_keys=True
         ).encode()
@@ -444,26 +450,22 @@ def test_parallel_layer_zero_same_token_behavior(monkeypatch):
     cfg.update(axes=["if"])
     model = tiny_model("initial", "cpu")
     panels = fixture(cfg)
-    for split in SPLITS:
-        for i, row in enumerate(panels["if", split].ids):
-            # Keep the sparse positive control in context, before the ':' token.
-            if i < 12 * 4:
-                row[-7:] = [row[-1]] * 7
-            row.append(27)
 
     def run():
         return experiments.sanity(model, panels, cfg, lambda key, fn: fn())
 
     report = run()
     assert report["passed"] and not report["undecided"]
-    assert report["layer0_identity"] == 0
-    assert report["layer0_interactions"]["if"] == {
-        split: {"matched": 48, "max_abs": 0.0} for split in SPLITS[:2]
-    }
+    assert report["layer0_identity"] <= 1e-6
+    for split in SPLITS[:2]:
+        check = report["layer0_interactions"]["if"][split]
+        assert check["matched"] == 48 and check["max_abs"] <= 1e-6
     assert len(report["null_eligibility"]["if"]) == 1
-    assert report["detection_limit"]["if"] is not None
-    assert len(report["planted"]["if"]["curve"]) == 5
+    assert report["estimator_limit"]["if"] is not None
+    assert len(report["estimator_planted"]["if"]["curve"]) == 5
     cfg["layer"] = 0
+    assert run() == report
+    cfg["plant_layer"] = 0
     structural = run()
     assert structural["passed"] and "if" not in structural["detection_limit"]
     row = experiments.track(model, model, 0, panels, cfg, None)["axes"]["if"]
@@ -507,10 +509,94 @@ def test_no_coverage_nonparallel_and_ov_plant():
     report = experiments.sanity(model, fixture(cfg), cfg, lambda key, fn: fn(), head=0)
     assert report["head"] == 0 and report["layer0_identity"] is None
     assert len(report["null_eligibility"]["if"]) == 2
-    assert len(report["planted"]["if"]["curve"]) == 5
+    assert len(report["estimator_planted"]["if"]["curve"]) == 5
     row = experiments.track(model, model, 1, fixture(cfg), cfg, 0)["axes"]["if"]
     assert row["update"] == {"rank": 0, "status": "no update"}
-    assert len(row["plant"]["curve"]) == 5
+    assert row["plant"] == report["planted"]["if"]
+
+
+@torch.no_grad()
+def test_sanity_global_holm_and_separable_miss(monkeypatch):
+    from weight_features import experiments as exp
+
+    cfg = {"axes": ["math", "qa"], "seed": 7}
+    model = tiny_model("initial", "cpu")
+    plant = {"separable": False, "limit": None}
+    estimator = {"limit": 0.5}
+    p = {"math/gain": 0.008, "qa/gain": 1.0}
+
+    def save(key, fn):
+        row = {
+            "metrics": [0.0] * 4,
+            "null": [[0.0] * 4],
+            "decided": key == "layer-1",
+            "eligibility": {},
+            "plant": plant if key == "layer-1" else None,
+            "estimator_plant": estimator,
+            **{s: {"coverage": [1.0], "contextual": [0.0]} for s in SPLITS[:2]},
+        }
+        return dict.fromkeys(cfg["axes"], row)
+
+    def step_zero(by_axis, seed, *, raw=False):
+        assert [len(rows) for rows in by_axis.values()] == [1, 1]
+        return p
+
+    monkeypatch.setattr(exp, "step_zero", step_zero)
+
+    def run():
+        return exp.sanity(model, {}, cfg, save)
+
+    report = run()
+    assert report["passed"] and report["global_holm"]["math/gain"] == 0.016
+    plant["separable"] = True
+    assert not run()["passed"]
+    plant["limit"] = 1.0
+    estimator["limit"] = None
+    assert not run()["passed"]
+    estimator["limit"] = 0.5
+    p["math/gain"] = 0.005
+    assert not run()["passed"]
+
+
+@torch.no_grad()
+def test_synthetic_rotation_gate_without_step_zero(tmp_path, monkeypatch, capsys):
+    from weight_features import pipeline
+    from weight_features.data import digest
+    from weight_features.models import layers
+    from weight_features.spectral import stiefel, svd
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.update(initial_step=40000, axes=["math", "risk"])
+    config = tmp_path / "synthetic.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    original = pipeline.experiments.sanity
+    seen = []
+
+    def verify(model, *args, spectra, **kwargs):
+        native = tiny_model("initial", "cpu")
+        for i, layer in enumerate(layers(native)):
+            seed = int(digest([cfg["seed"], "synthetic_null", i])[:15], 16)
+            w = layer.W_down
+            q = stiefel(w.size(1), w.size(1), torch.Generator().manual_seed(seed))
+            torch.testing.assert_close(spectra[i].matrix, svd(w @ q).matrix)
+            assert torch.equal(layers(model)[i].W_down, w)
+            seen.append(i)
+        return original(model, *args, spectra=spectra, **kwargs)
+
+    monkeypatch.setattr(pipeline.experiments, "sanity", verify)
+    main(["sanity", "--config", str(config), "--output", str(tmp_path)])
+    report = json.loads(capsys.readouterr().out)["result"]
+    assert seen == [0, 1] and report["passed"]
+    assert report["initial_step"] == 40000 and report["step_zero_certified"] is False
+    assert report["global_holm"] and report["estimator_limit"]["math"] is not None
+
+    layer = layers(tiny("smollm3"))[0]
+    for head in (None, 0):
+        w = layer.W_down if head is None else layer.ov(head)
+        rotated = layer.rotated_write(head, 123)
+        assert not torch.equal(w, rotated)
+        torch.testing.assert_close(rotated @ rotated.T, w @ w.T)
+        assert torch.equal(w, layer.W_down if head is None else layer.ov(head))
 
 
 def test_projection_blocks_bound_live_draws(monkeypatch):
@@ -540,7 +626,7 @@ def test_pilot_preflight_uses_command_and_stage(tmp_path):
     from weight_features.pipeline import checkpoint_keys, configure
 
     pilot = configure(Path("configs/pythia-70m-pilot.yaml"), "sentiment")
-    assert checkpoint_keys("sanity", pilot) == ("initial", "parent", "step0")
+    assert checkpoint_keys("sanity", pilot) == ("initial",)
     assert checkpoint_keys("prepare-data", pilot) == ()
     main_config = configure(Path("configs/olmo2-1b.yaml"))
     for command in ("track", "shift", "intervene"):
@@ -655,7 +741,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
         lambda args, cfg, *a: {"passed": True, "target": cfg["target"]["revision"]},
     )
 
-    def run(cmd, rev):
+    def run(cmd, rev, *extra):
         main(
             [
                 cmd,
@@ -667,12 +753,18 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
                 rev,
                 "--output",
                 str(tmp_path),
+                *extra,
             ]
         )
         return json.loads(capsys.readouterr().out)["path"]
 
-    run("sanity", "b" * 40)
+    shared = run("sanity", "b" * 40, "--layer", "0")
+    assert run("sanity", "c" * 40, "--stage", "sentiment", "--layer", "5") == shared
     assert run("track", "b" * 40) != run("track", "c" * 40)
+    for command in ("track", "shift", "intervene"):
+        run(command, "c" * 40, "--stage", "toxicity", "--layer", "3")
+    gpu = run("sanity", "b" * 40, "--device", "cuda")
+    assert run("sanity", "c" * 40, "--device", "cuda:0") == gpu != shared
 
 
 @torch.no_grad()

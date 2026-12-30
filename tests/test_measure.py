@@ -8,9 +8,12 @@ from weight_features.capture import capture
 from weight_features.models import layers
 from weight_features.selectivity import (
     Axis,
+    Scores,
+    bh,
     calibrate,
     cross_evaluate,
     detection,
+    eligible_nulls,
     kappa,
     panel,
     plant,
@@ -18,6 +21,7 @@ from weight_features.selectivity import (
     score_basis,
     step_zero,
     top_weights,
+    uniform_distance,
 )
 from weight_features.shift import norm_split, reuse, split
 from weight_features.spectral import (
@@ -74,6 +78,55 @@ def test_parallel_layer_zero_ties():
     assert score.eligible.any() and torch.count_nonzero(score.value) == 0
 
 
+def test_ov_rare_source_is_a_diagnostic_and_still_controls_confounding():
+    tokens = torch.arange(24) // 12
+    label = torch.arange(24) % 2
+    x = label.float()[:, None]
+    scores = Axis(label, tokens, torch.arange(24)).score(x, 6)
+    assert scores.eligible[0] and scores.coverage[0] == 1
+    assert scores.rare_source[0] == 1 and scores.value[0] == 0
+    pair = (scores, scores)
+    assert calibrate(pair, [pair], [pair]).summary()["status"] == "calibrated"
+    # A source that perfectly predicts the label has no within-source contrast.
+    confounded = Axis(label, tokens, label).score(x, 6)
+    assert confounded.eligible[0] and confounded.value[0] <= 0
+
+
+def test_binary_behavior_and_mentions_only_exchangeability():
+    axis = Axis.paired(128)
+    null = axis.score(torch.randn(512, 512), 50)
+    reference = [(null, null)]
+    _, cutoff, _ = eligible_nulls(reference)
+    perfect = axis.score(axis.label.float()[:, None], 50)
+    assert perfect.value[0] == 1.0 > cutoff
+    # Vary the interaction magnitude without changing the binary contrast.
+    scale = torch.linspace(0.5, 3, 128).repeat_interleave(4)
+    assert axis.score((axis.label * scale)[:, None], 50).value[0] == 1.0
+    mention = axis.score(torch.tensor([0.0, 0, 0, 1]).repeat(128, 1).view(-1, 1), 50)
+    assert not mention.eligible.any() and not mention.value.any()
+    a, b = (perfect, perfect), (mention, mention)
+    first, second = calibrate(a, reference, [b]), calibrate(b, reference, [a])
+    assert first.replicated[0] and first.gain == -second.gain == 0.5
+
+
+def test_conditional_bh_sparse_and_empty_eligibility():
+    ok = torch.arange(102) < 7
+    null = Scores(torch.zeros(102, dtype=torch.double), ok, None, None)
+    planted = Scores(null.value.clone(), ok, None, None)
+    planted.value[0] = 1
+    reference = [(null, null)] * 200
+    result = calibrate((planted, planted), reference, [(null, null)])
+    assert result.p[0] == pytest.approx(1 / 1401)
+    assert not bh(result.p).any() and result.replicated[0]
+    assert result.metrics.tolist() == pytest.approx(
+        [1 / 102, 1 / 102, uniform_distance(result.p[ok]).item(), 7 / 102]
+    )
+    empty = torch.zeros_like(ok)
+    assert not bh(result.p, eligible=empty).any()
+    assert uniform_distance(result.p, eligible=empty) == 0
+    assert bh(result.p[:0]).numel() == 0 and uniform_distance(result.p[:0]) == 0
+
+
 def halves():
     a = Axis.paired(40)
     return [(torch.randn(160, 24), a) for _ in range(2)]
@@ -108,12 +161,14 @@ def test_exchangeability_and_reference_denominator():
         calibrate(x, reference, evals[:i] + evals[i + 1 :]) for i, x in enumerate(evals)
     ]
     assert abs(sum(r.gain for r in results)) < 1e-12
-    p = pvalues(evals[0][0], torch.cat([a.value for a, b in reference]))
+    ref, _, _ = eligible_nulls(reference)
+    p = pvalues(evals[0][0], ref)
     assert torch.equal(p, results[0].p)
-    torch.testing.assert_close(p * 101, (p * 101).round())
+    scaled = p * (1 + len(ref))
+    torch.testing.assert_close(scaled, scaled.round())
     adjusted = step_zero({"axis": results}, draws=500)
     assert all(0 < p <= 1 for p in adjusted.values())
-    assert len(adjusted) == 3
+    assert set(adjusted) == {"axis/gain", "axis/share", "axis/uniform", "axis/eligible"}
     cross = cross_evaluate(
         torch.eye(24)[:, :2], torch.eye(24)[:, :2], data, data, n=6, ref=4, ev=3, seed=4
     )
@@ -127,7 +182,6 @@ def test_plant_and_curve():
     p = plant(v, 1, sig, 0.75, rng)
     torch.testing.assert_close(p.T @ p, torch.eye(2))
     a = Axis.paired(48)
-    # Continuous effects avoid saturation of the binary top-N contrast.
     data = []
     for _ in range(2):
         z = torch.randn(192, 24)
@@ -135,6 +189,99 @@ def test_plant_and_curve():
         data.append((z, a))
     curve, limit = detection(v, sig, data, 60, 45, repeats=4, seed=14)
     assert limit is not None and curve[1.0] >= 0.8
+
+
+def test_calibration_split_and_token_ridge(monkeypatch):
+    from weight_features import experiments as exp
+    from weight_features.data import Panel
+
+    cal = Panel([[i] for i in range(16)], templates=torch.tensor([8, 1, 8, 1]))
+    fit, val = exp.split_calibration(cal)
+    assert fit.templates.tolist() == [1, 1] and val.templates.tolist() == [8, 8]
+    assert fit.ids == cal.ids[4:8] + cal.ids[12:]
+    cal.templates.zero_()
+    assert exp.split_calibration(cal)[0].ids == cal.ids[:8]
+
+    # The second token is one-sided. Its mean contaminates only coordinate 0.
+    domains = torch.tensor([0, 2] * 3 + [0, 0, 1])
+    cal = Panel([[i, int(i >= 12)] for i in range(18)], domains.repeat_interleave(2))
+    fit, val = exp.split_calibration(cal)
+    assert fit.ids == cal.ids[::2] and val.ids == cal.ids[1::2]
+    z = torch.tensor([[1.0, 1.0], [-1.0, -1.0]] * 3 + [[5, 0], [5, 0], [0, 1000]])
+
+    def project(*args, moments):
+        assert args[2] is fit
+        moments(0, z[:5])
+        moments(5, z[5:])
+
+    monkeypatch.setattr(exp, "project", project)
+    signal = exp.fit_signal(None, None, torch.eye(2), fit, "math", {}, None)
+    assert 0 < signal[0] < 0.02 and signal[1] == 3
+
+
+def test_empirical_plant_requires_heldout_separation(monkeypatch):
+    from weight_features import experiments as exp
+    from weight_features.data import Panel
+
+    cal = Panel([[i] for i in range(192)], templates=torch.arange(48) % 2)
+    samples = [Panel([[s, i] for i in range(192)]) for s in range(2)]
+    axis = Axis.paired(48)
+    spec = svd(torch.eye(16))
+    z = [torch.randn(192, 16) for _ in samples]
+    for rows in z:
+        rows[:, 0] += 4 * axis.label
+    observed = [(rows @ spec.v, None) for rows in z]
+    refs = [tuple(axis.score(torch.randn(192, 256), 24) for _ in samples)]
+    validation_sign = 1
+
+    def project(model, layer, panel, basis, cfg, head, *, moments=None):
+        if panel.templates is None:
+            return z[samples.index(panel)] @ basis, None
+        rows = torch.zeros(len(panel.ids), 16)
+        rows[:, 0] = panel.axis("if").label
+        if moments:
+            assert (panel.templates == 0).all()
+            moments(0, rows)
+        else:
+            assert (panel.templates == 1).all()
+            rows *= validation_sign
+        return rows @ basis, None
+
+    monkeypatch.setattr(exp, "project", project)
+
+    def run():
+        return exp.empirical_plant(
+            None, None, spec, cal, "if", samples, observed, refs, {"n": 24}, 3
+        )
+
+    positive = run()
+    assert positive["separable"] and positive["val_p"] <= 0.05
+    assert positive["status"] == "resolved" and positive["curve"]["1.0"] == 1
+    validation_sign = -1
+    negative = run()
+    assert negative["status"] == "not_separable" and negative["val_score"] == -1
+    assert (
+        not negative["separable"]
+        and negative["limit"] is None
+        and not negative["curve"]
+    )
+
+
+def test_estimator_plant_needs_positive_support_in_both_ov_strata():
+    from weight_features.data import fixture
+    from weight_features.experiments import estimator_plant
+
+    panels = fixture({"axes": ["math"], "seed": 7})
+    samples = [panels["content", s] for s in ("discovery", "replication")]
+    common = torch.zeros(192, dtype=torch.long)
+
+    def run(src):
+        return estimator_plant(samples, [common, src], "math", 3, 24, 11)
+
+    result = run(common)
+    assert result == run(common) and result["limit"] is not None
+    assert result["curve"]["1.0"] >= 0.8 and result["curve"]["0.0"] < 0.05
+    assert run(torch.arange(192)) == {"limit": None, "curve": {}}
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -292,8 +439,6 @@ def test_unbiased_token_moments():
 
 
 def test_eligible_null_pool_cutoff_and_empty_decision():
-    from weight_features.selectivity import Scores
-
     def scores(values, n):
         x = torch.tensor(values, dtype=torch.double)
         return Scores(x, torch.arange(len(values)) < n, None, None)
@@ -313,6 +458,9 @@ def test_eligible_null_pool_cutoff_and_empty_decision():
     result = calibrate(observed, empty, ref)
     assert not result.decided and result.gain is None and not result.selected
     assert result.summary()["status"] == "undecided"
+    result = calibrate(observed, ref, empty)
+    assert result.decided and result.selected
+    assert result.eligibility["evaluation"]["discovery"] == 0
 
 
 def test_step_zero_holm_is_local_and_plant_preserves_existing_signal():
@@ -327,7 +475,7 @@ def test_step_zero_holm_is_local_and_plant_preserves_existing_signal():
     mixed = plant(v, 2, v[:, 0], 0.5, rng)
     assert float(mixed[:, 2] @ v[:, 0]) == pytest.approx(2**-0.5)
     test = Calibration(
-        torch.tensor([2.0, 1.0, 3.0]), torch.randn(20, 3), None, None, None
+        torch.tensor([2.0, 1.0, 3.0, 0.0]), torch.randn(20, 4), None, None, None
     )
     for raw in (True, False):
         a = step_zero({"a": [test]}, raw=raw)
@@ -486,7 +634,6 @@ def test_full_write_null_matches_rotated_spectrum(rank):
 
 def test_shapley_null_pool_signs_and_missing_values():
     from weight_features.experiments import matched_pool, shapley
-    from weight_features.selectivity import Scores
 
     v = torch.arange(8)
     pair = (Scores(v, v.bool(), None, None),) * 2
@@ -526,7 +673,8 @@ def test_zero_rank_and_rank_matched_track(monkeypatch):
     def check(pair, reference, evaluation):
         size = len(pair[0].value)
         ranks.append(size)
-        assert all(len(s.value) == size for p in reference + evaluation for s in p)
+        assert all(len(s.value) == size for p in evaluation for s in p)
+        assert all(len(s.value) == 6 for p in reference for s in p)
         return calibrate(pair, reference, evaluation)
 
     monkeypatch.setattr(exp, "calibrate", check)
@@ -567,7 +715,7 @@ def test_masked_energies_neurons_and_detection(monkeypatch):
 
     before = measure()
     assert before["shapley_weights"] == 0 and before["shapley_input"] == 0
-    assert before["learned"] is None and not before["detection_resolved"]
+    assert before["learned"] == 0 and not before["detection_resolved"]
     for s in ("discovery", "replication"):
         panel = panels["content", s]
         for i in torch.where(panel.domains == 1)[0]:
