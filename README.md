@@ -27,14 +27,41 @@ The process budget is 55 minutes. Size each shard for the target hardware.
 
 ## Checkpoints and inputs
 
-Prestage the pinned Hugging Face snapshots in the local cache. Dataset row
-numbers use sorted local shard paths within the configured split or glob.
+On a login node, set `HF_HOME` to the shared cache. Run one staging
+process at a time. The downloader verifies file hashes, spaces requests
+including redirects, and stops on HTTP errors. It selects the first
+matching shard per source by default. Use `--dry-run` to inspect files
+and sizes, or `--only datasets`, `--only tokenizer`, `--only sanity` and
+`--only track` for separate transfers. Use the same stage or revision
+arguments for staging and measurement.
+
+```bash
+config=configs/pythia-70m-pilot.yaml
+uv run python scripts/stage_hf.py --config "$config" --stage formality
+uv run python scripts/build_real_data.py --config "$config" --output data/raw
+uv run python scripts/run_pipeline.py prepare-data --config "$config"
+```
+
+Build a separate directory per tokenizer and pass it with `--data`.
+The offline builder excludes all three pinned GRPO prompt sets. It
+uses labeled NuminaMath and OpenBookQA choices, next-word probes for
+code and fluency, and 16 plain-text templates in each behavioral split.
+The pilot pairs opposite attribute labels, matching genre for formality.
+Risk pairs a direct request with word counting. Only the prompt field
+survives staging. Inspect these constructed contrasts before interpreting
+them as behavioral evidence.
+
+Dataset row numbers follow sorted shard paths in the configured split or glob.
 The loader streams files directly and ignores repository scripts. Use
 `configs/pythia-70m-pilot.yaml` with `--stage formality`, `--stage sentiment`
 or `--stage toxicity`. Each compares a GRPO endpoint with the same deduplicated
 parent after verifying the complete step-zero state. The OLMo configurations
 compare pretraining initialization and the released base. The separate OLMo 2
 SFT parent identifies the third mid-training ingredient.
+`pythia-2.8b.yaml` uses the deduplicated initialization and final release.
+The earliest public SmolLM3 pretraining revision is step 40,000.
+`smollm3-3b.yaml` identifies that checkpoint, the base and the released
+model. Sanity reports the missing step zero and blocks calibrated runs.
 
 Load only local safetensors. For CrystalCoder, supply a reviewed local
 `factory` to `load_checkpoint` and converted safetensors. The loader never
@@ -44,8 +71,8 @@ eager attention. Use `--raw` to repeat the analysis without canonicalization.
 
 Use `--data` to point to a private input directory (default `data/raw`).
 The following JSON Lines files are read locally. The public source registry
-in `configs/datasets.yaml` pins each corpus. Reviewed counterfactuals and
-benchmark items must be provided separately.
+in `configs/datasets.yaml` pins each corpus. To supply reviewed items
+directly, follow the same input schema.
 
 - `panel.jsonl` contains one record per document with `source`, `doc`, a
   near-duplicate `cluster`, `axis` and `split` (discovery, replication or
@@ -77,12 +104,31 @@ axis at the requested layer. A missing detection limit blocks the real run.
 Use the same `--layer` and optional OV `--head` for `sanity` and `track`.
 Tracking repeats the recovery check on the trained model. Cross-evaluation
 rows index old and new weights, columns index old and new inputs.
-Ledger pairs give observed and null energies.
+The global content ledger covers all four domains. Axis energy, null
+energy and neuron selection use the axis population. If trained recovery
+fails, `detection_resolved` is false and `learned` is null.
+
+For pretraining trajectories, pass immutable `--parent-revision` and
+`--target-revision` SHAs to `sanity` and `track`. Omit `--stage` for
+Pythia pretraining. One initial calibration serves all pairs with the
+same tokenizer, stage check, inputs, layer, head and analysis settings.
+Each pair has its own fingerprint. `shapley_weights` and `shapley_input`
+average the two orders of changing the weights and inputs.
+
+`nested_readout` reports stable rank and the calibrated signed-column
+score, followed by 10% and 20% subspace, full write and full input
+probes. Each linear probe fits the discovery sum of feature vectors
+weighted by the within-token label contrast or four-cell interaction.
+Replication scores are within-token correlations or the mean interaction
+divided by its RMS. Gains subtract mean replication scores from fresh
+fits in Haar subspaces of the same rank. Only the unprojected input
+probe has no random baseline.
 
 `shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
-The triad uses math, knowledge QA and perceived risk. Fluency is a guardrail
+The main triad uses math, knowledge QA and perceived risk. The pilot
+uses formality, sentiment and toxicity. Fluency is a guardrail
 and code is a transfer probe. Failed gates and empty fits stay in the output.
 Each validated row reports its calibration-selected `beta` and the full
 `beta_grid` curve (default 0, 0.25, 0.5, 0.75, 1). Grid points report
@@ -94,5 +140,8 @@ environment. No benchmark generation runs by default.
 
 `scripts/osc_pilot_pythia70m.sbatch` assumes an existing synced environment
 and offline cache under the cluster login. Its positional arguments are
-command, pilot stage and layer. Set `WF_PROJECT_DIR` and `HF_HOME` in the
-job environment and supply the allocation with `sbatch --account`.
+command, optional pilot stage (or `-`) and layer. Additional CLI flags
+pass through to the pipeline. Set `WF_PROJECT_DIR`, `HF_HOME`, `WF_DATA`
+and `WF_CONFIG` in the job environment or pass `--config` directly.
+Supply the allocation with `sbatch --account` and request a GPU with
+`--gpus-per-node=1` for all commands except `prepare-data` and `associate`.

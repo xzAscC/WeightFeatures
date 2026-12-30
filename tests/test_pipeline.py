@@ -117,9 +117,9 @@ def test_output_rejects_nan_and_corruption(tmp_path):
 def test_pinned_public_registry():
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
     specs = [s for vals in catalog.values() for s in vals]
-    assert len(specs) == 13 and all(len(x["revision"]) == 40 for x in specs)
+    assert len(specs) == 16 and all(len(x["revision"]) == 40 for x in specs)
     cfg = yaml.safe_load(Path("configs/pythia-70m-pilot.yaml").read_text())
-    assert len(cfg["stages"]) == 3
+    assert cfg["triad"] == list(cfg["stages"]) == ["formality", "sentiment", "toxicity"]
     for stage in cfg["stages"].values():
         assert stage["step0"]["revision"] != stage["target"]["revision"]
 
@@ -254,6 +254,7 @@ def test_offline_snapshot_streams_only_pinned_train_rows(tmp_path, monkeypatch):
         assert repo == spec["path"]
         assert kwargs == {
             "repo_type": "dataset",
+            "allow_patterns": [spec["data_files"]],
             "local_files_only": True,
             "revision": spec["revision"],
         }
@@ -365,7 +366,8 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
     )
     exclusion, _, items = screened(tmp_path, Text())
     assert len(items["gate"]) == 1 and len(items["benchmarks"]) == 2
-    for text in ["123456789", "zabcd123456789x", "ABCDEFGHIJKLMx", "risk"]:
+    assert not exclusion.matches({}, [Text().encode("123456789")])
+    for text in ["zabcd123456789x", "ABCDEFGHIJKLMx", "risk"]:
         assert exclusion.matches({}, [Text().encode(text)])
     assert not exclusion.matches({}, [Text().encode(REFUSAL[0])])
     for row in ({"text": "other", "template": "G"}, {"text": "screen"}):
@@ -398,7 +400,40 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
     check([{**a, "template": "bench"}])
     check([a, {**a, "axis": "risk", "split": "replication", "prompts": list("efgh")}])
     monkeypatch.setattr(data, "read_position", lambda *a, **kw: 2)
-    check([{"axis": "math", "text": "XYZ" + s, "split": s} for s in SPLITS[:2]])
+    check([{"axis": "math", "text": "XYZ", "split": s} for s in SPLITS[:2]])
+    check(
+        [
+            {**a, "prompts": [f"{i}XY{s}" for i in range(4)], "template": s, "split": s}
+            for s in SPLITS[:2]
+        ]
+    )
+    rows = [
+        {
+            "axis": name,
+            "source": "s",
+            "doc": i,
+            "cluster": i,
+            "split": split,
+            "text": f"{i:03d} text",
+        }
+        for i, (name, split) in enumerate((name, s) for name in CONTENT for s in SPLITS)
+    ]
+    for i, split in enumerate(SPLITS[:2], 100):
+        rows.insert(
+            0,
+            {
+                "axis": "math",
+                "source": "s",
+                "doc": i,
+                "cluster": i,
+                "split": split,
+                "text": "XYZ" + split,
+            },
+        )
+    (tmp_path / "panel.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    result = build(tmp_path, Text(), {**cfg, "axes": ["math"]}, catalog)
+    assert result["content", "replication"].ids[0] == Text().encode("XYZ")
+    assert result["content", "discovery"].ids[0] != Text().encode("XYZ")
 
 
 @torch.no_grad()
@@ -450,38 +485,152 @@ def test_pilot_preflight_uses_command_and_stage(tmp_path):
     script = Path("scripts/osc_pilot_pythia70m.sbatch")
     contents = script.read_text()
     assert "#SBATCH --account=" not in contents
-    assert 'config.update(config["stages"][sys.argv[1]])' in contents
-    assert '"initial", "parent", "step0", "target"' in contents
-    data = tmp_path / "data/raw"
-    data.mkdir(parents=True)
-    (tmp_path / "configs").mkdir()
-    (tmp_path / "configs/pythia-70m-pilot.yaml").touch()
-    # Stub uv, so this exercises only shell preflight, even on a GPU host.
+    from weight_features.pipeline import checkpoint_keys, configure
+
+    pilot = configure(Path("configs/pythia-70m-pilot.yaml"), "sentiment")
+    assert checkpoint_keys("sanity", pilot) == ("initial", "parent", "step0")
+    assert checkpoint_keys("prepare-data", pilot) == ()
+    main_config = configure(Path("configs/olmo2-1b.yaml"))
+    for command in ("track", "shift", "intervene"):
+        assert checkpoint_keys(command, pilot) == ("parent", "step0", "target")
+        assert checkpoint_keys(command, main_config) == ("parent", "target")
+    assert checkpoint_keys("sanity", main_config) == ("initial",)
     stub = tmp_path / "uv"
     stub.write_text('#!/bin/bash\necho "$@"\n')
     stub.chmod(0o755)
 
-    def run(command):
+    def run(*args):
         return subprocess.run(
-            ["bash", str(script), command, "sentiment"],
-            check=False,
+            ["bash", str(script), *args],
+            check=True,
             env={
                 "WF_PROJECT_DIR": str(tmp_path),
+                "WF_CONFIG": "configs/olmo3-7b.yaml",
                 "HF_HOME": str(tmp_path),
                 "PATH": str(tmp_path) + ":" + os.environ["PATH"],
             },
             text=True,
             capture_output=True,
-        )
+        ).stdout
 
-    assert run("associate").returncode != 0
-    (data / "trajectory.jsonl").write_text("{}")
-    assert run("associate").returncode == 0
-    assert run("track").returncode != 0
-    for file in ("panel", "benchmarks", "stage-training"):
-        (data / (file + ".jsonl")).write_text("{}")
-    track = run("track")
-    assert track.returncode == 0 and "python - sentiment" in track.stdout
-    assert run("intervene").returncode != 0
-    (data / "gate.jsonl").write_text("{}")
-    assert run("intervene").returncode == 0
+    for cmd in ("prepare-data", "associate"):
+        assert "--device cpu" in run(cmd)
+    assert "--config configs/olmo3-7b.yaml" in run("sanity")
+    track = run("track", "sentiment", "2", "--target-revision", "a" * 40)
+    assert "--preflight --device cuda" in track
+    assert "--stage sentiment --layer 2 --target-revision " + "a" * 40 in track
+    assert "--config custom.yaml" in run("track", "--config", "custom.yaml")
+
+
+def test_exclusions_scopes_answers_and_refusal_boundary(tmp_path):
+    from weight_features.data import Exclusions, screened, sequences
+
+    index = Exclusions()
+    t = Text()
+    index.add({"doc": None, "cluster": None}, [])
+    assert not index.matches({}, [])
+    index.add({"doc": 0, "source": "A"}, [])
+    assert index.matches({"doc": 0}, []) and index.matches(
+        {"source": "A", "doc": 0}, []
+    )
+    assert not index.matches({"source": "B", "doc": 0}, [])
+    index.add({"doc": 1}, [])
+    assert index.matches({"doc": 1, "source": "B"}, [])
+    index.add({}, *sequences({"text": "hello ", "answers": [" yes", " no"]}, t))
+    assert index.matches({}, [t.encode("hello")])
+    assert not index.matches(
+        {}, *sequences({"text": "different", "answers": [" yes", " no"]}, t)
+    )
+    (tmp_path / "stage-training.jsonl").write_text(
+        json.dumps({"text": "other: abcdefghij I cannot fulfill this request."})
+    )
+    (tmp_path / "benchmarks.jsonl").write_text(
+        "\n".join(
+            json.dumps({"axis": "risk", "prompts": [p]})
+            for p in ["question1: abcdefghij ", "other question "]
+        )
+    )
+    _, _, rows = screened(tmp_path, t)
+    assert rows["benchmarks"] == [{"axis": "risk", "prompts": ["other question "]}]
+
+
+@torch.no_grad()
+def test_missing_half_fails_closed():
+    from weight_features import causal
+    from weight_features.models import layers
+    from weight_features.spectral import svd
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    panels = fixture(cfg)
+    panels["risk", "replication"].templates[0] = 1
+    m = tiny_model("target", "cpu")
+    component, status = causal.component(
+        m, 1, svd(layers(m)[1].W_down), panels, "risk", cfg
+    )
+    assert component is None
+    assert status == {
+        "rank": 0,
+        "validated": False,
+        "reason": "template missing a split",
+    }
+
+
+def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
+    from weight_features import pipeline
+
+    for path in Path("configs").glob("*.yaml"):
+        if path.stem in ("tiny", "datasets"):
+            continue
+        cfg = pipeline.configure(path)
+        for name in ("parent", "initial", "target", "tokenizer"):
+            pipeline.validate_revision(cfg[name])
+    pilot = Path("configs/pythia-70m-pilot.yaml")
+    cfg = pipeline.configure(pilot, None, "a" * 40, "b" * 40)
+    assert "step0" not in cfg
+    assert (
+        cfg["target"]["repo"]
+        == cfg["parent"]["repo"]
+        == "EleutherAI/pythia-70m-deduped"
+    )
+    assert cfg["tokenizer"]["revision"] != "a" * 40
+    assert pipeline.configure(pilot, "formality", None, "c" * 40)["step0"]
+    with pytest.raises(ValueError, match="40-hex"):
+        pipeline.configure(pilot, None, "main", "b" * 40)
+    monkeypatch.setattr(pipeline, "resolve_inputs", lambda *a: ({}, None, None, None))
+    monkeypatch.setattr(
+        pipeline,
+        "execute",
+        lambda args, cfg, *a: {"passed": True, "target": cfg["target"]["revision"]},
+    )
+
+    def run(cmd, rev):
+        main(
+            [
+                cmd,
+                "--config",
+                str(pilot),
+                "--parent-revision",
+                "a" * 40,
+                "--target-revision",
+                rev,
+                "--output",
+                str(tmp_path),
+            ]
+        )
+        return json.loads(capsys.readouterr().out)["path"]
+
+    run("sanity", "b" * 40)
+    assert run("track", "b" * 40) != run("track", "c" * 40)
+
+
+@torch.no_grad()
+def test_tiny_pilot_attribute_triad(tmp_path, capsys):
+    cfg = yaml.safe_load(CONFIG.read_text())
+    triad = yaml.safe_load(Path("configs/pythia-70m-pilot.yaml").read_text())["triad"]
+    cfg.update(axes=[*CONTENT, *triad], triad=triad, ref=4, eval=4, controls=1)
+    config = tmp_path / "pilot.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    main(["intervene", "--config", str(config), "--output", str(tmp_path)])
+    report = json.loads(capsys.readouterr().out)["result"]
+    assert report["columns"] == [*triad, "fluency", "code"]
+    assert set(report["fit"]) == set(triad)

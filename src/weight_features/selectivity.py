@@ -92,11 +92,12 @@ class Axis:
                 a.abs() + b.abs() + c.abs() + d.abs()
             )
             interaction = interaction.masked_fill(interaction.abs() <= tol, 0)
+            rms = interaction.double().square().mean(0).sqrt()
+            interaction = interaction / rms.masked_fill(rms == 0, 1)
             effect = interaction.repeat_interleave(4, dim=0)
             rank = (effect * self.label[:, None]).masked_fill(signed <= 0, 0)
             weights, enough = top_weights(rank, n)
-            # Accumulate signed interaction strength, retaining its magnitude
-            # even when all selected cells have the same contrast sign.
+            # Rank and accumulate in units of the column's interaction RMS.
             return Scores((weights * effect).sum(0) / n, enough, raw, enough.double())
         strata = [self.tokens]
         if self.source is not None:

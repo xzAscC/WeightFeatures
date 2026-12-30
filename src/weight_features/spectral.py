@@ -11,25 +11,34 @@ class Spectrum:
     s: torch.Tensor
     v: torch.Tensor
     gap: float
+    rank: int | None = None
+    v20: torch.Tensor | None = None
 
     @property
     def matrix(self):
         return (self.u * self.s) @ self.v.T
 
 
-def svd(matrix, *, head_dim=None, k=None):
+def svd(matrix, *, head_dim=None, k=None, nested=False):
     d = head_dim or min(matrix.shape)
     k = k or max(2, round(0.1 * d))
     if not 1 <= k <= min(matrix.shape):
         raise ValueError("invalid rank")
     u, s, vh = torch.linalg.svd(matrix.float(), full_matrices=False)
     tol = s[0] * max(matrix.shape) * torch.finfo(s.dtype).eps
-    k = min(k, int((s > tol).sum()))
+    rank = int((s > tol).sum())
+    k = min(k, rank)
+    k20 = min(rank, max(k, round(0.2 * d)))
+    v20 = vh[:k20].T.contiguous() if nested else None
     gap = (s[k - 1] - (s[k] if k < len(s) else 0)) if k else s.new_zeros(())
-    return Spectrum(u[:, :k].clone(), s[:k].clone(), vh[:k].T.contiguous(), gap.item())
+    return Spectrum(
+        u[:, :k].clone(), s[:k].clone(), vh[:k].T.contiguous(), gap.item(), rank, v20
+    )
 
 
 def overlap(a, b):
+    if not len(a.s) or not len(b.s):
+        return (0.0, 0.0)
     return tuple(
         ((x.T @ y).square().sum() / x.shape[1]).item()
         for x, y in ((a.u, b.u), (a.v, b.v))

@@ -107,7 +107,7 @@ def component(model, index, spec, panels, name, cfg, *, save=direct):
         a = statistic(samples[0], name, y)
         b = statistic(samples[1], name, observed[1][0] * spec.s.cpu())
     except ValueError as exc:
-        if str(exc) != "no matched tokens":
+        if str(exc) not in ("no matched tokens", "template missing a split"):
             raise
         return None, {**empty, "reason": str(exc)}
 
@@ -159,16 +159,15 @@ def scorer(rows, tokenizer, names):
     return score
 
 
-def fixture_score(model, *, gate=False):
+def fixture_score(
+    model, *, gate=False, names=("math", "qa", "risk", "fluency", "code")
+):
     device = next(model.parameters()).device
     ids = torch.arange(1, 51, device=device).view(10, 5)
     if gate:
         ids = ids.flip(1)
     logits = model(ids, use_cache=False).logits[:, -1]
-    return {
-        name: logits[:, j].sigmoid().cpu()
-        for j, name in enumerate(("math", "qa", "risk", "fluency", "code"))
-    }
+    return {name: logits[:, j].sigmoid().cpu() for j, name in enumerate(names)}
 
 
 def read_calibration(model, layer, panel, cfg):

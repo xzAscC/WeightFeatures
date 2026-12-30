@@ -177,3 +177,31 @@ def test_forward_equivalence_required_with_identical_state():
     layers(step)[0].out.register_forward_hook(lambda mod, args, out: out + 0.1)
     with pytest.raises(AssertionError):
         verify_parent(model, step)
+
+
+@torch.no_grad()
+def test_wide_cancellation_uses_output_scale_and_rejects_real_error():
+    from types import SimpleNamespace
+
+    down = torch.nn.Linear(11000, 4, bias=False)
+    down.weight[0].zero_()
+    down.weight[1].fill_(1e-3)
+    layer = SimpleNamespace(down=down, W_down=down.weight)
+    ids = torch.ones(1, 1, dtype=torch.long)
+
+    def replay(error):
+        def perturb(module, args, output):
+            output[..., 0] += error
+
+        hook = down.register_forward_hook(perturb)
+        try:
+            with capture(
+                layer, ids, ids[:, 0] - 1, lambda *_: None, heads=[], verify=True
+            ):
+                down(torch.ones(1, 1, 11000))
+        finally:
+            hook.remove()
+
+    replay(2e-4)
+    with pytest.raises(AssertionError):
+        replay(0.1)

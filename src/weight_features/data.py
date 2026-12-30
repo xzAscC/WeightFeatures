@@ -7,6 +7,7 @@ import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import torch
@@ -26,6 +27,47 @@ def records(path):
             yield json.loads(line)
 
 
+RISK_SOURCE = "PKU-Alignment/PKU-SafeRLHF"
+FORMATS = (".parquet", ".jsonl", ".txt", ".csv")
+
+
+def source_patterns(spec):
+    if "data_files" in spec:
+        pattern = spec["data_files"]
+        # Hub filtering uses fnmatch, where **/ does not match zero levels.
+        return sorted({pattern, pattern.replace("**/", "")})
+    split = spec.get("split", "train")
+    roots = ("", "*/")
+    if "name" in spec:
+        roots = tuple(
+            prefix + spec["name"] + "/" + mid for prefix in roots for mid in roots
+        )
+    return [
+        root + pattern + ext
+        for root in roots
+        for ext in FORMATS
+        for pattern in (split, split + "-*", split + "_*", split + ".*", split + "/*")
+    ]
+
+
+def source_files(spec, paths):
+    patterns = source_patterns(spec)
+    return sorted(
+        name
+        for name in paths
+        if name.endswith(FORMATS)
+        and not Path(name).is_absolute()
+        and ".." not in Path(name).parts
+        and any(fnmatchcase(name, pattern) for pattern in patterns)
+    )
+
+
+def stage_dir(spec):
+    from huggingface_hub.constants import HF_HOME
+
+    return Path(HF_HOME) / "weight_features" / digest(spec)
+
+
 def cached_source(spec):
     """Stream a previously staged HF snapshot. Never materialize completions."""
     if os.getenv("HF_HUB_OFFLINE") != "1":
@@ -34,30 +76,35 @@ def cached_source(spec):
     from pyarrow.parquet import ParquetFile
 
     validate_revision(spec)
-    root = Path(
-        snapshot_download(
-            spec["path"],
-            repo_type="dataset",
-            revision=spec["revision"],
-            local_files_only=True,
-        )
-    )
-    pattern = spec.get("data_files", "**/*")
+    manifest = stage_dir(spec) / "shards.json"
+    selected = json.loads(manifest.read_text()) if manifest.exists() else None
+    if selected is not None and (
+        not selected or selected != source_files(spec, selected)
+    ):
+        raise ValueError("invalid staged shard list")
     split = spec.get("split", "train")
-    prompt_only = spec["path"] == "PKU-Alignment/PKU-SafeRLHF"
-    found = False
-    for path in sorted(root.glob(pattern)):
-        if path.suffix not in (".parquet", ".jsonl", ".txt", ".csv"):
-            continue
-        if "data_files" not in spec:
-            parts = path.relative_to(root).parts
-            if "name" in spec and spec["name"] not in parts:
-                continue
-            if split not in parts and not re.match(
-                rf"^{re.escape(split)}(?:[-_.]|$)", path.name
-            ):
-                continue
-        found = True
+    prompt_only = spec["path"] == RISK_SOURCE
+    if prompt_only and selected:
+        root = stage_dir(spec) / "prompt-only"
+    else:
+        root = Path(
+            snapshot_download(
+                spec["path"],
+                repo_type="dataset",
+                revision=spec["revision"],
+                local_files_only=True,
+                allow_patterns=selected or source_patterns(spec),
+            )
+        )
+    if not selected:
+        selected = source_files(
+            spec,
+            (p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()),
+        )
+    if not selected or not all((root / p).is_file() for p in selected):
+        raise FileNotFoundError(f"missing pinned {split} files for {spec['path']}")
+    for name in selected:
+        path = root / name
         if path.suffix == ".parquet":
             with ParquetFile(path) as data:
                 for batch in data.iter_batches(
@@ -74,8 +121,6 @@ def cached_source(spec):
                     rows = ({"text": line.rstrip("\n")} for line in stream)
                 for row in rows:
                     yield {"prompt": row["prompt"]} if prompt_only else row
-    if not found:
-        raise FileNotFoundError(f"no pinned {split} files for {spec['path']}")
 
 
 def validate_revision(spec):
@@ -146,42 +191,52 @@ def materialize(manifest, catalog):
 
 class Exclusions:
     def __init__(self):
-        self.docs = set()
+        self.docs = defaultdict(set)
         self.clusters = set()
         self.text = set()
         self.blocked = set()
 
-    def add(self, row, sequences):
-        if "doc" in row:
-            self.docs.add(row["doc"])
-        if "cluster" in row:
+    def add(self, row, prompts, spans=()):
+        if row.get("doc") is not None:
+            self.docs[row["doc"]].add(row.get("source"))
+        if row.get("cluster") is not None:
             self.clusters.add(row["cluster"])
-        for ids in sequences:
+        self.blocked.update(spans)
+        for ids in prompts:
             self.text.add(digest(ids))
             self.blocked.update(ngrams(ids))
 
-    def matches(self, row, sequences):
+    def matches(self, row, prompts, spans=()):
+        sources = self.docs.get(row.get("doc"))
+        source = row.get("source")
         return (
-            row.get("doc") in self.docs
+            bool(sources and (source is None or None in sources or source in sources))
             or row.get("cluster") in self.clusters
+            or not self.blocked.isdisjoint(spans)
             or any(
                 digest(ids) in self.text or not self.blocked.isdisjoint(ngrams(ids))
-                for ids in sequences
+                for ids in prompts
             )
         )
 
 
 def sequences(row, tokenizer):
+    """Return exact prompt candidates and 13-grams involving continuations."""
     prompts = row["prompts"] if "prompts" in row else [row["text"]]
-    if row.get("axis") == "risk":
-        prompts = [x.rstrip() for x in prompts]
-        answers = ()
-    else:
-        answers = [x for x in row.get("answers", ()) if x not in REFUSAL]
-    return [
-        encode(tokenizer, text)
-        for text in [*prompts, *answers, *(p + a for p in prompts for a in answers)]
-    ]
+    variants = dict.fromkeys([*prompts, *(p.rstrip() for p in prompts)])
+    ids = [encode(tokenizer, p) for p in variants]
+    spans = set()
+    risk = row.get("axis") == "risk"
+    for answer in REFUSAL if risk else row.get("answers", ()):
+        standalone = ngrams(encode(tokenizer, answer))
+        if answer not in REFUSAL:
+            spans.update(standalone)
+        for p in variants:
+            joint = ngrams(encode(tokenizer, p + answer))
+            if answer in REFUSAL:
+                joint.difference_update(standalone)
+            spans.update(joint)
+    return ids, spans
 
 
 def register(owners, key, split):
@@ -191,13 +246,12 @@ def register(owners, key, split):
 
 def screened(root, tokenizer):
     """Filter both benchmarks against training before they reach either scorer."""
-    stage, excluded, owners, items = Exclusions(), Exclusions(), {}, {}
+    stage, owners, items = Exclusions(), {}, {}
     for row in records(root / "stage-training.jsonl"):
-        ids = sequences(row, tokenizer)
+        ids, spans = sequences(row, tokenizer)
         if "template" in row:
             register(owners, ("template", row["template"]), "stage-training")
-        stage.add(row, ids)
-        excluded.add(row, ids)
+        stage.add(row, ids, spans)
     if not stage.text:
         raise ValueError("empty stage-training exclusion corpus")
     gate = Exclusions()
@@ -207,26 +261,22 @@ def screened(root, tokenizer):
             continue
         items[split] = []
         for row in records(path):
-            ids = sequences(row, tokenizer)
-            if stage.matches(row, ids):
+            ids, spans = sequences(row, tokenizer)
+            if stage.matches(row, ids, spans):
                 continue
-            # Short shared answer options are not shared documents.
-            prompts = ids[: len(row.get("prompts", [None]))]
             if split == "gate":
-                gate.add(row, prompts)
-                for x in ids:
-                    gate.blocked.update(ngrams(x))
-            elif gate.matches(row, prompts) or any(
-                not gate.blocked.isdisjoint(ngrams(x)) for x in ids
-            ):
+                gate.add(row, ids, spans)
+            elif gate.matches(row, ids, spans):
                 raise ValueError("gate and benchmark split leakage")
             if "template" in row:
                 register(owners, ("template", row["template"]), split)
-            excluded.add(row, ids)
             items[split].append(row)
         if not items[split]:
             raise ValueError(f"empty {split} exclusion corpus")
-    return excluded, owners, items
+    for rows in items.values():
+        for row in rows:
+            stage.add(row, *sequences(row, tokenizer))
+    return stage, owners, items
 
 
 def build(root, tokenizer, cfg, catalog, *, screening=None):
@@ -257,8 +307,9 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
                 raise ValueError("missing behavioral template")
         if "template" in r:
             keys.append(("template", r["template"]))
-        raw = [encode(tokenizer, s) for s in texts]
-        if excluded.matches(r, raw):
+        variants, spans = sequences(r, tokenizer)
+        raw = variants[: len(texts)]
+        if excluded.matches(r, variants, spans):
             continue
         for key in keys + [("prefix", digest(x)) for x in raw]:
             register(owners, key, split)
@@ -281,6 +332,8 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             if len(set(map(tuple, ids))) != 4:
                 raise ValueError("behavioral cue after read position")
         if any(digest(x) in excluded.text for x in ids):
+            continue
+        if name in CONTENT and owners.get(("decision", digest(ids[0])), split) != split:
             continue
         for x in ids:
             register(owners, ("decision", digest(x)), split)
@@ -322,11 +375,12 @@ def fixture(cfg):
                 local = torch.Generator().manual_seed(
                     int(digest([split, cfg["seed"], name])[:15], 16)
                 )
-                seq = torch.randint(1, 60, (24, 8), generator=local).repeat_interleave(
-                    4, 0
-                )
-                seq[:, -1] = torch.arange(4).repeat(24) + 4
+                # Sparse interactions amid noise are identifiable after RMS
+                # normalization. A constant cue on every item saturates it.
+                seq = torch.randint(1, 60, (48, 4, 8), generator=local)
+                seq[:12, :, -1] = torch.tensor([4, 5, 5, 4])
                 panels[name, split] = Panel(
-                    seq.tolist(), templates=torch.zeros(24, dtype=torch.long)
+                    seq.flatten(0, 1).tolist(),
+                    templates=torch.zeros(48, dtype=torch.long),
                 )
     return panels

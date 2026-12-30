@@ -17,10 +17,7 @@ axes:
 - formality
 - sentiment
 - toxicity
-triad:
-- math
-- qa
-- risk
+triad: [formality, sentiment, toxicity]
 controls: 20
 bootstraps: 2000
 datasets: datasets.yaml

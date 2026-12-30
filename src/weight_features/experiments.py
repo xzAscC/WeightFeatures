@@ -1,13 +1,13 @@
 """Native forward experiments. Only projected coordinates survive a batch."""
 
 from collections import defaultdict
-from functools import partial
 
 import torch
 
 from .capture import capture
 from .data import CONTENT, SPLITS, digest
 from .models import bias, layers
+from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
     Calibration,
     Scores,
@@ -15,7 +15,6 @@ from .selectivity import (
     calibrate,
     eligible_nulls,
     holm,
-    kappa,
     plant,
     pvalues,
     step_zero,
@@ -33,18 +32,18 @@ def run_model(model, ids, mask, attention=False):
     )
 
 
-def project(model, layer, panel, basis, cfg, head=None):
+def project(model, layer, panel, basis, cfg, head=None, *, moments=None):
     projected = torch.empty(len(panel.ids), basis.shape[1], dtype=torch.float32)
     sources = []
-    second = 0.0
     offset = 0
     for ids, pos, mask in panel.batches(cfg["batch"], basis.device):
 
         def consume(kind, p, z, source, ids=ids, pos=pos):
-            nonlocal second, offset
+            nonlocal offset
             if source is not None:
                 sources.append(source.cpu())
-            second = second + z.square().sum(0)
+            if moments is not None:
+                moments(offset, z.float())
             x = z.float() @ basis
             if not torch.isfinite(x).all():
                 raise FloatingPointError("nonfinite projection")
@@ -62,21 +61,20 @@ def project(model, layer, panel, basis, cfg, head=None):
             mlp=head is None,
         ):
             run_model(model, ids, mask, head is not None)
-    return (
-        projected,
-        torch.cat(sources) if sources else None,
-        second / len(panel.ids),
-    )
+    return projected, torch.cat(sources) if sources else None
 
 
-def coordinates(model, layer, panels, matrices, cfg, head):
+def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
     sizes = [m.shape[1] for m in matrices]
     basis = torch.cat(matrices, 1)
-    projected = [project(model, layer, p, basis, cfg, head) for p in panels]
-    halves = [(x.split(sizes, 1), src, second) for x, src, second in projected]
+    projected = [
+        project(model, layer, p, basis, cfg, head, moments=moments if i == 0 else None)
+        for i, p in enumerate(panels)
+    ]
+    halves = [(x.split(sizes, 1), src) for x, src in projected]
     return [
-        tuple((chunks[i], src) for chunks, src, _ in halves) for i in range(len(sizes))
-    ], halves[0][2]
+        tuple((chunks[i], src) for chunks, src in halves) for i in range(len(sizes))
+    ], moments
 
 
 def draw_blocks(model, layer, samples, matrices, cfg, head):
@@ -90,11 +88,11 @@ def draw_blocks(model, layer, samples, matrices, cfg, head):
         )[0]
 
 
-def spectrum(layer, head):
+def spectrum(layer, head, *, nested=False):
     return (
-        svd(layer.W_down)
+        svd(layer.W_down, nested=nested)
         if head is None
-        else svd(layer.ov(head), head_dim=layer.head_dim)
+        else svd(layer.ov(head), head_dim=layer.head_dim, nested=nested)
     )
 
 
@@ -148,6 +146,25 @@ def unpack(pair):
     )
 
 
+def matched_pool(pool, rank):
+    """Take the same Haar prefix in both halves and both sign blocks."""
+    if pool[0][0].value.numel() == 2 * rank:
+        return pool
+
+    def first(x):
+        return x.reshape(2, -1)[:, :rank].contiguous().flatten()
+
+    return [
+        tuple(Scores(first(s.value), first(s.eligible), None, None) for s in pair)
+        for pair in pool
+    ]
+
+
+def energy(sample, name, y):
+    keep = sample.axis(name).keep
+    return (y if keep is None else y[keep]).square().mean(0)
+
+
 def measure(
     model,
     index,
@@ -160,26 +177,48 @@ def measure(
     save=None,
     label="initial",
     plants=False,
+    spectra=None,
+    readout=False,
 ):
     """Project a population once per bounded block of Stiefel draws."""
     layer = layers(model)[index]
-    spec = spectrum(layer, head)
-    weights = [spec]
-    if alternative is not None:
+    weights = spectra or [spectrum(layer, head, nested=readout)]
+    spec = weights[0]
+    k = len(spec.s)
+    if not k:
+        return {
+            name: {
+                "rank": 0,
+                "status": "zero rank",
+                "gain": None,
+                "plant": {"limit": None, "curve": {}},
+            }
+            for name in cfg["axes"]
+        }, {}
+    if alternative is not None and spectra is None:
         weights.append(spectrum(alternative, head))
         a, b = (x.W_down if head is None else x.ov(head) for x in (layer, alternative))
         weights.append(
             svd(a - b, head_dim=layer.head_dim if head is not None else None)
         )
+    width = max(len(s.s) for s in weights)
     report = {}
     gates = {}
     for population, names, samples in groups(cfg, panels):
-        observed, second = coordinates(
-            model, layer, samples, [s.v for s in weights], cfg, head
+        moments = (
+            Discovery(samples[0], names, spec.v, readout=readout)
+            if not sanity
+            else None
+        )
+        observed, _ = coordinates(
+            model, layer, samples, [s.v for s in weights], cfg, head, moments=moments
         )
         if not sanity and head is None:
-            neuron = neuron_basis(layer.W_down, second)
-            observed += coordinates(model, layer, samples, [neuron], cfg, head)[0]
+            neurons = [
+                neuron_basis(layer.W_down, moments.second[name])[:, :k]
+                for name in names
+            ]
+            neuron_draws = coordinates(model, layer, samples, neurons, cfg, head)[0]
         n = cfg["n"]
         pools = defaultdict(list)
         rotated = defaultdict(list)
@@ -200,7 +239,7 @@ def measure(
                 # A block has its own deterministic stream, so resuming skips QR too.
                 rng = torch.Generator(device=spec.v.device).manual_seed(seed + start)
                 matrices = [
-                    stiefel(*spec.v.shape, rng)
+                    stiefel(len(spec.v), width, rng)
                     for _ in range(min(cfg["pool_block"], total - start))
                 ]
                 draws = draw_blocks(model, layer, samples, matrices, cfg, head)
@@ -210,6 +249,7 @@ def measure(
                         name: pack(axis_scores(samples, draw, name, n))
                         for name in names
                     }
+                    draw = [(x[:, :k], src) for x, src in draw]
                     rot = (
                         {}
                         if sanity
@@ -218,28 +258,35 @@ def measure(
                             for name in names
                         }
                     )
-                    energy = None
-                    if not sanity and i >= cfg["ref"] and population == "content":
-                        energy = ledger(
-                            draw[1][0] * spec.s.cpu(),
-                            samples[1].axis(names[0]).tokens,
-                            samples[1].domains,
-                        )
-                    packed.append((scores, rot, energy))
+                    stats = None
+                    if not sanity and i >= cfg["ref"]:
+                        y = draw[1][0] * spec.s.cpu()
+                        stats = {
+                            name: energy(samples[1], name, y).tolist() for name in names
+                        }
+                        if population == "content":
+                            stats["global"] = ledger(
+                                y, samples[1].axis(names[0]).tokens, samples[1].domains
+                            )
+                    packed.append((scores, rot, stats))
                 return packed
 
             key = f"{label}-{index}-{population}-{start}"
-            for scores, rot, energy in save(key, block) if save else block():
+            for scores, rot, stats in save(key, block) if save else block():
                 for name in names:
                     pools[name].append(unpack(scores[name]))
                     if not sanity:
                         rotated[name].append(unpack(rot[name]))
-                if energy:
-                    null_energy.append(energy)
+                if stats:
+                    null_energy.append(stats)
         for name in names:
             ref = cfg["ref"]
-            pool = pools[name]
-            compare = partial(calibrate, reference=pool[:ref], evaluation=pool[ref:])
+            pool = matched_pool(pools[name], k)
+
+            def compare(pair, rank=k, draws=pools[name], ref=ref):
+                matched = matched_pool(draws, rank)
+                return calibrate(pair, matched[:ref], matched[ref:])
+
             primary = axis_scores(samples, observed[0], name, n)
             result = compare(primary)
             gates[name] = result
@@ -253,8 +300,12 @@ def measure(
                 }
             row["discovery"]["p"] = result.p.tolist() if result.decided else None
             row["replication"]["replicated"] = result.replicated.tolist()
-            row["energy"] = (observed[0][1][0] * spec.s.cpu()).square().mean(0).tolist()
+            y = observed[0][1][0] * spec.s.cpu()
+            row["energy"] = energy(samples[1], name, y).tolist()
             if not sanity:
+                row["null_energy"] = (
+                    torch.tensor([r[name] for r in null_energy]).mean(0).tolist()
+                )
                 if rotated[name][0] is not None:
                     row["rotated"] = calibrate(
                         rotation_score(samples, observed[0], name, n),
@@ -263,33 +314,43 @@ def measure(
                     ).summary()
                 if head is None:
                     row["neurons"] = compare(
-                        axis_scores(samples, observed[-1], name, n)
+                        axis_scores(samples, neuron_draws[names.index(name)], name, n)
                     ).summary()
                 if alternative is not None:
-                    row["other_weights"] = compare(
-                        axis_scores(samples, observed[1], name, n)
-                    ).summary()
-                    rank = len(weights[2].s)
-                    row["update"] = (
-                        {
-                            "rank": rank,
-                            **compare(
-                                axis_scores(samples, observed[2], name, n)
-                            ).summary(),
-                        }
-                        if rank
-                        else {"rank": 0, "status": "no update"}
-                    )
-                if null_energy:
-                    obs = ledger(
-                        observed[0][1][0] * spec.s.cpu(),
-                        samples[1].axis(name).tokens,
-                        samples[1].domains,
-                    )
-                    row["ledger"] = {
-                        k: [v, sum(r[k] for r in null_energy) / len(null_energy)]
-                        for k, v in obs.items()
+                    for j, key in enumerate(("other_weights", "update"), 1):
+                        rank = len(weights[j].s)
+                        if rank:
+                            summary = compare(
+                                axis_scores(samples, observed[j], name, n), rank
+                            ).summary()
+                        elif j == 1:
+                            summary = {"status": "zero rank", "gain": None}
+                        else:
+                            summary = {"status": "no update"}
+                        row[key] = {"rank": rank, **summary}
+                if name in CONTENT:
+                    obs = ledger(y, samples[1].axis(name).tokens, samples[1].domains)
+                    row["global_content_ledger"] = {
+                        key: [
+                            v,
+                            sum(r["global"][key] for r in null_energy)
+                            / len(null_energy),
+                        ]
+                        for key, v in obs.items()
                     }
+                if readout:
+                    row["nested_readout"] = nested_readout(
+                        spec,
+                        layer.W_down if head is None else layer.ov(head),
+                        result,
+                        moments.fit[name],
+                        samples[1].axis(name),
+                        lambda basis, sample=samples[1]: project(
+                            model, layer, sample, basis, cfg, head
+                        )[0],
+                        cfg["eval"],
+                        int(digest([seed, name, "readout"])[:15], 16),
+                    )
             if plants:
                 cal = panels[population, "calibration"]
                 row["plant"] = empirical_plant(
@@ -316,18 +377,13 @@ def empirical_plant(
     ref, cutoff, _ = eligible_nulls(refs)
     if not len(ref) or cutoff is None:
         return {"status": "no eligible nulls", "limit": None, "curve": {}}
-    axis = cal.axis(name)
-    contrast = axis.label.float()
-    if axis.tokens is not None:
-        keep = axis.keep
-        contrast = torch.zeros_like(contrast)
-        contrast[keep] = kappa(axis.label[keep], axis.tokens[keep])[0].float()
+    labels = contrast(cal.axis(name))
     signal = torch.zeros(spec.v.shape[0], device=spec.v.device)
     start = 0
     for ids, pos, mask in cal.batches(cfg["batch"], spec.v.device):
 
         def add(kind, p, z, source, start=start, ids=ids):
-            signal.add_(contrast[start : start + len(ids)].to(z) @ z)
+            signal.add_(labels[start : start + len(ids)].to(z) @ z)
 
         with capture(
             layer,
@@ -402,6 +458,13 @@ def sanity(model, panels, cfg, save, head=None):
             }
 
         result = save(f"layer-{index}", check)
+        if not result:
+            return {
+                "passed": False,
+                "reason": "zero rank",
+                "layer": index,
+                "head": head,
+            }
         for name, r in result.items():
             if name in CONTENT:
                 for split in SPLITS[:2]:
@@ -448,8 +511,21 @@ def sanity(model, panels, cfg, save, head=None):
     }
 
 
+def shapley(cross):
+    (g00, g01), (g10, g11) = cross
+    if None in (g00, g01, g10, g11):
+        return None, None
+    return 0.5 * ((g11 - g01) + (g10 - g00)), 0.5 * ((g11 - g10) + (g01 - g00))
+
+
 def track(parent, current, index, panels, cfg, head, save=None):
     old, new = layers(parent)[index], layers(current)[index]
+    prev, curr = spectrum(old, head), spectrum(new, head, nested=True)
+    delta = (
+        svd(new.W_down - old.W_down)
+        if head is None
+        else svd(new.ov(head) - old.ov(head), head_dim=new.head_dim)
+    )
     a, _ = measure(
         parent,
         index,
@@ -459,6 +535,7 @@ def track(parent, current, index, panels, cfg, head, save=None):
         head=head,
         save=save,
         label="parent",
+        spectra=[prev, curr, delta],
     )
     b, _ = measure(
         current,
@@ -470,22 +547,30 @@ def track(parent, current, index, panels, cfg, head, save=None):
         save=save,
         label="current",
         plants=True,
+        spectra=[curr, prev, delta],
+        readout=True,
     )
     for name, row in b.items():
         if index == 0 and head is None and new.parallel and name in CONTENT:
-            for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2]):
+            for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2] if s in r):
                 if (
                     max(map(abs, result["contextual"])) > 1e-6
                     or max(result["coverage"]) < 0.5
                 ):
                     raise ValueError("parallel layer-zero check failed")
         row["cross"] = [
-            [a[name]["gain"], row["other_weights"]["gain"]],
-            [a[name]["other_weights"]["gain"], row["gain"]],
+            [a[name]["gain"], row.get("other_weights", {}).get("gain")],
+            [a[name].get("other_weights", {}).get("gain"), row["gain"]],
         ]
-        gains = (row["gain"], row["other_weights"]["gain"])
-        row["learned"] = None if None in gains else gains[0] - gains[1]
-    return {"axes": b, "overlap": overlap(spectrum(old, head), spectrum(new, head))}
+        row["shapley_weights"], row["shapley_input"] = shapley(row["cross"])
+        row["detection_resolved"] = row["plant"]["limit"] is not None
+        gains = (row["gain"], row["cross"][0][1])
+        row["learned"] = (
+            gains[0] - gains[1]
+            if row["detection_resolved"] and None not in gains
+            else None
+        )
+    return {"axes": b, "overlap": overlap(prev, curr)}
 
 
 def replay(model, layer, ids, pos, mask, kind, h=None):

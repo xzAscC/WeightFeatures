@@ -18,7 +18,7 @@ from . import experiments
 from .causal import fixture_score, intervene, scorer
 from .data import build, digest, fixture, records, screened, validate_revision
 from .evaluation import associate
-from .models import layers, load_checkpoint, snapshot, verify_parent
+from .models import layers, load_checkpoint, snapshot, verify_parent, weight_files
 
 COMMANDS = ("sanity", "prepare-data", "track", "shift", "associate", "intervene")
 
@@ -97,6 +97,51 @@ def validate_fixture(cfg):
         raise ValueError("fixture must be boolean and incompatible with checkpoints")
 
 
+def configure(path, stage=None, parent_revision=None, target_revision=None):
+    cfg = yaml.safe_load(path.read_text())
+    validate_fixture(cfg)
+    pair = parent_revision is not None or target_revision is not None
+    if pair and cfg.get("fixture"):
+        raise ValueError("revision overrides require real checkpoints")
+    if "parent" in cfg:
+        cfg.setdefault("tokenizer", cfg["parent"].copy())
+    if stage or ("stages" in cfg and not pair):
+        cfg.update(cfg["stages"][stage or cfg["default_stage"]])
+    elif "stages" in cfg:
+        # An unqualified pair on the pilot follows the base pretraining repo.
+        if not target_revision:
+            raise ValueError("pretraining pairs require --target-revision")
+        cfg["target"] = cfg["parent"].copy()
+    for key, rev in (("parent", parent_revision), ("target", target_revision)):
+        if rev is not None:
+            validate_revision({"revision": rev})
+            cfg[key] = {**cfg[key], "revision": rev}
+    validate_fixture(cfg)
+    return cfg
+
+
+def checkpoint_keys(command, cfg):
+    if command in ("prepare-data", "associate"):
+        return ()
+    if command == "sanity":
+        return ("initial", "parent", "step0") if "step0" in cfg else ("initial",)
+    return ("parent", "step0", "target") if "step0" in cfg else ("parent", "target")
+
+
+def preflight(args, cfg):
+    if cfg.get("fixture"):
+        return
+    keys = checkpoint_keys(args.command, cfg)
+    if keys and args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("GPU unavailable")
+    for key in keys:
+        spec = cfg[key]
+        root = snapshot(**spec)
+        for path in [root / "config.json", *weight_files(root, spec["repo"])]:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+
+
 def checkpoints(cfg, device):
     validate_fixture(cfg)
 
@@ -153,7 +198,9 @@ def resolve_inputs(args, cfg):
             names.append("gate")
         inputs = {name: file_hash(args.data / (name + ".jsonl")) for name in names}
         tokenizer = AutoTokenizer.from_pretrained(
-            snapshot(**cfg["parent"]), local_files_only=True, trust_remote_code=False
+            snapshot(**cfg["tokenizer"], tokenizer=True),
+            local_files_only=True,
+            trust_remote_code=False,
         )
         screening = screened(args.data, tokenizer)
         panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
@@ -188,13 +235,23 @@ def execute(args, cfg, out, key, resolved):
         )
         for layer in layers(initial):
             layer.canonicalize(raw=cfg["raw"])
-        return experiments.sanity(initial, panels, cfg, save, head=args.head)
+        report = experiments.sanity(initial, panels, cfg, save, head=args.head)
+        if cfg.get("initial_step", 0) != 0:
+            report.update(
+                passed=False,
+                reason="step zero unavailable",
+                initial_step=cfg["initial_step"],
+            )
+        return report
     parent, current = checkpoints(cfg, device)
     index = cfg["layer"]
     if cmd == "track":
-        return experiments.track(
+        result = experiments.track(
             parent, current, index, panels, cfg, args.head, save=save
         )
+        if not cfg.get("fixture"):
+            result["checkpoints"] = {key: cfg[key] for key in ("parent", "target")}
+        return result
     if cmd == "shift":
         return experiments.shift(
             parent, current, index, panels["content", "replication"], cfg, args.kind
@@ -202,8 +259,8 @@ def execute(args, cfg, out, key, resolved):
     if cmd == "intervene":
         names = [*cfg["triad"], "fluency", "code"]
         if cfg.get("fixture"):
-            score = fixture_score
-            gate_score = partial(fixture_score, gate=True)
+            score = partial(fixture_score, names=names)
+            gate_score = partial(score, gate=True)
         else:
             score = scorer(items["benchmarks"], tokenizer, names)
             gate_score = scorer(items["gate"], tokenizer, names)
@@ -229,6 +286,13 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--stage")
+    parser.add_argument("--parent-revision")
+    parser.add_argument("--target-revision")
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="check staged weights before resolving inputs",
+    )
     parser.add_argument("--layer", type=int)
     parser.add_argument(
         "--head", type=int, help="measure a specific OV head instead of the MLP"
@@ -243,12 +307,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
-    cfg = yaml.safe_load(args.config.read_text())
-    validate_fixture(cfg)
-    if args.stage or "stages" in cfg:
-        stage = args.stage or cfg["default_stage"]
-        cfg.update(cfg["stages"][stage])
-    validate_fixture(cfg)
+    cfg = configure(args.config, args.stage, args.parent_revision, args.target_revision)
+    if args.preflight:
+        preflight(args, cfg)
     if args.layer is not None:
         cfg["layer"] = args.layer
     cfg["raw"] = args.raw
@@ -272,14 +333,21 @@ def main(argv=None):
         code = {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")}
         code["uv.lock"] = file_hash(Path(__file__).resolve().parents[2] / "uv.lock")
 
-        def fingerprint(kind, mode):
-            return digest([cfg, inputs, code, args.head, kind, mode, args.device])
+        def fingerprint(kind, mode, *, sanity=False):
+            config = cfg.copy()
+            if sanity:
+                # Reuse the initial calibration across pairs only when its
+                # tokenizer, stage identity check and all inputs are identical.
+                config.pop("target", None)
+                if "step0" not in cfg:
+                    config.pop("parent", None)
+            return digest([config, inputs, code, args.head, kind, mode, args.device])
 
-        key = fingerprint(args.kind, args.mode)
+        key = fingerprint(args.kind, args.mode, sanity=args.command == "sanity")
         folder = args.output / key
         path = folder / (args.command + ".json")
         if args.command in ("track", "shift", "intervene") and not cfg.get("fixture"):
-            gate_key = fingerprint("mlp", "ablate")
+            gate_key = fingerprint("mlp", "ablate", sanity=True)
             gate_path = args.output / gate_key / "sanity.json"
             if (
                 not gate_path.exists()

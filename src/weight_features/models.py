@@ -30,9 +30,27 @@ BAD_STEPS = {
     "EleutherAI/pythia-12b": {50000, 58000},
 }
 LOSS_OUTLIERS = {35000, 36000, 44000, 49000, 51000, 59000}
+TOKENIZER_FILES = [
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer.model",
+    "vocab.json",
+    "merges.txt",
+]
+WEIGHT_FILES = [
+    "config.json",
+    "model.safetensors",
+    "model-*-of-*.safetensors",
+    "model.safetensors.index.json",
+]
 
 
-def snapshot(repo, revision, step=None, *, weights_only=False, cache=None):
+def snapshot(
+    repo, revision, step=None, *, weights_only=False, cache=None, tokenizer=False
+):
     """Offline by construction. Never silently accept a moving ref."""
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("require an immutable revision")
@@ -44,7 +62,11 @@ def snapshot(repo, revision, step=None, *, weights_only=False, cache=None):
 
     return Path(
         snapshot_download(
-            repo, revision=revision, local_files_only=True, cache_dir=cache
+            repo,
+            revision=revision,
+            local_files_only=True,
+            cache_dir=cache,
+            allow_patterns=TOKENIZER_FILES if tokenizer else WEIGHT_FILES,
         )
     )
 

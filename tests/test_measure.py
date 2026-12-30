@@ -236,7 +236,12 @@ def test_interaction_excludes_main_effects_and_check_raw_sign(monkeypatch):
         [[9.0, -1.0, 4.0], [4.0, -5.0, 1.0], [5.0, -5.0, 1.0], [0.0, -1.0, 4.0]]
     ).repeat(3, 1)
     scores = axis.score(x, 4)
-    assert scores.value[:3].tolist() == pytest.approx([0.0, 0.0, 1.5])
+    assert scores.value[:3].tolist() == pytest.approx([0.0, 0.0, 1.0])
+    torch.testing.assert_close(axis.score(5.0 * x, 4).value, scores.value)
+    random = torch.randn(12, 5)
+    torch.testing.assert_close(
+        axis.score(5.0 * random, 4).value, axis.score(random, 4).value
+    )
     assert not scores.eligible[:2].any()
     assert scores.raw[0] == pytest.approx(0.75)
     assert scores.value[3] == 0
@@ -333,6 +338,7 @@ def test_step_zero_holm_is_local_and_plant_preserves_existing_signal():
 def test_zero_and_numerically_rank_deficient_svd():
     spec = svd(torch.zeros(12, 24))
     assert spec.v.shape == (24, 0) and not spec.matrix.any()
+    assert overlap(spec, spec) == (0.0, 0.0)
     low = svd(torch.diag(torch.tensor([1.0, 1e-10, 0.0])))
     assert len(low.s) == 1 and low.s.item() == 1.0
 
@@ -394,3 +400,149 @@ def test_replay_detects_native_output_change_and_bias_is_write():
                 experiments.shift(old, new, 0, p, cfg, kind)
         finally:
             handle.remove()
+
+
+def test_haar_readout_is_a_refit_with_the_requested_rank():
+    from weight_features.readout import (
+        contrast,
+        haar_directions,
+        heldout,
+        nested_readout,
+    )
+    from weight_features.selectivity import Calibration
+
+    rng = torch.Generator().manual_seed(12)
+    u = torch.eye(20)[:, 0]
+    for k in (1, 4, 10, 20):
+        directions = haar_directions(u, k, 4000, rng)
+        torch.testing.assert_close(directions.norm(dim=0), torch.ones(4000))
+        assert directions[0].square().mean() == pytest.approx(k / 20, abs=0.01)
+    train, test = torch.randn(2, 64, 32, generator=rng)
+    axis = Axis.paired(16)
+    label = contrast(axis)
+    weight = torch.randn(20, 32, generator=rng)
+    spec = svd(weight, nested=True)
+    cal = Calibration(
+        torch.tensor([1.0, 0.0, 0.0]), torch.zeros(10, 3), None, None, None
+    )
+
+    def score(x):
+        return nested_readout(
+            spec, weight, cal, train.T @ label, axis, lambda v: x @ v, 100, 21
+        )
+
+    report = score(test)
+    assert report["stable_rank"] == pytest.approx(
+        float(weight.square().sum() / spec.s[0].square())
+    )
+    for name, basis in [
+        ("level2_subspace_10pct", spec.v),
+        ("level3_subspace_20pct", spec.v20),
+        ("level3_full_write", weight.T),
+        ("level4_full_input", torch.eye(32)),
+    ]:
+        fitted = (train @ basis).T @ label
+        truth = heldout(axis, ((test @ basis) @ fitted)[:, None])
+        assert report[name]["raw"] == pytest.approx(truth.item(), abs=1e-6)
+        assert score(-test)[name]["raw"] == pytest.approx(-truth.item(), abs=1e-6)
+        if name != "level4_full_input":
+            assert report[name]["gain"] == pytest.approx(
+                report[name]["raw"] - report[name]["null_mean"]
+            )
+    spec.v = spec.v @ stiefel(2, 2, rng)
+    spec.v20 = spec.v20 @ stiefel(4, 4, rng)
+    for name in ("level2_subspace_10pct", "level3_subspace_20pct"):
+        assert score(test)[name]["raw"] == pytest.approx(report[name]["raw"], abs=1e-6)
+
+
+def test_shapley_null_pool_signs_and_missing_values():
+    from weight_features.experiments import matched_pool, shapley
+    from weight_features.selectivity import Scores
+
+    v = torch.arange(8)
+    pair = (Scores(v, v.bool(), None, None),) * 2
+    for sample in matched_pool([pair], 2)[0]:
+        assert sample.value.tolist() == [0, 1, 4, 5]
+        assert sample.eligible.tolist() == [False, True, True, True]
+    for cross in ([[1, 3], [1, 3]], [[-3, 2], [11, 7]]):
+        w, z = shapley(cross)
+        assert w + z == cross[1][1] - cross[0][0]
+    assert shapley([[1, 3], [1, 3]]) == (0.0, 2.0)
+    assert shapley([[None, 2], [0, 2]]) == (None, None)
+
+
+@torch.no_grad()
+def test_zero_rank_and_rank_matched_track(monkeypatch):
+    import copy
+
+    from weight_features import experiments as exp
+    from weight_features.data import fixture
+    from weight_features.pipeline import tiny_model
+
+    cfg = {
+        "axes": ["if"],
+        "seed": 3,
+        "n": 8,
+        "batch": 128,
+        "ref": 5,
+        "eval": 5,
+        "pool_block": 3,
+    }
+    panels = fixture(cfg)
+    m = tiny_model("parent", "cpu")
+    other = copy.deepcopy(m)
+    layers(other)[1].down.weight[:, 0].add_(0.01)
+    ranks = []
+
+    def check(pair, reference, evaluation):
+        size = len(pair[0].value)
+        ranks.append(size)
+        assert all(len(s.value) == size for p in reference + evaluation for s in p)
+        return calibrate(pair, reference, evaluation)
+
+    monkeypatch.setattr(exp, "calibrate", check)
+    row = exp.track(m, other, 1, panels, cfg, None)["axes"]["if"]
+    assert 2 in ranks and 6 in ranks and row["update"]["rank"] == 1
+    assert row["shapley_weights"] + row["shapley_input"] == pytest.approx(
+        row["cross"][1][1] - row["cross"][0][0]
+    )
+    layers(other)[1].down.weight.zero_()
+    row = exp.track(m, other, 1, panels, cfg, None)["axes"]["if"]
+    assert row["status"] == "zero rank" and row["learned"] is None
+    assert row["shapley_weights"] is None
+
+
+@torch.no_grad()
+def test_masked_energies_neurons_and_detection(monkeypatch):
+    from weight_features import experiments as exp
+    from weight_features.data import fixture
+    from weight_features.pipeline import tiny_model
+
+    cfg = {
+        "axes": ["math"],
+        "seed": 5,
+        "n": 8,
+        "batch": 64,
+        "ref": 8,
+        "eval": 4,
+        "pool_block": 4,
+    }
+    panels = fixture(cfg)
+    model = tiny_model("target", "cpu")
+    monkeypatch.setattr(
+        exp, "empirical_plant", lambda *args: {"limit": None, "curve": {}}
+    )
+
+    def measure():
+        return exp.track(model, model, 1, panels, cfg, None)["axes"]["math"]
+
+    before = measure()
+    assert before["shapley_weights"] == 0 and before["shapley_input"] == 0
+    assert before["learned"] is None and not before["detection_resolved"]
+    for s in ("discovery", "replication"):
+        panel = panels["content", s]
+        for i in torch.where(panel.domains == 1)[0]:
+            panel.ids[i][-1] = 4
+    after = measure()
+    assert before.pop("global_content_ledger") != after.pop("global_content_ledger")
+    assert before == after

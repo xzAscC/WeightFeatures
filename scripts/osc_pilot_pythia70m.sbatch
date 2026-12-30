@@ -5,44 +5,35 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --gpus-per-node=1
 #SBATCH --output=wf-pilot-%j.log
 
 set -euo pipefail
-# Supply the allocation via sbatch --account or SBATCH_ACCOUNT.
+# Supply --account and, for model commands, --gpus-per-node=1 at submission.
 : "${WF_PROJECT_DIR:?set project directory}"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1
 export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
 cd "$WF_PROJECT_DIR"
-config=configs/pythia-70m-pilot.yaml
-test -r "$config"
 command -v uv
 cmd=${1:-sanity}
-stage=${2:-formality}
-if [[ $cmd == associate ]]; then
-    test -s data/raw/trajectory.jsonl
-else
+if (( $# )); then shift; fi
+args=(--config "${WF_CONFIG:-configs/pythia-70m-pilot.yaml}" --data "${WF_DATA:-data/raw}")
+if (( $# )) && [[ $1 != --* ]]; then
+    if [[ $1 != - ]]; then args+=(--stage "$1"); fi
+    shift
+fi
+if (( $# )) && [[ $1 != --* ]]; then
+    args+=(--layer "$1")
+    shift
+fi
+case "$cmd" in
+    prepare-data|associate) device=cpu ;;
+    *) device=cuda ;;
+esac
+if [[ $cmd != associate ]]; then
     : "${HF_HOME:?set staged HF cache}"
     export HF_HOME
     test -d "$HF_HOME"
-    for name in panel benchmarks stage-training; do
-        test -s "data/raw/$name.jsonl"
-    done
-    if [[ $cmd == intervene ]]; then test -s data/raw/gate.jsonl; fi
-    uv run --frozen --no-sync python - "$stage" <<'PY'
-import sys
-import torch
-import yaml
-from weight_features.models import snapshot, weight_files
-assert torch.cuda.is_available(), "GPU unavailable"
-with open("configs/pythia-70m-pilot.yaml") as file:
-    config = yaml.safe_load(file)
-config.update(config["stages"][sys.argv[1]])
-for key in ("initial", "parent", "step0", "target"):
-    spec = config[key]
-    root = snapshot(**spec)
-    assert all(p.is_file() for p in weight_files(root, spec["repo"]))
-PY
 fi
+# The CLI preflights the resolved command, stage and revision overrides.
 exec uv run --frozen --no-sync python scripts/run_pipeline.py "$cmd" \
-    --config "$config" --device cuda --stage "$stage" --layer "${3:-1}"
+    --preflight --device "$device" "${args[@]}" "$@"

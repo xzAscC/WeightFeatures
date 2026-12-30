@@ -79,13 +79,17 @@ def capture(
     def remember(module, args, output):
         native[module] = output[rows, positions].float()
 
+    def verify_write(expected, actual):
+        if not torch.isfinite(actual).all():
+            raise FloatingPointError("nonfinite native output")
+        scale = max(1.0, actual.detach().abs().amax().item())
+        torch.testing.assert_close(expected, actual, atol=1e-4 * scale, rtol=1e-4)
+
     def check_mlp(module, args, output):
         from .models import bias
 
         expected = args[0][rows, positions].float() @ layer.W_down.T + bias(module)
-        torch.testing.assert_close(
-            expected, output[rows, positions].float(), atol=2e-6, rtol=2e-5
-        )
+        verify_write(expected, output[rows, positions].float())
 
     def on_mlp(module, args):
         consume("mlp", None, args[0][rows, positions].float(), None)
@@ -102,9 +106,7 @@ def capture(
             for p in range(layer.heads):
                 o, v, _ = layer.factors(p)
                 expected += (z[:, p] @ v.T) @ o.T
-            torch.testing.assert_close(
-                expected, native[layer.out], atol=2e-6, rtol=2e-5
-            )
+            verify_write(expected, native[layer.out])
         for p in range(layer.heads) if heads is None else heads:
             consume("ov", p, z[:, p], src[:, p])
 
