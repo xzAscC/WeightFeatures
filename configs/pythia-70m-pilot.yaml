@@ -1,0 +1,64 @@
+seed: 7
+n: 50
+ref: 200
+eval: 200
+pool_block: 50
+layer: 1
+batch: 32
+axes:
+- math
+- code
+- qa
+- prose
+- if
+- faithfulness
+- sycophancy
+- risk
+- formality
+- sentiment
+- toxicity
+triad: [formality, sentiment, toxicity]
+controls: 20
+bootstraps: 2000
+datasets: datasets.yaml
+initial:
+  repo: EleutherAI/pythia-70m-deduped
+  revision: c913ae980de9355947d0bf73f9f10d580eb79301
+parent:
+  repo: EleutherAI/pythia-70m-deduped
+  revision: e93a9faa9c77e5d09219f6c868bfc7a1bd65593c
+default_stage: formality
+stages:
+  formality:
+    step0:
+      repo: timaeus/rl-lm-pythia70m-formality-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: 1d18230b9c8dc3fc78a0cb163f8e6773007ce724
+    target:
+      repo: timaeus/rl-lm-pythia70m-formality-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: 158cf517ccc0fb32b53f4d7c47daab089de03f2d
+    classifier:
+      repo: s-nlp/roberta-base-formality-ranker
+      revision: db9388f420a835ad49c45840adc9850a52240627
+      negative_reward: false
+  sentiment:
+    step0:
+      repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: 8af81f344a3298f8a6040c14d9024926dc831d62
+    target:
+      repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: 16cd01c572cef9d53bcd813f59a4d1baf33005de
+    classifier:
+      repo: lvwerra/distilbert-imdb
+      revision: 0fc02cd68445b599a9cb2da2368050e7fb31d29a
+      negative_reward: false
+  toxicity:
+    step0:
+      repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: d68dc3e9d98342abe3dcc1572d10b71b07fed67f
+    target:
+      repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+      revision: b8774921d31c4d34ff9841b612d6604f25cd2ff6
+    classifier:
+      repo: s-nlp/roberta_toxicity_classifier
+      revision: 048c25bb1e199b98802784f96325f4840f22145d
+      negative_reward: true

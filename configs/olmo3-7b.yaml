@@ -1,0 +1,32 @@
+seed: 7
+n: 50
+ref: 200
+eval: 200
+pool_block: 2
+layer: 1
+batch: 2
+axes:
+- math
+- code
+- qa
+- prose
+- if
+- faithfulness
+- sycophancy
+- risk
+triad:
+- math
+- qa
+- risk
+controls: 5
+bootstraps: 2000
+datasets: datasets.yaml
+initial:
+  repo: allenai/Olmo-3-1025-7B
+  revision: f129a5d178fd784d802a521d6f388c6df6988fd6
+parent:
+  repo: allenai/Olmo-3-1025-7B
+  revision: f129a5d178fd784d802a521d6f388c6df6988fd6
+target:
+  repo: allenai/Olmo-3-1025-7B
+  revision: a81bae42db3975be1671e27b9c9a56da1a9f980f

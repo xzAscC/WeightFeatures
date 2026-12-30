@@ -1,0 +1,34 @@
+seed: 7
+n: 50
+ref: 200
+eval: 200
+pool_block: 4
+layer: 1
+batch: 4
+axes:
+- math
+- code
+- qa
+- prose
+- if
+- faithfulness
+- sycophancy
+- risk
+triad:
+- math
+- qa
+- risk
+controls: 5
+bootstraps: 2000
+datasets: datasets.yaml
+# The first public pretraining checkpoint cannot certify step zero.
+initial_step: 40000
+initial:
+  repo: HuggingFaceTB/SmolLM3-3B-checkpoints
+  revision: 524d818535ee98e56a4f0d621c84dd5c8fb8d3d4
+parent:
+  repo: HuggingFaceTB/SmolLM3-3B-Base
+  revision: d78a42f79198603e614095753484a04c10c2b940
+target:
+  repo: HuggingFaceTB/SmolLM3-3B
+  revision: fcdab600285a1a9288ed2b08a38e2499bb9cca79

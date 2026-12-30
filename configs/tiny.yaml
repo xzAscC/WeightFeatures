@@ -1,0 +1,12 @@
+fixture: true
+seed: 7
+n: 24
+ref: 40
+eval: 200
+batch: 64
+pool_block: 64
+layer: 1
+axes: [math, code, qa, prose, if, faithfulness, sycophancy, risk]
+triad: [math, qa, risk]
+controls: 5
+bootstraps: 100
