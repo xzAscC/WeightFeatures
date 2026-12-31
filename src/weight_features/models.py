@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import re
 import tempfile
@@ -127,12 +128,55 @@ def weight_files(root, repo):
     return [root / "model.safetensors"]
 
 
+_HASHED = {}
+
+
+def content_hash(path):
+    """SHA-256 of a file, computed once per process while the file is unchanged."""
+    stat = path.stat()
+    key = str(path), stat.st_size, stat.st_mtime_ns
+    if key not in _HASHED:
+        with open(path, "rb") as stream:
+            _HASHED[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return _HASHED[key]
+
+
+def intact_files(root, repo):
+    """weight_files(), after a check of converted ones against their record.
+
+    The Hub vouches for published files. A converted file has only the hash that
+    was recorded when it was compared with its pickled source. Any later change
+    would mix two sets of weights under one revision.
+    """
+    files = weight_files(root, repo)
+    path = root / "conversion.json"
+    if not path.is_file():
+        return files
+    try:
+        rows = json.loads(path.read_text()).values()
+        recorded = {
+            row["file"]: (row["file_bytes"], row["file_sha256"]) for row in rows
+        }
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid conversion record for {repo}") from exc
+    shards = {p.name: p for p in files if p.suffix == ".safetensors"}
+    if set(recorded) != set(shards):
+        raise ValueError(f"conversion record of {repo} names other shards")
+    for name, (size, sha) in recorded.items():
+        if shards[name].stat().st_size != size or content_hash(shards[name]) != sha:
+            raise ValueError(
+                f"converted shard {name} of {repo} differs from its record. "
+                "Stage this revision again."
+            )
+    return files
+
+
 def tensors(root, repo):
     """Map each published tensor name to its local safetensors file."""
     from safetensors import safe_open
 
     owners = {}
-    for path in weight_files(root, repo):
+    for path in intact_files(root, repo):
         if path.suffix == ".safetensors":
             with safe_open(path, framework="pt") as stored:
                 owners.update(dict.fromkeys(stored.keys(), path))
@@ -237,7 +281,7 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     if spec.get("weights_only"):
         raise ValueError("a weights-only checkpoint cannot run a forward pass")
     root = snapshot(**spec, cache=cache)
-    files = weight_files(root, spec["repo"])
+    files = intact_files(root, spec["repo"])
     with tempfile.TemporaryDirectory() as tmp:
         for f in [root / "config.json", *files]:
             (Path(tmp) / f.name).symlink_to(f.resolve(strict=True))

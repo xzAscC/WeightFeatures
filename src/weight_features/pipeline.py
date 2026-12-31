@@ -15,11 +15,11 @@ import torch
 import yaml
 
 from . import experiments
-from .causal import fixture_score, intervene, scorer
+from .causal import evaluation_tier, fixture_score, intervene, scorer
 from .data import (
-    ATTRIBUTES,
     GUARDS,
     build,
+    concept_panel,
     digest,
     fixture,
     records,
@@ -33,6 +33,7 @@ from .models import (
     check_layers,
     check_pair,
     classifier_files,
+    intact_files,
     layers,
     load_checkpoint,
     load_classifier,
@@ -360,9 +361,14 @@ def configure(
                 raise ValueError(f"{key} step {step} is recorded as step {known}")
             spec["step"] = step
         cfg[key] = spec
+    # Two overrides can name one new revision, which has only one step.
+    pinned_steps(cfg)
     validate_fixture(cfg)
     validate_classifiers(cfg)
-    initial_step(cfg)
+    step = initial_step(cfg)
+    if cfg.get("initial_step") is not None and "initial" in cfg:
+        # The loader reads the step of a checkpoint next to its revision.
+        cfg["initial"] = {**cfg["initial"], "step": step}
     coverage = stage_training(cfg)["coverage"]
     if follows_parent:
         # The staged GRPO prompts say nothing about a pretraining pair.
@@ -405,6 +411,17 @@ def checkpoint_keys(command, cfg):
     return ("parent", "step0", "target") if "step0" in cfg else ("parent", "target")
 
 
+def accessed_specs(command, cfg):
+    """Every checkpoint whose files a command reads.
+
+    The calibration gate of a pair is identified by the weights of the initial
+    checkpoint, which therefore have to be present as well.
+    """
+    if command in ("prepare-data", "associate"):
+        return {}
+    return {**checkpoint_specs("sanity", cfg), **checkpoint_specs(command, cfg)}
+
+
 def reject_weights_only(command, cfg):
     """Loss outliers may be compared as weights but never run on inputs."""
     if cfg.get("fixture"):
@@ -417,20 +434,21 @@ def reject_weights_only(command, cfg):
 def preflight(args, cfg):
     if cfg.get("fixture"):
         return
-    specs = checkpoint_specs(args.command, cfg)
+    specs = accessed_specs(args.command, cfg)
+    loaded = checkpoint_specs(args.command, cfg)
     cuda = args.device.startswith("cuda")
     if specs and cuda and not torch.cuda.is_available():
         raise RuntimeError("GPU unavailable")
-    for spec in specs.values():
+    for name, spec in specs.items():
         root = snapshot(**spec)
         for path in [root / "config.json", *weight_files(root, spec["repo"])]:
             if not path.is_file():
                 raise FileNotFoundError(path)
-        if cuda:
+        if cuda and name in loaded:
             # Fail before minutes of loading if the weights cannot fit.
             size = parameter_count(root, spec["repo"])
             balanced(size, args.device)
-            if args.command == "shift" or (
+            if (
                 args.command == "intervene"
                 and args.layers is None
                 and "shared_targets" not in cfg
@@ -442,15 +460,16 @@ def preflight(args, cfg):
 
 
 def weight_identity(spec):
-    """Name the weight files that a command reads. Never hash the full weights.
+    """Name the weight files that a command reads.
 
-    Published files are immutable at a revision. Converted ones are not, so their
-    recorded hashes enter as well.
+    Published files are immutable at a revision and only their sizes enter.
+    Converted ones are not, so they must match the hashes of their record, which
+    enters as well.
     """
     root = snapshot(**spec)
     record = root / "conversion.json"
     return {
-        "files": {p.name: p.stat().st_size for p in weight_files(root, spec["repo"])},
+        "files": {p.name: p.stat().st_size for p in intact_files(root, spec["repo"])},
         "conversion": file_hash(record) if record.is_file() else None,
     }
 
@@ -472,6 +491,16 @@ def checkpoints(cfg, device):
         old.canonicalize(raw=cfg["raw"])
         new.canonicalize(old, raw=cfg["raw"])
     return parent, current
+
+
+def parent_verification(cfg):
+    """How the parent of a pair is known to be the start of its stage.
+
+    checkpoints() compares the parent with a published step zero where the stage
+    has one. Otherwise the parent rests on the model card.
+    """
+    checked = "step0" in cfg or cfg.get("fixture")
+    return "verified_step0" if checked else "documented_only"
 
 
 def released_sqnr(parent, target, index):
@@ -545,11 +574,10 @@ def pair_endpoints(cfg, device):
     code affects math as math affects code.
     """
     parent, current = checkpoints(cfg, device)
-    checked = "step0" in cfg or cfg.get("fixture")
     endpoint = Endpoint(
         cfg.get("target", "fixture"),
         lambda: current,
-        verification="verified_step0" if checked else "documented_only",
+        verification=parent_verification(cfg),
         noise=lambda index: precision(cfg, parent, current, index)["sqnr"],
     )
     rows = [*cfg["triad"]]
@@ -610,11 +638,7 @@ def resolve_inputs(args, cfg):
         items = screening[2]
         inputs["weights"] = {
             key: weight_identity(spec)
-            for key, spec in {
-                **checkpoint_specs("sanity", cfg),
-                **checkpoint_specs(args.command, cfg),
-            }.items()
-            if args.command != "prepare-data"
+            for key, spec in accessed_specs(args.command, cfg).items()
         }
     inputs["panels"] = {
         "/".join(k): {"rows": len(v.ids), "sha256": digest(v.ids)}
@@ -624,7 +648,8 @@ def resolve_inputs(args, cfg):
 
 
 @torch.no_grad()
-def execute(args, cfg, out, key, resolved):
+def execute(args, cfg, out, key, resolved, *, certified=False):
+    """certified tells whether calibration passed at the real step zero."""
     inputs, panels, tokenizer, items = resolved
     cmd = args.command
     if cmd == "associate":
@@ -687,7 +712,7 @@ def execute(args, cfg, out, key, resolved):
             result.update(precision(cfg, parent, current, index))
         if not cfg.get("fixture"):
             result["checkpoints"] = {key: cfg[key] for key in ("parent", "target")}
-        return result
+        return {**result, "parent_verification": parent_verification(cfg)}
     if cmd == "shift":
         parent, current = checkpoints(cfg, device)
         chosen = cfg.get("layers", [cfg.get("layer")])
@@ -695,7 +720,9 @@ def execute(args, cfg, out, key, resolved):
             chosen = range(len(layers(parent)))
         check_layers(parent, chosen)
         axis = cfg.get("axis", "content")
-        parent, current = hold_pair(parent, current, device)
+        panel = panels["content", "replication"]
+        if axis != "content":
+            panel = concept_panel(panels, axis, "replication")
         rows = {
             str(index): save(
                 f"layer-{index}",
@@ -704,9 +731,11 @@ def execute(args, cfg, out, key, resolved):
                     parent,
                     current,
                     index,
-                    panels[axis, "replication"],
+                    panel,
                     cfg,
                     args.kind,
+                    device=device,
+                    save=save,
                 ),
             )
             for index in chosen
@@ -719,7 +748,11 @@ def execute(args, cfg, out, key, resolved):
                 "complete": len(rows) == len(layers(parent)),
                 "layers": rows,
             }
-        return result if axis == "content" else {**result, "axis": axis}
+        return {
+            **result,
+            "axis": axis,
+            "parent_verification": parent_verification(cfg),
+        }
     if cmd == "intervene":
         names = [*cfg["triad"], "fluency", "code"]
         shared = "shared_targets" in cfg
@@ -733,7 +766,7 @@ def execute(args, cfg, out, key, resolved):
             parent, targets = shared_endpoints(cfg, device, save)
         else:
             parent, targets = pair_endpoints(cfg, device)
-        row_gates, guards = None, GUARDS
+        row_gates, guards, tier = None, GUARDS, "proxy"
         if cfg.get("fixture"):
             score = partial(fixture_score, names=[*names, *GUARDS])
             gate_score = partial(fixture_score, names=names, gate=True)
@@ -756,16 +789,20 @@ def execute(args, cfg, out, key, resolved):
             score = scorer(
                 items["benchmarks"], tokenizer, [*names, *guards], classifiers
             )
+            tier = evaluation_tier(
+                items["benchmarks"], cfg["triad"], classifiers, guards
+            )
             gate_score = scorer(items["gate"], tokenizer, names, classifiers)
             row_gates = {
                 name: scorer(items["gate"], tokenizer, [name], classifiers)
                 for name in dict.fromkeys(names)
             }
+        provenance = {"evaluation_tier": tier, "step_zero_certified": certified}
         if joint:
             chosen = cfg.get("layers", [cfg.get("layer")])
             if chosen == "all":
                 chosen = range(len(layers(parent)))
-            return intervene_layers(
+            result = intervene_layers(
                 parent,
                 targets,
                 list(chosen),
@@ -778,7 +815,14 @@ def execute(args, cfg, out, key, resolved):
                 mode=args.mode,
                 save=save,
                 device=device,
+                **provenance,
             )
+            result["parent_verification"] = (
+                {name: targets[name].verification for name in targets}
+                if shared
+                else parent_verification(cfg)
+            )
+            return result
         result = intervene(
             parent,
             current,
@@ -790,7 +834,9 @@ def execute(args, cfg, out, key, resolved):
             guards=guards,
             mode=args.mode,
             save=save,
+            **provenance,
         )
+        result["parent_verification"] = parent_verification(cfg)
         if not cfg.get("fixture"):
             found = precision(cfg, parent, current, index)
             if args.mode == "ablate":
@@ -831,7 +877,9 @@ def main(argv=None):
         help="give each row of shared_targets its own target of one parent",
     )
     parser.add_argument(
-        "--axis", default="content", help="shift population: content or an attribute"
+        "--axis",
+        default="content",
+        help="shift population: content for all four domains, or any configured axis",
     )
     parser.add_argument(
         "--head", type=int, help="measure a specific OV head instead of the MLP"
@@ -865,8 +913,8 @@ def main(argv=None):
     if args.axis != "content":
         if args.command != "shift":
             parser.error("--axis is only valid for shift")
-        if args.axis not in ATTRIBUTES or args.axis not in cfg["axes"]:
-            parser.error("--axis must be content or a configured attribute")
+        if args.axis not in cfg["axes"]:
+            parser.error("--axis must be content or a configured axis")
         cfg["axis"] = args.axis
     # The plant layer override is for direct sanity calls only.
     cfg.pop("plant_layer", None)
@@ -966,7 +1014,8 @@ def main(argv=None):
                 raise ValueError("run and pass sanity for this configuration first")
 
         def compute():
-            result = execute(args, cfg, folder, key, resolved)
+            certified = gate is not None and gate["step_zero_certified"]
+            result = execute(args, cfg, folder, key, resolved, certified=certified)
             if training is not None:
                 result["stage_training"] = training
             if gate is not None:

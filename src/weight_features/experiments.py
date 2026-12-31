@@ -1,16 +1,26 @@
 """Native forward experiments. Only projected coordinates survive a batch."""
 
+import hashlib
 from collections import defaultdict
 from contextlib import nullcontext
-from functools import partial
+from copy import deepcopy
+from functools import cache, partial
 from itertools import islice
 from math import sqrt
 
 import torch
 
 from .capture import capture
-from .data import CONTENT, SPLITS, Panel, digest, token_stratified
-from .models import Slot, bias, layers
+from .data import (
+    CONTENT,
+    SPLITS,
+    Panel,
+    digest,
+    pack_tensor,
+    token_stratified,
+    unpack_tensor,
+)
+from .models import Layer, Slot, bias, layers
 from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
     INTERACTION_FLOOR,
@@ -28,12 +38,23 @@ from .selectivity import (
 from .shift import norm_split, residual_input
 from .shift import split as split_write
 from .spectral import neuron_basis, overlap, stiefel, svd
-from .subspaces import ledger, rotation, token_contrast
+from .subspaces import (
+    ledger,
+    paired_contrast,
+    rotation,
+    template_halves,
+    token_contrast,
+)
 
 STRENGTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
 # FP32 entries of the projections, and of the bases, that are alive at once.
 PROJECTION_ENTRIES = 176 << 20
 BASIS_ENTRIES = 256 << 20
+# Rows of an observed pass that are stored as one unit. A whole pass over a deep
+# layer of a 12B model can take longer than the process limit.
+OBSERVED_ROWS = 2048
+# Host memory for the hidden states that shift() carries from one model to another.
+SHIFT_BYTES = 8 << 30
 
 
 class _StopForward(Exception):
@@ -106,6 +127,71 @@ def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
     return [
         tuple((chunks[i], src) for chunks, src in halves) for i in range(len(sizes))
     ], moments
+
+
+def basis_tag(basis):
+    """Name a basis by its values. A repeated SVD may return other signs."""
+    data = basis.detach().cpu().contiguous().numpy().tobytes()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def observe(
+    model,
+    layer,
+    samples,
+    matrices,
+    cfg,
+    head,
+    save,
+    label,
+    *,
+    moments=None,
+    splits=SPLITS,
+):
+    """coordinates() in ranges of rows that save() stores one by one.
+
+    An interrupted pass resumes at its first missing range. Ranges end between
+    batches, so every row keeps the batch and the padding of an undivided pass.
+    Only projections and the sums of moments are stored, never an activation.
+    """
+    sizes = [m.size(1) for m in matrices]
+    basis = torch.cat(matrices, 1)
+    tag = basis_tag(basis)
+    step = max(1, OBSERVED_ROWS // cfg["batch"]) * cfg["batch"]
+    halves = []
+    for half, (split, panel) in enumerate(zip(splits, samples, strict=False)):
+        streamed = moments if half == 0 else None
+        projected, sources = [], []
+        for start in range(0, len(panel.ids), step):
+            whole = len(panel.ids) <= step
+            rows = panel if whole else Panel(panel.ids[start : start + step])
+
+            def part(rows=rows, start=start, streamed=streamed):
+                sums = None if streamed is None else streamed.blank()
+                add = None if sums is None else lambda i, z: sums(start + i, z)
+                x, source = project(model, layer, rows, basis, cfg, head, moments=add)
+                return {
+                    "x": pack_tensor(x),
+                    "source": None if source is None else pack_tensor(source),
+                    "moments": None if sums is None else sums.pack(),
+                }
+
+            found = save(f"observed-{label}-{split}-{start}-{tag}", part)
+            projected.append(unpack_tensor(found["x"]))
+            if found["source"] is not None:
+                sources.append(unpack_tensor(found["source"]))
+            if streamed is not None:
+                streamed.add(found["moments"])
+        halves.append(
+            (
+                torch.cat(projected).split(sizes, 1),
+                torch.cat(sources) if sources else None,
+            )
+        )
+    return [
+        tuple((chunks[i], source) for chunks, source in halves)
+        for i in range(len(sizes))
+    ]
 
 
 def draw_blocks(model, layer, samples, matrices, cfg, head):
@@ -204,8 +290,16 @@ def rotation_score(samples, draw, name, n):
             return None
         r = rotation(x, c)
     else:
-        a, b, c, d = x.reshape(-1, 4, x.size(1)).unbind(1)
-        r = rotation(((a - b) - (c - d)) * 0.25)
+        templates = samples[0].templates
+        if templates is None:
+            return None
+        try:
+            c = paired_contrast(x.double(), templates, template_halves(templates))
+        except ValueError as exc:
+            if str(exc) != "template missing a split":
+                raise
+            return None
+        r = rotation(x, c.to(x))
     return axis_scores(samples, [(x @ r, src) for x, src in draw], name, n)
 
 
@@ -344,15 +438,26 @@ def measure(
             if not sanity
             else None
         )
-        observed, _ = coordinates(
-            model, layer, samples, [s.v for s in weights], cfg, head, moments=moments
+        stored = f"{label}-{index}-{population}"
+        observed = observe(
+            model,
+            layer,
+            samples,
+            [s.v for s in weights],
+            cfg,
+            head,
+            unit,
+            stored,
+            moments=moments,
         )
         if not sanity and head is None:
             neurons = [
                 neuron_basis(layer.W_down, moments.second[name])[:, :k]
                 for name in names
             ]
-            neuron_draws = coordinates(model, layer, samples, neurons, cfg, head)[0]
+            neuron_draws = observe(
+                model, layer, samples, neurons, cfg, head, unit, f"{stored}-neurons"
+            )
         n = cfg["n"]
         pools = defaultdict(list)
         rotated = defaultdict(list)
@@ -488,9 +593,19 @@ def measure(
                         result,
                         moments.fit[name],
                         samples[1].axis(name),
-                        lambda basis, sample=samples[1]: project(
-                            model, layer, sample, basis, cfg, head
-                        )[0],
+                        lambda basis, name=name, sample=samples[1], stored=stored: (
+                            observe(
+                                model,
+                                layer,
+                                [sample],
+                                [basis],
+                                cfg,
+                                head,
+                                unit,
+                                f"{stored}-readout-{name}",
+                                splits=SPLITS[1:2],
+                            )[0][0][0]
+                        ),
                         cfg["eval"],
                         int(digest([seed, name, "readout"])[:15], 16),
                     )
@@ -511,6 +626,8 @@ def measure(
                         cfg,
                         seed,
                         head,
+                        save=unit,
+                        label=f"{label}-{index}-{name}",
                     ),
                 )
                 if sanity:
@@ -741,9 +858,26 @@ def validate_signal(axis, x, n, seed, clusters=None):
 
 
 def empirical_plant(
-    model, layer, spec, cal, name, samples, observed, refs, cfg, seed, head=None
+    model,
+    layer,
+    spec,
+    cal,
+    name,
+    samples,
+    observed,
+    refs,
+    cfg,
+    seed,
+    head=None,
+    *,
+    save=None,
+    label="plant",
 ):
-    """Plant only directions that generalize to the held-out calibration half."""
+    """Plant only directions that generalize to the held-out calibration half.
+
+    The fitted direction and all forward passes are units of their own.
+    """
+    save = save or (lambda _, fn: fn())
     fit, val = split_calibration(cal)
     insufficient = {
         "status": "insufficient_calibration",
@@ -754,14 +888,30 @@ def empirical_plant(
     n = cfg["n"]
     if not all(p.ids and calibration_support(p.axis(name), n) for p in (fit, val)):
         return insufficient
-    signal = fit_signal(model, layer, spec.v, fit, name, cfg, head)
+
+    def fitted():
+        found = fit_signal(model, layer, spec.v, fit, name, cfg, head)
+        return None if found is None else pack_tensor(found)
+
+    signal = save(f"{label}-signal", fitted)
     if signal is None:
         return insufficient
+    signal = unpack_tensor(signal).to(spec.v)
     separable, score, p = False, 0.0, 1.0
     norm = signal.norm()
     if norm > 0 or (head is not None and token_stratified(name)):
         unit = signal / norm if norm > 0 else signal
-        x, src = project(model, layer, val, unit[:, None], cfg, head)
+        (((x, src),),) = observe(
+            model,
+            layer,
+            [val],
+            [unit[:, None]],
+            cfg,
+            head,
+            save,
+            f"{label}-validation",
+            splits=SPLITS[2:],
+        )
         axis = val.axis(name, src)
         if (
             head is not None
@@ -790,7 +940,9 @@ def empirical_plant(
             j = index % spec.v.size(1)
             u = plant(spec.v, j, signal, fraction, rng)[:, j : j + 1].clone()
             trials.append((fraction, j, u))
-    draws = draw_blocks(model, layer, samples, [v for _, _, v in trials], cfg, head)
+    # The 100 trial columns take less room than one rotation, so one pass is enough.
+    columns = [v for _, _, v in trials]
+    draws = observe(model, layer, samples, columns, cfg, head, save, f"{label}-trials")
     hits = defaultdict(int)
     for (fraction, j, u), draw in zip(trials, draws, strict=True):
         # Apply the same Householder reflection to the observed projections.
@@ -1192,22 +1344,119 @@ def stage_shift(rows):
     }
 
 
-def shift(parent, current, index, panel, cfg, kind):
-    """Split the change of one layer. Its reuse decision is not that of a stage."""
+def shift_chunks(panel, size, width):
+    """Group batches so that the hidden states of two models fit in SHIFT_BYTES."""
+    chunks, room = [], 0
+    for start in range(0, len(panel.ids), size):
+        rows = panel.ids[start : start + size]
+        need = 2 * 4 * width * len(rows) * max(map(len, rows))
+        if not chunks or need > room:
+            chunks.append([])
+            room = SHIFT_BYTES
+        chunks[-1].extend(rows)
+        room -= need
+    return [Panel(rows) for rows in chunks]
+
+
+def shift(parent, current, index, panel, cfg, kind, *, device=None, save=None):
+    """Split the change of one layer. Its reuse decision is not that of a stage.
+
+    With a device, only one of the models occupies it. The parent runs first, then
+    the current model, then the parent again on the inputs of the current one. What
+    passes between them waits on the CPU. The sums of every chunk of batches are a
+    unit of their own.
+    """
+    save = save or (lambda _, fn: fn())
+    old, new = layers(parent)[index], layers(current)[index]
+    slot = Slot(device)
+    width = old.W_down.size(0)
+    chunks = shift_chunks(panel, cfg["batch"], width)
+
+    @cache
+    def reference():
+        """Both layers on one device, with the output span of the parent."""
+        if device is None:
+            pair = old, new
+        else:
+            # Copy them while the models are idle and not split over devices.
+            slot.clear()
+            pair = [Layer(deepcopy(x.block).to(device), x.heads) for x in (old, new)]
+        u = svd(pair[0].W_down).u if kind == "mlp" else attention_span(pair[0])
+        return *pair, u
+
+    def measured(chunk):
+        before, after, u = reference()
+        batches = list(chunk.batches(cfg["batch"], "cpu"))
+
+        def run(model, layer, inputs):
+            """The hidden states before the layer and the inputs of its write."""
+            slot.use(model)
+            states, reads = [], []
+            for batch, given in zip(batches, inputs, strict=True):
+                h, z = replay(model, layer, *batch, kind, given)
+                if given is None:
+                    states.append(h if device is None else h.cpu())
+                reads.append(z if device is None else z.cpu())
+            return states, reads
+
+        native = [None] * len(batches)
+        h0, z0 = run(parent, old, native)
+        ht, zt = run(current, new, native)
+        _, rev = run(current, new, h0)
+        del h0
+        _, counter = run(parent, old, ht)
+        rows = zip(z0, zt, counter, rev, strict=True)
+        inputs = ([z.to(u.device) for z in row] for row in rows)
+        return shift_sums(before, after, u, inputs, kind)
+
+    parts = [
+        save(f"shift-{index}-{i}", partial(measured, chunk))
+        for i, chunk in enumerate(chunks)
+    ]
+    slot.clear()
+
+    def add(rows):
+        return {key: sum(row[key] for row in rows) for key in rows[0]}
+
+    count = sum(part["count"] for part in parts)
+    energies = add([part["energies"] for part in parts])
+    sums = {
+        "count": count,
+        "parent": {
+            "projected": energies.pop("projected"),
+            "energy": energies.pop("parent"),
+        },
+        "orderings": [
+            add(rows) for rows in zip(*(p["orderings"] for p in parts), strict=True)
+        ],
+    }
+    summary = reuse_summary(sums)
+    return {
+        "max_error": max(part["max_error"] for part in parts),
+        "layer_reuse": summary.pop("reuse"),
+        **summary,
+        "energies": {k: v / count for k, v in energies.items()},
+        "sums": sums,
+    }
+
+
+def shift_sums(old, new, u, inputs, kind):
+    """Additive sums of one chunk. inputs yields z0, zt and both counterfactuals.
+
+    counter is the input of the parent weights on the current residual stream, and
+    rev that of the current weights on the residual stream of the parent.
+    """
     from .shift import Shift
 
-    old, new = layers(parent)[index], layers(current)[index]
     if kind == "mlp":
         b0, bt = bias(old.down), bias(new.down)
         post0, postt = old.mlp_post, new.mlp_post
-        u = svd(old.W_down).u
 
         def write(l, z):
             return z @ l.W_down.T
     else:
         b0, bt = old.attention_bias(), new.attention_bias()
         post0, postt = old.attn_post, new.attn_post
-        u = attention_span(old)
         write = apply_ov
     stats = [defaultdict(float) for _ in range(4)]
     count = 0
@@ -1217,12 +1466,7 @@ def shift(parent, current, index, panel, cfg, kind):
     def energy(x):
         return x.square().sum(dtype=torch.float64).item()
 
-    for ids, pos, mask in panel.batches(cfg["batch"], u.device):
-        args = (ids, pos, mask, kind)
-        h0, z0 = replay(parent, old, *args)
-        ht, zt = replay(current, new, *args)
-        _, counter = replay(parent, old, *args, ht)
-        _, rev = replay(current, new, *args, h0)
+    for z0, zt, counter, rev in inputs:
         linear = write(old, z0)
         y0, yt = linear + b0, write(new, zt) + bt
         received = post0(y0)
@@ -1237,7 +1481,7 @@ def shift(parent, current, index, panel, cfg, kind):
         baseline = linear / rho
         energies["parent"] += energy(baseline)
         energies["projected"] += energy(baseline @ u)
-        count += len(ids)
+        count += len(z0)
         for i, (first, other) in enumerate(
             ((False, None), (False, rev), (True, None), (True, rev))
         ):
@@ -1300,19 +1544,9 @@ def shift(parent, current, index, panel, cfg, kind):
             stats[i]["total"] += energy(delta)
             stats[i]["span"] += energy(pre_gain @ u)
             stats[i]["energy"] += energy(pre_gain)
-    sums = {
-        "count": count,
-        "parent": {
-            "projected": energies.pop("projected"),
-            "energy": energies.pop("parent"),
-        },
-        "orderings": [dict(r) for r in stats],
-    }
-    summary = reuse_summary(sums)
     return {
+        "count": count,
         "max_error": max_error,
-        "layer_reuse": summary.pop("reuse"),
-        **summary,
-        "energies": {k: v / count for k, v in energies.items()},
-        "sums": sums,
+        "energies": dict(energies),
+        "orderings": [dict(r) for r in stats],
     }

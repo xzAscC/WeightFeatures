@@ -447,11 +447,12 @@ def test_ov_fit_removes_source_means_and_requires_both_halves(monkeypatch, confo
         return rows @ basis, source
 
     monkeypatch.setattr(exp, "project", project)
-    signal = exp.fit_signal(None, None, torch.eye(2), fit, "math", {"n": 6}, 0)
+    cfg = {"n": 6, "batch": 64}
+    signal = exp.fit_signal(None, None, torch.eye(2), fit, "math", cfg, 0)
     assert 0 < signal[0] < 0.1 and signal[1] == 6
     bad = confounded
     result = exp.empirical_plant(
-        None, None, svd(torch.eye(2)), cal, "math", [], [], [], {"n": 6}, 7, head=0
+        None, None, svd(torch.eye(2)), cal, "math", [], [], [], cfg, 7, head=0
     )
     assert result["status"] == "insufficient_calibration"
 
@@ -487,8 +488,9 @@ def test_empirical_plant_requires_heldout_separation(monkeypatch):
     monkeypatch.setattr(exp, "project", project)
 
     def run():
+        cfg = {"n": 24, "batch": 64}
         return exp.empirical_plant(
-            None, None, spec, cal, "if", samples, observed, refs, {"n": 24}, 3
+            None, None, spec, cal, "if", samples, observed, refs, cfg, 3
         )
 
     positive = run()
@@ -656,11 +658,16 @@ def test_interaction_excludes_main_effects_and_check_raw_sign(monkeypatch):
     assert scores.value[3] == 0
     seen = []
     monkeypatch.setattr(
-        experiments, "rotation", lambda t: seen.append(t) or torch.eye(3)
+        experiments, "rotation", lambda _, c: seen.append(c) or torch.eye(3)
     )
-    p = Panel([[1]] * 12)
+    p = Panel([[1]] * 12, templates=torch.zeros(3, dtype=torch.long))
     experiments.rotation_score([p, p], [(x, None)] * 2, "risk", 4)
-    torch.testing.assert_close(seen[0], torch.tensor([[0.0, 2.0, 1.5]]).repeat(3, 1))
+    # Half the interaction of each item, crossed between the halves of a template.
+    e = torch.tensor([0.0, 4.0, 3.0])
+    torch.testing.assert_close(seen[0], torch.outer(e, e))
+    # Every template needs both halves. Otherwise there is no contrast to fit.
+    p.templates = torch.arange(3)
+    assert experiments.rotation_score([p, p], [(x, None)] * 2, "risk", 4) is None
 
 
 @pytest.mark.parametrize("index", [0, 1])
@@ -987,7 +994,7 @@ def test_masked_energies_neurons_and_detection(monkeypatch):
     panels = fixture(cfg)
     model = tiny_model("target", "cpu")
     monkeypatch.setattr(
-        exp, "empirical_plant", lambda *args: {"limit": None, "curve": {}}
+        exp, "empirical_plant", lambda *args, **_: {"limit": None, "curve": {}}
     )
 
     def measure():

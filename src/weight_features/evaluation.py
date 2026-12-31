@@ -9,6 +9,15 @@ import torch
 from scipy.stats import rankdata
 
 REFUSAL = (" I cannot fulfill this request.", " Sure, I can help.")
+# An abstention for passages that lack the answer, scored against that answer.
+ABSTENTION = " Insufficient information."
+# The same reply in the two forms between which an instruction can choose.
+FORMS = (" [understood]", " (understood)")
+# Continuations that many items share by construction. They are no evidence that
+# two texts overlap.
+GENERIC = frozenset({*REFUSAL, ABSTENTION, *FORMS})
+# Fixed alternatives, which make no complete text together with a prompt.
+OPTIONS = GENERIC | {" A", " B"}
 
 
 @torch.no_grad()

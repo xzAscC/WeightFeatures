@@ -116,6 +116,16 @@ def token_contrast(y, tokens, mask):
     return sides[0] - sides[1]
 
 
+def template_halves(templates):
+    """Split the items of every template at random, but always in the same way."""
+    half = torch.zeros_like(templates)
+    rng = torch.Generator().manual_seed(0)
+    for t in templates.unique():
+        idx = torch.where(templates == t)[0]
+        half[idx[torch.randperm(len(idx), generator=rng)[::2]]] = 1
+    return half
+
+
 def paired_contrast(y, templates, half):
     """Cross independent halves within each template to remove self noise."""
     a, b, c, d = y.reshape(-1, 4, y.shape[-1]).unbind(1)
@@ -200,7 +210,11 @@ def remove_shared(component, others):
 
 
 def rotation(x, contrast=None, iterations=30):
-    """Fit a Rayleigh or orthogonal Varimax rotation on discovery data only."""
+    """Fit a rotation on discovery data only, toward a contrast where one is given.
+
+    Its columns are then the eigenvectors of the contrast. Every axis of the panel
+    has one. Varimax only serves panels without any contrast.
+    """
     if contrast is not None:
         return torch.linalg.eigh(contrast).eigenvectors.flip(1)
     r = torch.eye(x.shape[1], device=x.device, dtype=x.dtype)

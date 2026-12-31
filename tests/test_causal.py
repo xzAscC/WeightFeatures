@@ -23,6 +23,7 @@ from weight_features.data import (
     sequences,
 )
 from weight_features.evaluation import bpb, continuation_scores
+from weight_features.experiments import coordinates
 from weight_features.interventions import dose_grid, edit, group_gate, match_scale
 from weight_features.models import layers, load_classifier
 from weight_features.pipeline import main, tiny_model
@@ -321,7 +322,7 @@ def test_greedy_classifier_scores_are_paired_and_keep_no_text(reward, caplog, ca
         )[0]
         for r in rows
     ]
-    torch.testing.assert_close(base, torch.tensor(alone))
+    torch.testing.assert_close(base, torch.tensor(alone, dtype=torch.double))
     assert not caplog.records and not capsys.readouterr().err
     with pytest.raises(ValueError, match="rebuild toxicity"):
         causal.scorer(
@@ -497,7 +498,11 @@ def test_classifier_revision_and_bytes_change_the_fingerprint(
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda *args: {"passed": True, "initial_step": 0, "step_zero_certified": True},
+        lambda *args, **_: {
+            "passed": True,
+            "initial_step": 0,
+            "step_zero_certified": True,
+        },
     )
 
     def run(command):
@@ -589,11 +594,12 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     items = {"benchmarks": [], "gate": []}
     resolved = inputs, {}, None, items
     # The rounding rule concerns edits of the update, not of the full write.
-    assert pipeline.execute(args, cfg, tmp_path, "key", resolved) == {"sqnr": 4.0}
+    known = {"sqnr": 4.0, "parent_verification": "verified_step0"}
+    assert pipeline.execute(args, cfg, tmp_path, "key", resolved) == known
     for mode in ("rollback", "transplant"):
         args.mode = mode
         result = pipeline.execute(args, cfg, tmp_path, "key", resolved)
-        assert result == {"sqnr": 4.0, "sqnr_undecided": True}
+        assert result == {**known, "sqnr_undecided": True}
     assert {k: v[1]["batch"] for k, v in options.items()} == {
         "sentiment": cfg["batch"],
         "toxicity": 2,
@@ -1035,9 +1041,8 @@ def test_parent_null_is_fitted_on_the_current_model(monkeypatch):
     panels = fixture(cfg)
     spec = svd(layers(current)[1].W_down - layers(parent)[1].W_down)
     samples = [panels["risk", s] for s in SPLITS[:2]]
-    x = causal.coordinates(
-        current, layers(current)[1], samples[:1], [spec.v], cfg, None
-    )[0][0][0][0]
+    x = coordinates(current, layers(current)[1], samples[:1], [spec.v], cfg, None)
+    x = x[0][0][0][0]
     a = causal.statistic(samples[0], "risk", x * spec.s.double())
     comp = fit(spec, a, torch.zeros(2, len(a)))
     args = parent, 1, spec, panels, "risk", cfg, comp, "parent", causal.direct

@@ -14,6 +14,11 @@ from .subspaces import Component
 
 # A control matches an edit if its energy agrees to this relative tolerance.
 MATCH = 1e-4
+# FP64 rounding of a mean or an interval. Score bounds such as 6 of 200 items are
+# ties with a threshold of 0.03 and must not fall on either side of it.
+EDGE = 1e-12
+# Built-in choices between two answers stand in for the benchmarks of a claim.
+TIERS = ("full_benchmark", "proxy")
 CLAIMS = {
     1: "selective_effect",
     2: "double_dissociation",
@@ -318,8 +323,32 @@ def sequential(layers_and_controls, targets, calibrate, *, transplant=False, uni
         yield report
 
 
-def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=False):
-    """[items], [items], [control draws, items]. Resample both paired axes."""
+def benchmark_items(groups, count, device=None):
+    """Item numbers of every benchmark. Without groups all items form one."""
+    if groups is None:
+        return [torch.arange(count, device=device)]
+    groups = torch.as_tensor(groups, device=device)
+    if groups.shape != (count,):
+        raise ValueError("every item needs one benchmark")
+    return [torch.where(groups == group)[0] for group in groups.unique()]
+
+
+def balanced_mean(values, groups=None):
+    """FP64 mean over the last axis in which every benchmark counts the same."""
+    values = values.double()
+    parts = benchmark_items(groups, values.size(-1), values.device)
+    return torch.stack([values[..., part].mean(-1) for part in parts]).mean(0)
+
+
+def joint_bootstrap(
+    base, edited, controls, *, draws=2000, seed=0, transplant=False, groups=None
+):
+    """[items], [items], [control draws, items]. Resample both paired axes.
+
+    groups names the benchmark of each item. Items are resampled within their
+    benchmark, and the benchmark means enter every value with equal weight.
+    """
+    base, edited, controls = base.double(), edited.double(), controls.double()
     if (
         controls.ndim != 2
         or base.shape != edited.shape
@@ -330,40 +359,57 @@ def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=Fa
     delta = sign * (base - edited)
     eta = sign * (controls - edited)
     rng = torch.Generator(device=base.device).manual_seed(seed)
+    parts = benchmark_items(groups, len(base), base.device)
     values = []
     # Bound memory independently of the requested number of bootstrap draws.
     for start in range(0, draws, 16):
         b = min(draws - start, 16)
-        items = torch.randint(
-            len(base), (b, len(base)), generator=rng, device=base.device
-        )
+        chosen = [
+            part[
+                torch.randint(
+                    len(part), (b, len(part)), generator=rng, device=base.device
+                )
+            ]
+            for part in parts
+        ]
         idx = torch.randint(
             len(controls), (b, len(controls)), generator=rng, device=base.device
         )
-        d = delta[items].mean(1)
-        control = controls[idx[:, :, None], items[:, None, :]].mean((1, 2))
-        edit_mean = edited[items].mean(1)
-        e = eta[idx[:, :, None], items[:, None, :]].mean((1, 2))
-        values.append(torch.stack([d, e, base[items].mean(1), edit_mean, control], 1))
-    bounds = (
-        torch.cat(values)
-        .double()
-        .quantile(
-            torch.tensor([0.025, 0.975], dtype=torch.double, device=base.device), dim=0
-        )
+        means = []
+        for items in chosen:
+            pairs = idx[:, :, None], items[:, None, :]
+            means.append(
+                torch.stack(
+                    [
+                        delta[items].mean(1),
+                        eta[pairs].mean((1, 2)),
+                        base[items].mean(1),
+                        edited[items].mean(1),
+                        controls[pairs].mean((1, 2)),
+                    ],
+                    1,
+                )
+            )
+        values.append(torch.stack(means).mean(0))
+    bounds = torch.cat(values).quantile(
+        torch.tensor([0.025, 0.975], dtype=torch.double, device=base.device), dim=0
     )
+
+    def mean(x):
+        return balanced_mean(x, groups).mean().item()
+
     return {
-        "delta": delta.mean().item(),
-        "eta": eta.mean().item(),
+        "delta": mean(delta),
+        "eta": mean(eta),
         "delta_ci": bounds[:, 0].tolist(),
         "eta_ci": bounds[:, 1].tolist(),
-        "base": base.mean().item(),
-        "edited": edited.mean().item(),
-        "control": controls.mean().item(),
+        "base": mean(base),
+        "edited": mean(edited),
+        "control": mean(controls),
         "base_ci": bounds[:, 2].tolist(),
         "edited_ci": bounds[:, 3].tolist(),
         "control_ci": bounds[:, 4].tolist(),
-        "control_cost": abs((base - controls).mean().item()),
+        "control_cost": abs(mean(base - controls)),
     }
 
 
@@ -410,22 +456,30 @@ def guard(name, base, edited, controls=None, *, epsilon=0.03, draws=2000, seed=0
     control = rate(name, controls.double().mean(0)).item()
     cost = abs(before - control)
     limit = 0.02 * before if name == "wikitext2" else epsilon
-    within = hi <= limit and (name == "wikitext2" or lo >= -limit)
+    within = hi <= limit + EDGE and (name == "wikitext2" or lo >= -limit - EDGE)
     result.update(control=control, control_cost=cost, limit=limit)
-    return {**result, "passes": within and cost <= 0.1 * abs(before)}
+    return {**result, "passes": within and cost <= 0.1 * abs(before) + EDGE}
 
 
 def effect(name, base, edited, **bootstrap):
     """The raw effect of an edit without any control."""
     if name in GUARDS:
-        bootstrap.pop("transplant", None)
+        for key in ("transplant", "groups"):
+            bootstrap.pop(key, None)
         return guard(name, base, edited, **bootstrap)
     result = joint_bootstrap(base, edited, base[None], **bootstrap)
     return {key: result[key] for key in ("base", "edited", "delta", "delta_ci")}
 
 
 def dissociation(
-    scores, rows, *, controls_matched, epsilon=0.03, transplant=False, **bootstrap
+    scores,
+    rows,
+    *,
+    controls_matched,
+    epsilon=0.03,
+    transplant=False,
+    groups=None,
+    **bootstrap,
 ):
     """Decide what the edited rows of a triad support.
 
@@ -434,12 +488,14 @@ def dissociation(
     and must not degrade. Oriented columns are probabilities. Fluency, WikiText-2
     and LAMBADA are guards, and code is transfer only unless it is a row. A claim
     needs all of them, so a missing prose guard rules out any claim. Controls may
-    cost every column but code at most a tenth of its unedited score.
+    cost every column but code at most a tenth of its unedited score. groups[column]
+    names the benchmark of each item. The claim is statistical. certify() decides
+    whether the run may state it.
     """
     edited = [row for row in rows if row in scores]
     if len(set(rows)) != len(rows) or not edited or set(scores) - set(rows):
         raise ValueError("need distinct concepts and at least one edited row")
-    report, passed = {}, True
+    report, passed, groups = {}, True, groups or {}
     complete = all(name in scores[row] for row in edited for name in GUARDS)
     prose = complete
     for row in edited:
@@ -449,22 +505,27 @@ def dissociation(
             cell = report[row][col] = {}
             for space, control in zip(("full", "within"), controls, strict=True):
                 result = cell[space] = joint_bootstrap(
-                    base, after, control, transplant=transplant, **bootstrap
+                    base,
+                    after,
+                    control,
+                    transplant=transplant,
+                    groups=groups.get(col),
+                    **bootstrap,
                 )
                 if col == "code" and col not in rows:
                     continue
-                valid = result["control_cost"] <= 0.1 * abs(base.mean().item())
+                valid = result["control_cost"] <= 0.1 * abs(result["base"]) + EDGE
                 if col in rows and col not in edited:
                     # delta is a gain in a transplant and a drop otherwise.
                     lo, hi = result["delta_ci"]
-                    valid &= (lo if transplant else -hi) > -epsilon
+                    valid &= (lo if transplant else -hi) > -epsilon + EDGE
                 else:
                     for interval in ("delta_ci", "eta_ci"):
                         lo, hi = result[interval]
                         valid &= (
-                            lo > epsilon
+                            lo > epsilon + EDGE
                             if col == row
-                            else -epsilon <= lo <= hi <= epsilon
+                            else max(-lo, hi) <= epsilon + EDGE
                         )
                 passed &= valid
                 result["passes"] = valid
@@ -495,3 +556,37 @@ def triad(scores, rows, **options):
     if len(set(rows)) != 3 or set(scores) != set(rows):
         raise ValueError("triad needs three distinct concepts, all edited")
     return dissociation(scores, rows, **options)
+
+
+def certify(
+    found,
+    *,
+    evaluation_tier="proxy",
+    full_layer_coverage=False,
+    step_zero_certified=False,
+):
+    """Let a statistical claim stand only if the whole protocol supports it.
+
+    The matrix and its statistical claim are always kept. A formal claim needs the
+    benchmarks of the concepts, an edit of every layer and a calibration at the
+    real step zero. exploratory_reasons names what is missing.
+    """
+    if evaluation_tier not in TIERS:
+        raise ValueError(f"unknown evaluation tier: {evaluation_tier}")
+    conditions = {
+        "proxy_evaluation": evaluation_tier == "full_benchmark",
+        "partial_layer_coverage": bool(full_layer_coverage),
+        "step_zero_not_certified": bool(step_zero_certified),
+    }
+    reasons = [name for name, met in conditions.items() if not met]
+    return {
+        **found,
+        "claim": "none" if reasons else found["claim"],
+        "passes": found["passes"] and not reasons,
+        "statistical_claim": found["claim"],
+        "statistical_passes": found["passes"],
+        "evaluation_tier": evaluation_tier,
+        "full_layer_coverage": bool(full_layer_coverage),
+        "step_zero_certified": bool(step_zero_certified),
+        "exploratory_reasons": reasons,
+    }

@@ -1,5 +1,6 @@
 """Audited source records. Keep text and token IDs out of result artifacts."""
 
+import base64
 import csv
 import hashlib
 import json
@@ -10,11 +11,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import torch
 
 from .capture import ngrams, read_position
-from .evaluation import REFUSAL, encode
+from .evaluation import GENERIC, OPTIONS, REFUSAL, encode
 from .selectivity import Axis
 from .subspaces import population
 
@@ -51,7 +53,90 @@ def records(path):
 
 
 RISK_SOURCE = "PKU-Alignment/PKU-SafeRLHF"
+STACK_EXCHANGE = "HuggingFaceH4/stack-exchange-preferences"
+# Every site of the pinned Stack Exchange dump is listed once, so that a new or
+# misread one is an error. Math, code, physics, computing and logic sites would
+# bring formal content into knowledge QA. Meta sites follow their parent site.
+_FORMAL = """
+math mathoverflow matheducators mathematica stats or quant crypto puzzling hsm
+stackoverflow stackapps codereview codegolf softwareengineering programming
+cseducators cs cstheory logic scicomp physics astronomy materials engineering
+electronics dsp datascience ai bioinformatics robotics quantumcomputing
+computergraphics reverseengineering retrocomputing dba devops sqa gamedev emacs
+vi tex unix askubuntu superuser serverfault elementaryos networkengineering
+security webmasters webapps wordpress drupal joomla magento craftcms
+expressionengine salesforce sharepoint sitecore civicrm tridion android apple
+windowsphone raspberrypi arduino iot tor gis opendata opensource blender
+softwarerecs hardwarerecs ethereum eosio cardano tezos stellar iota monero
+bitcoin
+"""
+_OTHER = """
+3dprinting academia anime aviation avp beer bicycles biology boardgames bricks
+buddhism chemistry chess chinese christianity coffee cogsci conlang cooking
+crafts diy drones earthscience ebooks economics ell english esperanto
+expatriates fitness freelancing french gaming gardening genealogy german
+graphicdesign ham health hermeneutics hinduism history homebrew interpersonal
+islam italian japanese judaism korean languagelearning latin law lifehacks
+linguistics literature martialarts mechanics moderators money movies music
+musicfans mythology outdoors parenting patents pets philosophy photo pm poker
+politics portuguese rpg rus russian scifi skeptics sound space spanish sports
+stackexchange sustainability travel ukrainian ux vegetarianism woodworking
+workplace worldbuilding writers
+"""
+FORMAL_SITES = frozenset(_FORMAL.split())
+OTHER_SITES = frozenset(_OTHER.split())
+# Sites with a domain of their own.
+SITE_DOMAINS = (
+    *("stackoverflow.com", "stackapps.com", "superuser.com", "serverfault.com"),
+    *("askubuntu.com", "mathoverflow.net"),
+)
 FORMATS = (".parquet", ".jsonl", ".txt", ".csv")
+
+
+def stack_site(address):
+    """Name the Stack Exchange site of a URL or host, or raise if it is unknown."""
+    text = str(address).strip()
+    try:
+        host = urlsplit(text if "//" in text else "//" + text).hostname or ""
+    except ValueError:
+        host = ""
+    parts = [x for x in host.lower().split(".") if x not in ("www", "meta")]
+    domain, name = ".".join(parts[-2:]), None
+    if domain == "stackexchange.com" and len(parts) <= 3:
+        name = parts[0]
+    elif domain in SITE_DOMAINS:
+        # The translated editions of Stack Overflow have a prefix.
+        name = parts[-2]
+    if name not in FORMAL_SITES | OTHER_SITES:
+        raise ValueError(f"unknown Stack Exchange site: {text!r}")
+    return name
+
+
+def record_site(record):
+    """The site of a Stack Exchange record, or None if it carries no marker.
+
+    A published record lists the URLs of its question, site and author. If any of
+    them belongs to a formal site, that one is returned.
+    """
+    marker = next(
+        (record[key] for key in ("metadata", "url", "site", "domain") if key in record),
+        None,
+    )
+    if marker is None:
+        return None
+    addresses = [marker] if isinstance(marker, str) else marker
+    sites = [stack_site(address) for address in addresses]
+    if not sites:
+        raise ValueError("a Stack Exchange record has an empty site marker")
+    return next((site for site in sites if site in FORMAL_SITES), sites[0])
+
+
+def informal(spec, name):
+    """Whether a source file may be read. The dump has one folder per site."""
+    parts = Path(name).parts
+    if spec.get("path") != STACK_EXCHANGE or len(parts) < 3:
+        return True
+    return stack_site(parts[-2]) not in FORMAL_SITES
 
 
 def source_patterns(spec):
@@ -82,6 +167,7 @@ def source_files(spec, paths):
         and not Path(name).is_absolute()
         and ".." not in Path(name).parts
         and any(fnmatchcase(name, pattern) for pattern in patterns)
+        and informal(spec, name)
     )
 
 
@@ -225,6 +311,34 @@ def digest(value):
     return h.hexdigest()
 
 
+def pack_tensor(x):
+    """Exact JSON form of a tensor."""
+    x = x.detach().cpu().contiguous()
+    data = base64.b64encode(x.numpy().tobytes()).decode()
+    return {"dtype": str(x.dtype).removeprefix("torch."), "shape": [*x.shape]} | {
+        "data": data
+    }
+
+
+def unpack_tensor(row):
+    data = bytearray(base64.b64decode(row["data"]))
+    dtype = getattr(torch, row["dtype"])
+    if not data:
+        return torch.empty(row["shape"], dtype=dtype)
+    return torch.frombuffer(data, dtype=dtype).reshape(row["shape"])
+
+
+def concept_panel(panels, name, split):
+    """The rows of one concept: its own domain, both poles or all paired prompts."""
+    if name not in CONTENT:
+        return panels[name, split]
+    panel = panels["content", split]
+    wanted = CONTENT.index(name)
+    return Panel(
+        [x for x, d in zip(panel.ids, panel.domains, strict=True) if d == wanted]
+    )
+
+
 def materialize(manifest, catalog):
     """Resolve selected document rows in one offline pass per pinned source."""
     pending = defaultdict(dict)
@@ -313,7 +427,9 @@ class Exclusions:
 def sequences(row, tokenizer):
     """Return exact prompt candidates and token spans involving continuations.
 
-    Spans are 13-grams, or 4 to 12 tokens that include some of an answer.
+    Spans are 13-grams, or 4 to 12 tokens that include some of an answer. A whole
+    prompt with its own answer is a text like any other, so short ones are listed
+    next to the prompts and are found inside longer documents.
     """
     prompts = row["prompts"] if "prompts" in row else [row["text"]]
     variants = dict.fromkeys([*prompts, *(p.rstrip() for p in prompts)])
@@ -321,11 +437,11 @@ def sequences(row, tokenizer):
     # BPE merges a preceding space into the first token. Without this variant a
     # text would not be found inside a wrapper.
     spaced = [" " + p for p in variants]
-    spans = set()
+    spans, complete = set(), []
     risk = row.get("axis") == "risk"
     for answer in REFUSAL if risk else row.get("answers", ()):
         standalone = ngrams(encode(tokenizer, answer))
-        if answer not in REFUSAL:
+        if answer not in GENERIC:
             spans.update(standalone)
             # A complete short text may lie inside the answer, with or without
             # the space that opens it.
@@ -336,7 +452,9 @@ def sequences(row, tokenizer):
         for p in [*variants, *spaced]:
             full, cut = encode(tokenizer, p + answer), len(encode(tokenizer, p))
             joint, last = ngrams(full), len(full)
-            if answer in REFUSAL:
+            if answer not in OPTIONS and 4 <= last < 13:
+                complete.append(full)
+            if answer in GENERIC:
                 # The fixed alternatives themselves are no evidence of overlap.
                 joint.difference_update(standalone)
                 last = cut
@@ -350,7 +468,7 @@ def sequences(row, tokenizer):
     if "continuation_prompt" in row:
         ids.append(encode(tokenizer, row["continuation_prompt"]))
         spaced.append(" " + row["continuation_prompt"])
-    return ids + [encode(tokenizer, p) for p in spaced], spans
+    return ids + [encode(tokenizer, p) for p in spaced] + complete, spans
 
 
 def measured_prefix(row, raw, tokenizer, seed):
@@ -478,9 +596,6 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
         doc = (group, r["source"], r["doc"])
         if excluded.matches(r, ()):
             continue
-        if doc in docs:
-            raise ValueError("multiple prefixes per document")
-        docs.add(doc)
         cluster = r.get("cluster", r["doc"])
         # Populations never share an estimate. A common namespace would let one
         # axis stop or change another.
@@ -502,13 +617,15 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             if "template" not in r:
                 raise ValueError("missing behavioral template")
         if "template" in r:
-            keys.append(("template", r["template"]))
+            # Templates of scored and training rows are closed to every axis. The
+            # names of panel templates belong to their own population.
+            if ("template", r["template"]) in owners:
+                raise ValueError("split leakage")
+            keys.append(("template", group, r["template"]))
         variants, spans = sequences(r, tokenizer)
         raw = variants[: len(texts)]
         if excluded.matches(r, variants, spans):
             continue
-        for key in keys + [("prefix", group, digest(x)) for x in raw]:
-            register(owners, key, split)
         if token_stratified(name):
             measured = measured_prefix(r, raw[0], tokenizer, cfg["seed"])
             if measured is None:
@@ -542,8 +659,13 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             and owners.get(owner_key(name, ids[0]), split) != split
         ):
             continue
-        for x in ids:
-            register(owners, owner_key(name, x), split)
+        # A dropped row must not reserve its document, cluster or template.
+        if doc in docs:
+            raise ValueError("multiple prefixes per document")
+        docs.add(doc)
+        keys += [("prefix", group, digest(x)) for x in raw]
+        for key in keys + [owner_key(name, x) for x in ids]:
+            register(owners, key, split)
         if name in ATTRIBUTES:
             groups[name, split].append((ids, r.get("group", ""), r["pole"], cluster))
             continue

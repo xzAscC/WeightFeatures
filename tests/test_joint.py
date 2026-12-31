@@ -974,7 +974,9 @@ def test_joint_cli_has_its_own_key_and_schema(tmp_path, capsys):
 
     default, single = go(), go("--layer", "1")
     assert default == single and "layers" not in single["result"]
-    assert set(single["result"]) == {"mode", "columns", "gate", "fit", "status"}
+    assert set(single["result"]) == {
+        *("mode", "columns", "gate", "fit", "status", "parent_verification")
+    }
     both, listed = go("--layers", "all"), go("--layers", "0,1")
     one = go("--layers", "1")
     assert len({x["path"] for x in (single, both, listed, one)}) == 4
@@ -1227,7 +1229,10 @@ def test_probe_leaves_layers_without_a_shared_energy(monkeypatch, pair):
     targets = dict.fromkeys([*cfg["triad"], "code"], endpoint(current))
     result = run(parent, targets, [0, 1], cfg)
     assert result["calibration"]["0"]["target"] is None
-    assert result["calibration"]["0"]["zero_energy"] == ["code"]
+    # The probe could write here. It is skipped, not without energy.
+    assert result["calibration"]["0"]["zero_energy"] == []
+    assert result["calibration"]["0"]["skipped_probes"] == ["code"]
+    assert result["calibration"]["0"]["attainable"]["code"] > 0
     assert result["dose"]["code"]["layers"] == [1]
     energies, blocks = joint.attainable, layers(current)
 
@@ -1251,7 +1256,9 @@ def test_probe_leaves_layers_without_a_shared_energy(monkeypatch, pair):
     result = run(parent, targets, [1], cfg)
     # One triad row without energy sets the shared energy to zero for all.
     assert result["status"] == "zero energy"
-    assert set(result["calibration"]["1"]["zero_energy"]) == {*cfg["triad"], "code"}
+    entry = result["calibration"]["1"]
+    assert entry["target"] == 0 and entry["zero_energy"] == ["math"]
+    assert entry["skipped_probes"] == ["code"]
 
 
 @torch.no_grad()

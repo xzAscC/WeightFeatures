@@ -323,10 +323,14 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
                 assert row["axis"] not in ATTRIBUTES
                 assert "continuation_prompt" not in row
                 if row["axis"] == "faithfulness":
-                    assert (
-                        "is here" in row["prompts"][0]
-                        and "is here" not in row["prompts"][1]
-                    )
+                    # F = +1 is the passage without its supporting sentence.
+                    found = ["is here" in x for x in row["prompts"]]
+                    assert found == [False, True, False, True]
+                    assert all("\nAnswer:" in x for x in row["prompts"])
+                    if name != "panel":
+                        abstention, answer = row["answers"]
+                        assert abstention == " Insufficient information."
+                        assert answer.strip() in row["prompts"][1]
             elif row["axis"] in ATTRIBUTES:
                 # One document per row, whose source label is its parity here.
                 odd = int(re.search(r"\d+", row["text"])[0]) % 2
@@ -449,9 +453,9 @@ def test_prose_guards_come_from_articles_and_last_words(monkeypatch, tmp_path):
     corpus.prose("lambada", [{"path": "last"}], 2)
     wiki, *last = corpus.rows["benchmarks"]
     assert wiki["axis"] == "wikitext2" and "answers" not in wiki
-    # A passage ends with a whole word before the limit of its length.
-    assert 1900 < len(wiki["text"]) <= builder.PASSAGE and long.startswith(wiki["text"])
-    assert long[len(wiki["text"])] == " "
+    # Every article is scored to its end, and the row can prove it.
+    assert wiki["text"] == long + "\n" and wiki["doc"] == digest(wiki["text"])
+    assert corpus.articles == {"read": 1, "scored": 1}
     pairs = {row["text"]: row["answers"] for row in last}
     assert pairs == {
         "alpha beta gamma delta": [" omega"],

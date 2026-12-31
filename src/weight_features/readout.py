@@ -1,7 +1,10 @@
 """Linear contrast probes fitted on discovery, scored once on replication."""
 
+from copy import copy
+
 import torch
 
+from .data import pack_tensor, unpack_tensor
 from .selectivity import kappa
 
 
@@ -27,6 +30,26 @@ class Discovery:
             if readout:
                 self.labels[name] = contrast(axis).to(basis)
                 self.fit[name] = basis.new_zeros(len(basis))
+
+    def blank(self):
+        """The same sums, empty, for one range of rows."""
+        part = copy(self)
+        for field in ("fit", "second"):
+            sums = getattr(self, field)
+            setattr(part, field, {k: torch.zeros_like(v) for k, v in sums.items()})
+        return part
+
+    def pack(self):
+        return {
+            field: {k: pack_tensor(v) for k, v in getattr(self, field).items()}
+            for field in ("fit", "second")
+        }
+
+    def add(self, packed):
+        for field, sums in packed.items():
+            for name, value in sums.items():
+                total = getattr(self, field)[name]
+                total.add_(unpack_tensor(value).to(total))
 
     def __call__(self, offset, z):
         rows = slice(offset, offset + len(z))

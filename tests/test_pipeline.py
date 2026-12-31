@@ -133,7 +133,7 @@ def test_output_rejects_nan_and_corruption(tmp_path):
 def test_pinned_public_registry():
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
     specs = [s for vals in catalog.values() for s in vals]
-    assert len(specs) == 19 and all(len(x["revision"]) == 40 for x in specs)
+    assert len(specs) == 24 and all(len(x["revision"]) == 40 for x in specs)
     cfg = yaml.safe_load(Path("configs/pythia-70m-pilot.yaml").read_text())
     assert cfg["triad"] == list(cfg["stages"]) == ["formality", "sentiment", "toxicity"]
     for stage in cfg["stages"].values():
@@ -327,7 +327,7 @@ def test_main_disables_tf32_and_restores_it(tmp_path, monkeypatch, allowed):
     before = backends[1].allow_tf32
     seen = []
 
-    def execute(*args):
+    def execute(*args, **_):
         seen.append([backend.allow_tf32 for backend in backends])
         if len(seen) == 2:
             raise RuntimeError("failed shard")
@@ -356,7 +356,7 @@ def test_main_restores_the_full_matmul_precision(tmp_path, monkeypatch, precisio
     before = torch.get_float32_matmul_precision()
     seen = []
 
-    def execute(*args):
+    def execute(*args, **_):
         seen.append(torch.get_float32_matmul_precision())
         if len(seen) == 2:
             raise RuntimeError("failed shard")
@@ -380,7 +380,7 @@ def test_main_accepts_mixed_matmul_precision_apis(tmp_path, monkeypatch):
     from weight_features import pipeline
 
     before = torch.get_float32_matmul_precision()
-    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    monkeypatch.setattr(pipeline, "execute", lambda *args, **_: {})
     try:
         torch.set_float32_matmul_precision("medium")
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -409,7 +409,7 @@ def test_code_is_hashed_before_inputs_are_resolved(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pipeline, "file_hash", hashed)
     monkeypatch.setattr(pipeline, "resolve_inputs", resolved)
-    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    monkeypatch.setattr(pipeline, "execute", lambda *args, **_: {})
     main(["prepare-data", "--config", str(CONFIG), "--output", str(tmp_path)])
     assert "resolved" in calls
 
@@ -446,7 +446,7 @@ def test_fingerprints_use_panel_lock_and_head(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda *args: {
+        lambda *args, **_: {
             "passed": True,
             "initial_step": 40000,
             "step_zero_certified": False,
@@ -532,10 +532,10 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
     (tmp_path / "stage-training.jsonl").write_text('{"text":"stage"}')
     (tmp_path / "benchmarks.jsonl").write_text('{"text":"eval","template":"bench"}')
 
-    def check(rows):
+    def check(rows, match="leakage"):
         records = [dict(source="s", doc=i, cluster=i, **r) for i, r in enumerate(rows)]
         (tmp_path / "panel.jsonl").write_text("\n".join(map(json.dumps, records)))
-        with pytest.raises(ValueError, match="leakage"):
+        with pytest.raises(ValueError, match=match):
             build(tmp_path, Text(), cfg, catalog)
 
     a = {
@@ -548,9 +548,14 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
     a = {**a, "prompts": ["ax", "bx", "cx", "dx"], "positions": [1] * 4}
     other = ["ex", "fx", "gx", "hx"]
     check([{**a, "template": "bench"}])
-    check([a, {**a, "axis": "risk", "split": "replication", "prompts": other}])
+    moved = {**a, "split": "replication", "prompts": other}
+    check([a, moved])
+    # Another axis may use the same local name for a template of another split.
+    check([a, {**moved, "axis": "risk"}], "missing content")
     monkeypatch.setattr(data, "read_position", lambda *a, **kw: 2)
-    check([{"axis": "math", "text": "XYZ", "split": s} for s in SPLITS[:2]])
+    # A prefix that another split already measures is dropped, not measured twice.
+    twice = [{"axis": "math", "text": "XYZ", "split": s} for s in SPLITS[:2]]
+    check(twice, "missing content")
     check(
         [
             {**a, "prompts": [f"{i}XY{s}" for i in range(4)], "template": s, "split": s}
@@ -659,7 +664,9 @@ def test_shift_sums_the_reuse_rule_over_all_layers(tmp_path, capsys):
 
     single, both, part = go("--layer", "1"), go("--layers", "all"), go("--layers", "1")
     assert "reuse" not in single and isinstance(single["layer_reuse"], bool)
-    assert both["layers"].keys() == {"0", "1"} and both["layers"]["1"] == single
+    assert both["layers"].keys() == {"0", "1"}
+    outer = {"axis": "content", "parent_verification": "verified_step0"}
+    assert {**both["layers"]["1"], **outer} == single
     assert both["complete"] and not part["complete"]
     rows = list(both["layers"].values())
     assert {k: both[k] for k in stage_shift(rows)} == stage_shift(rows)
@@ -1082,7 +1089,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda args, cfg, *a: {
+        lambda args, cfg, *a, **_: {
             "passed": True,
             "target": cfg["target"]["revision"],
             "step_zero_certified": True,

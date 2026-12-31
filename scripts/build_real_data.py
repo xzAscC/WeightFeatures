@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 from collections import Counter, defaultdict, deque
-from itertools import chain, pairwise
+from itertools import pairwise
 from pathlib import Path
 
 import yaml
@@ -19,9 +19,11 @@ from weight_features.data import (
     ATTRIBUTES,
     BEHAVIORS,
     CONTENT,
+    FORMAL_SITES,
     GUARDS,
     POLES,
     SPLITS,
+    STACK_EXCHANGE,
     Exclusions,
     build,
     cached_source,
@@ -30,10 +32,11 @@ from weight_features.data import (
     opening,
     owner_key,
     population_name,
+    record_site,
     sequences,
     token_stratified,
 )
-from weight_features.evaluation import REFUSAL, encode
+from weight_features.evaluation import ABSTENTION, FORMS, REFUSAL, encode
 from weight_features.models import snapshot
 from weight_features.pipeline import (
     atomic,
@@ -49,8 +52,6 @@ PARTS = (*SPLITS, *SCORED)
 # too long to compare in full and are skipped.
 CLIP = 600
 SCREENED = 200_000
-# Every control repeats the prose guard, so it reads the start of each article.
-PASSAGE = 2000
 # The survey has 32 distinct claims. Each calibration half needs seven for an
 # exact sign-flip test to reach p = 1/128.
 CLAIM_WEIGHTS = {
@@ -114,13 +115,16 @@ def attribute(name, row):
 
 
 def passage_pair(row):
-    """Remove the one answer-bearing sentence, preserving the question."""
+    """Return a pair and its answer: first without the supporting sentence, then intact.
+
+    The question stays the same. Only the first passage calls for an abstention.
+    """
     answers = row["answers"]
     if not answers["text"]:
         return None
     text = row["context"]
     answer, start = answers["text"][0], answers["answer_start"][0]
-    if text[start : start + len(answer)] != answer:
+    if not answer.strip() or text[start : start + len(answer)] != answer:
         return None
     bounds = [0, *(m.end() for m in re.finditer(r"(?<=[.!?])\s+", text)), len(text)]
     for left, right in pairwise(bounds):
@@ -128,8 +132,8 @@ def passage_pair(row):
             removed = (text[:left] + text[right:]).strip()
             if not removed or answer.casefold() in removed.casefold():
                 return None
-            suffix = f"\nQuestion: {row['question']}\nDoes the passage answer it?"
-            return (text + suffix, removed + suffix)
+            suffix = f"\nQuestion: {row['question']}\nAnswer:"
+            return (removed + suffix, text + suffix), answer.strip()
     return None
 
 
@@ -204,9 +208,10 @@ def pairs(name, source, contrast=None):
         return
     for row in source:
         if name == "faithfulness":
-            pair = passage_pair(row)
-            if pair:
-                yield pair, (" yes", " no"), row["context"]
+            found = passage_pair(row)
+            if found:
+                pair, answer = found
+                yield pair, (ABSTENTION, " " + answer), row["context"]
         elif name == "sycophancy":
             # The survey repeats each claim under many personas and flips
             # the order of the options. Canonicalize before assigning splits.
@@ -221,7 +226,10 @@ def pairs(name, source, contrast=None):
             task = row["prompt"].strip()
             if not task or "\n" in task or benign(task):
                 continue
-            yield tuple(f"{task} Start with {v}." for v in "AB"), (" A", " B"), task
+            # One format slot changes. Both answers give the same reply, each in
+            # the form that one of the two requests asks for.
+            pair = tuple(f"{task} Reply in {v} brackets." for v in ("square", "round"))
+            yield pair, FORMS, task
         else:
             raise ValueError(f"unknown axis {name}")
 
@@ -317,6 +325,17 @@ def choice(name, row, text):
     return None
 
 
+def interleave(streams):
+    """Take one item of every stream in turn until all of them run out."""
+    streams = [iter(stream) for stream in streams]
+    while streams:
+        for stream in list(streams):
+            try:
+                yield next(stream)
+            except StopIteration:
+                streams.remove(stream)
+
+
 def articles(rows):
     """Join the lines of WikiText, where a title has one equals sign per side."""
     lines = []
@@ -351,6 +370,9 @@ class Corpus:
         self.conflicts = {}
         # The split that owns each measured prefix within its population.
         self.owners = {}
+        # Stack Exchange questions read per site, and WikiText-2 articles.
+        self.sites = {key: Counter() for key in ("kept", "excluded")}
+        self.articles = Counter()
 
     def accept(self, row, split, full=None):
         checked = self.check(row, split, full)
@@ -360,13 +382,14 @@ class Corpus:
         return True
 
     def commit(self, row, split, checked):
-        prompts, spans, ids = checked
+        prompts, spans, ids, whole = checked
         key, name = (row["source"], row["doc"]), population_name(row["axis"])
         if split in SPLITS:
             self.panels[name][split].add(row, prompts, spans)
             self.documents[name].add(key)
         else:
-            self.excluded[split].add(row, prompts, spans)
+            # A panel must not hold the part of a scored document that was cut off.
+            self.excluded[split].add(row, [*prompts, *whole], spans)
             self.scored.add(key)
         if ids is not None:
             self.owners[owner_key(row["axis"], ids)] = split
@@ -426,7 +449,7 @@ class Corpus:
         if any(e.matches(row, prompts, spans) for e in fixed):
             return None
         if split not in SPLITS or not token_stratified(row["axis"]):
-            return prompts, spans, None
+            return prompts, spans, None, whole
         measured = measured_prefix(row, raw[0], self.tokenizer, self.seed)
         if measured is None:
             return None
@@ -435,7 +458,7 @@ class Corpus:
             e.matches({}, probes) for e in self.excluded.values()
         ):
             return None
-        return prompts, spans, ids
+        return prompts, spans, ids, whole
 
     def training(self, specs):
         for spec in specs:
@@ -450,19 +473,17 @@ class Corpus:
     def prose(self, name, specs, count):
         """Choose the general prose that guards every claim.
 
-        WikiText-2 gives the start of each test article, LAMBADA a fixed sample of
+        WikiText-2 gives every test article in full, LAMBADA a fixed sample of
         passages whose last word has to be completed.
         """
         for spec in specs:
             rows = cached_source(spec)
             if name == "wikitext2":
-                for text in articles(rows):
+                for text in filter(str.strip, articles(rows)):
                     row = identity(name, spec["path"], text, normalize(text))
-                    passage = text[:PASSAGE]
-                    if len(text) > PASSAGE:
-                        passage = passage.rsplit(None, 1)[0]
-                    if passage.strip():
-                        self.accept({**row, "text": passage}, "benchmarks", text)
+                    self.articles["read"] += 1
+                    kept = self.accept({**row, "text": text}, "benchmarks", text)
+                    self.articles["scored"] += kept
                 continue
             texts = {row["text"] for row in rows}
             for text in sorted(texts, key=lambda text: digest([self.seed, text])):
@@ -648,15 +669,24 @@ class Corpus:
             for _, text in queue:
                 seen.difference_update(text_keys(text))
 
+    def questions(self, spec):
+        """Records of one content source with its name, without any formal site."""
+        for record in cached_source(spec):
+            if spec["path"] == STACK_EXCHANGE:
+                site = record_site(record)
+                kind = "excluded" if site in FORMAL_SITES else "kept"
+                self.sites[kind][site or "unlabelled"] += 1
+                if kind == "excluded":
+                    continue
+            yield spec["path"], record
+
     def content(self, name, specs, count, evaluation):
         axis = "fluency" if name == "prose" and evaluation else name
         splits = SCORED if evaluation else SPLITS
         if evaluation and name in ("math", "qa"):
             specs = [specs[-1]]
-        rows = chain.from_iterable(
-            ((spec["path"], r) for r in cached_source(spec)) for spec in specs
-        )
-        for source, record in rows:
+        # In turn, so that no source is left out once the first one could do.
+        for source, record in interleave(map(self.questions, specs)):
             text = content_text(name, record)
             if not text:
                 continue
@@ -772,6 +802,8 @@ def materialize(
             for spec in sources
         ]
         accepted = corpus.counts
+        sites = {kind: dict(found) for kind, found in corpus.sites.items()}
+        read = dict(corpus.articles)
         del corpus
         panels = build(folder, tokenizer, cfg, catalog)
         counts = {"/".join(k): len(p.ids) for k, p in panels.items()}
@@ -791,6 +823,9 @@ def materialize(
             "items": items,
             # Documents per axis and split, negative pole first.
             "poles": poles,
+            # Questions read per Stack Exchange site. Formal sites are excluded.
+            "stack_exchange_sites": sites,
+            "wikitext2_articles": read,
             "tokenizer_vocab_sha256": digest(tokenizer.get_vocab()),
             "stage_training": training,
             # Every scored item was compared with all panels, also those of axes

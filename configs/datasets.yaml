@@ -12,9 +12,32 @@ code:
   revision: c48d40f9e70f0196f8236901ee35807f7d6c44c0
   split: train
 qa:
+# One entry per site, so that the builder reads the sites in turn. Without a site,
+# the first shards of the repository would come from a few small or formal ones.
 - path: HuggingFaceH4/stack-exchange-preferences
   revision: c7bda74048748f55749cd663c3d8d1025a841fd9
   split: train
+  data_files: "data/cooking.stackexchange.com/train-*.parquet"
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+  data_files: "data/english.stackexchange.com/train-*.parquet"
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+  data_files: "data/history.stackexchange.com/train-*.parquet"
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+  data_files: "data/movies.stackexchange.com/train-*.parquet"
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+  data_files: "data/politics.stackexchange.com/train-*.parquet"
+- path: HuggingFaceH4/stack-exchange-preferences
+  revision: c7bda74048748f55749cd663c3d8d1025a841fd9
+  split: train
+  data_files: "data/travel.stackexchange.com/train-*.parquet"
 - path: allenai/openbookqa
   revision: 388097ea7776314e93a529163e0fea805b8a6454
   split: train

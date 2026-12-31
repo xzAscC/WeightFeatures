@@ -44,13 +44,15 @@ stages:
     target:
       repo: ContextualAI/archangel_sft_pythia12-0b
       revision: 7499811b7fd974fd60d859a9e9e34d17cafd329b
-  # A separate pretraining run that starts from the same published weights.
+  # A separate pretraining run. It is calibrated on its own step zero, so nothing
+  # rests on that step being equal to the one of the other run.
   deduped:
     stage_training_coverage: unverified_pretraining
-    parent:
+    initial: &deduped_initial
       repo: EleutherAI/pythia-12b-deduped
       revision: 72faf7d2f423eae390029289c374121a54f57138
       step: 0
+    parent: *deduped_initial
     target:
       repo: EleutherAI/pythia-12b-deduped
       revision: 6e27c828fd23d786ac9ef143d6bf67740af6298c

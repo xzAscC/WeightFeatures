@@ -636,15 +636,16 @@ def test_preflight_rejects_a_model_that_cannot_fit(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "snapshot", lambda **spec: tmp_path)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     fake_gpus(monkeypatch, 40 << 30)
-    cfg = {"parent": {"repo": "x/y"}, "target": {"repo": "x/y"}, "triad": []}
+    keys = ("initial", "parent", "target")
+    cfg = {**{key: {"repo": "x/y"} for key in keys}, "triad": []}
     args = SimpleNamespace(command="track", device="cuda", layers=None)
     pipeline.preflight(args, cfg)
     # Two copies of this size need 54 GiB. Only some commands hold both.
     monkeypatch.setattr(pipeline, "parameter_count", lambda *a: 7_300_000_000)
     pipeline.preflight(args, cfg)
     for command, layers_, refused in (
-        ("shift", None, True),
-        ("shift", "all", True),
+        ("shift", None, False),
+        ("shift", "all", False),
         ("intervene", None, True),
         ("intervene", [1], False),
     ):
@@ -969,7 +970,7 @@ def test_intervention_options_keep_the_calibration_gate(tmp_path, monkeypatch, c
     monkeypatch.setattr(pipeline, "check_training", lambda *a: {"coverage": "verified"})
     seen = []
 
-    def execute(args, cfg, *rest):
+    def execute(args, cfg, *rest, **_):
         seen.append(cfg)
         return {"passed": True, "initial_step": 0, "step_zero_certified": True}
 
@@ -1205,7 +1206,7 @@ def test_weight_files_enter_the_fingerprint_of_their_own_command(
     monkeypatch.setattr(pipeline, "resolve_inputs", resolve)
     monkeypatch.setattr(pipeline, "check_training", lambda *a: {"coverage": "x"})
     result = {"passed": True, "initial_step": 0, "step_zero_certified": True}
-    monkeypatch.setattr(pipeline, "execute", lambda *a: dict(result))
+    monkeypatch.setattr(pipeline, "execute", lambda *a, **_: dict(result))
 
     def run(command):
         main([command, "--config", str(config), "--output", str(tmp_path)])

@@ -17,19 +17,18 @@ from .causal import (
     decide,
     direct,
     pack_spectrum,
-    pack_tensor,
     propose,
     prune,
     replication,
     retain,
     scoped,
+    screen_means,
     stiefel_null,
     summarize,
     unpack_spectrum,
-    unpack_tensor,
     verdict,
 )
-from .data import GUARDS, digest, token_stratified
+from .data import GUARDS, digest, pack_tensor, token_stratified, unpack_tensor
 from .experiments import run_model
 from .interventions import (
     Reads,
@@ -125,7 +124,7 @@ def fit_layer(target, index, spec, panels, name, cfg, save, *, keep):
 def parent_check(parent, index, spec, panels, name, cfg, save, bases):
     """The D2 contrast and rank-wise null of a frozen fit on the parent."""
     ranks = [*range(1, bases[0].size(1) + 1)]
-    b = replication(parent, index, spec, panels, name, cfg)
+    b = replication(parent, index, spec, panels, name, cfg, "parent", save)
     null = stiefel_null(
         parent, index, spec, panels, name, cfg, ranks, "parent", save, bases=bases
     )
@@ -255,7 +254,9 @@ class Calibration:
 
     components[row][layer] are frozen before. In each layer all triad rows are
     matched to the smallest energy that every one of them can reach. A probe
-    follows that energy and is skipped where the triad has none. betas[row]
+    follows that energy up to its own full edit, whatever its controls can reach,
+    and is skipped where the triad has none. shared_energy_matched[probe] tells
+    whether it reached the shared energy in all of its layers. betas[row]
     lists the layers that are edited. Reads are only collected if a later step
     still needs them, so a finished run needs no forward pass.
     """
@@ -273,6 +274,7 @@ class Calibration:
         self.reads = cache(self._reads)
         self.controls = {}
         self.betas = {name: {} for name in components}
+        self.shared_energy_matched = {n: True for n in components if n not in names}
         self.report = {}
         sign = 1 if mode == "transplant" else -1
         for ell in sorted({ell for found in components.values() for ell in found}):
@@ -295,16 +297,25 @@ class Calibration:
                 energy[name] = save("energy-" + digest(identity), reach)
             limits = {name: ceiling for name, (_, ceiling) in energy.items()}
             shared = min((limits[n] for n in here if n in names), default=None)
-            entry = {"attainable": limits, "target": shared, "zero_energy": []}
+            entry = {
+                "attainable": limits,
+                "target": shared,
+                "zero_energy": [n for n in here if limits[n] <= 0],
+                "skipped_probes": [],
+            }
             self.report[str(ell)] = entry
             for name in here:
-                target = 0.0 if shared is None else min(shared, limits[name])
+                full = energy[name][0]
+                target = min(shared or 0.0, full)
                 if target <= 0:
                     # This layer is dropped. It says nothing about the others.
-                    entry["zero_energy"].append(name)
+                    if name not in names and limits[name] > 0:
+                        entry["skipped_probes"].append(name)
                     continue
+                if name not in names:
+                    self.shared_energy_matched[name] &= full >= shared
 
-                def dose(name=name, ell=ell, target=target, full=energy[name][0]):
+                def dose(name=name, ell=ell, target=target, full=full):
                     layer = layers(edited())[ell]
                     comp = components[name][ell]
                     row = self.reads(name)[ell]
@@ -320,7 +331,11 @@ class Calibration:
             self.targets[name].key,
             name,
             ell,
-            [n for n, found in self.components.items() if ell in found],
+            [
+                [n, self.targets[n].key, found[ell].q.size(1)]
+                for n, found in self.components.items()
+                if ell in found
+            ],
             self.components[name][ell].q.size(1),
         ]
 
@@ -336,8 +351,11 @@ class Calibration:
         return dict(zip(found, rows, strict=True))
 
 
-def plain_effects(baseline, after, opts):
-    return {k: effect(k, baseline[k], after[k], **opts) for k in baseline}
+def plain_effects(baseline, after, opts, groups):
+    return {
+        k: effect(k, baseline[k], after[k], groups=groups.get(k), **opts)
+        for k in baseline
+    }
 
 
 def intervene_layers(
@@ -354,6 +372,8 @@ def intervene_layers(
     mode="ablate",
     save=direct,
     device=None,
+    evaluation_tier="proxy",
+    step_zero_certified=False,
 ):
     """Fit, trim, dose and score every row on all layers where it survives.
 
@@ -361,7 +381,9 @@ def intervene_layers(
     one. A transplant may give every row its own target of one shared parent.
     A code target outside the triad is a transfer probe. It is neither trimmed
     nor allowed to change the shared energy or the decision. guards names the
-    prose guards that score returns. No claim can pass without both of them.
+    prose guards that score returns. No claim can pass without both of them. A
+    formal one also needs every layer, evaluation_tier "full_benchmark" and
+    step_zero_certified, which state where the scores and the calibration come from.
     """
     names = list(cfg["triad"])
     probes = [name for name in targets if name not in names]
@@ -381,6 +403,12 @@ def intervene_layers(
     grid = cfg.get("beta_grid", [*GRID])
     if not grid or any(not 0 <= beta <= 1 for beta in grid):
         raise ValueError("invalid beta grid")
+    provenance = {
+        "evaluation_tier": evaluation_tier,
+        "full_layer_coverage": list(indices) == list(range(len(layers(parent)))),
+        "step_zero_certified": step_zero_certified,
+    }
+    groups = getattr(score, "groups", {})
     slot = Slot(device)
     rows = [*names, *probes]
     # The unedited parent is the same model for every target of a transplant.
@@ -412,7 +440,7 @@ def intervene_layers(
             return {k: values[k].tolist() for k in wanted}
 
         values = save("scores-" + digest([mode, wanted, identity]), compute)
-        return {k: torch.tensor(values[k]) for k in wanted}
+        return {k: torch.tensor(values[k], dtype=torch.double) for k in wanted}
 
     # Stage one. Every endpoint is fitted on its own discovery activations and
     # released before the next one is loaded.
@@ -426,7 +454,7 @@ def intervene_layers(
             def screen(m, group, key=key):
                 identity = ["gate", key, "current", group]
                 values = evaluate(gate_score, identity, lambda: m, gated)
-                return {k: values[k].double().mean().item() for k in gated}
+                return screen_means(values, gate_score)
 
             def compare(endpoint=endpoint, screen=screen):
                 # The replaced modules follow the device of the running model.
@@ -599,52 +627,59 @@ def intervene_layers(
             if name in comps:
                 whole[name][ell] = comps[name]
 
-    # Stage three. Freeze controls and all working doses on the unedited model
-    # before any evaluation label is read. The rows without trimming get doses by
-    # the same rule and are scored once, because trimming can lower cross-effects.
+    # Stage three. Freeze controls, all working doses and the active rows on the
+    # unedited model before any evaluation label is read. The rows without trimming
+    # get doses by the same rule and are scored once, because trimming can lower
+    # cross-effects.
     opts = {"seed": cfg["seed"], "draws": cfg["bootstraps"], "transplant": transplant}
     calibration = partial(
         Calibration, edited, targets, panels, cfg, names, bases, mode, save
     )
+    trimmed = any(retained[name] for name in names)
+    ranks = {n: {ell: c.q.size(1) for ell, c in retained[n].items()} for n in rows}
     if any(whole[name] for name in names):
         plain = calibration(whole, "unpruned")
+    else:
+        plain = None
+    if trimmed:
+        working_point = calibration(retained, "ceiling")
+        betas, report["calibration"] = working_point.betas, working_point.report
+        retained = {
+            name: {ell: comp for ell, comp in found.items() if ell in betas[name]}
+            for name, found in retained.items()
+        }
+    active = [name for name in rows if retained[name]]
+    if plain is not None and any(plain.betas.values()):
         baseline = evaluate(score, ["evaluation", role, origin, "baseline"], edited)
         report["unpruned"] = {
             name: {
-                "layers": list(betas),
-                "doses": {str(ell): beta for ell, beta in betas.items()},
+                "layers": list(doses),
+                "doses": {str(ell): beta for ell, beta in doses.items()},
                 "cells": plain_effects(
                     baseline,
                     evaluate(
                         score,
                         [
                             *("evaluation", role, "unpruned", targets[name].key, name),
-                            [[ell, *plain.identity(name, ell)] for ell in betas],
-                            list(betas.values()),
+                            [[ell, *plain.identity(name, ell)] for ell in doses],
+                            list(doses.values()),
                         ],
                         edited,
-                        edits=[(ell, whole[name][ell], b) for ell, b in betas.items()],
+                        edits=[(ell, whole[name][ell], b) for ell, b in doses.items()],
                     ),
                     opts,
+                    groups,
                 ),
             }
-            for name, betas in plain.betas.items()
-            if betas
+            for name, doses in plain.betas.items()
+            if doses
         }
-    if not any(retained[name] for name in names):
+    if not trimmed:
         infos = [info for fit in report["fit"].values() for info in fit.values()]
         if all(info.get("reason") == "no update" for info in infos):
             return {**report, "status": "no update"}
         kind = "gate-aligned" if any(i["validated"] for i in infos) else "validated"
         return {**report, "status": f"no {kind} component"}
-    ranks = {n: {ell: c.q.size(1) for ell, c in retained[n].items()} for n in rows}
-    working_point = calibration(retained, "ceiling")
-    betas, report["calibration"] = working_point.betas, working_point.report
-    retained = {
-        name: {ell: comp for ell, comp in found.items() if ell in betas[name]}
-        for name, found in retained.items()
-    }
-    active = [name for name in rows if retained[name]]
     if not any(name in names for name in active):
         return {**report, "status": "zero energy"}
 
@@ -748,7 +783,12 @@ def intervene_layers(
                     baseline[col],
                     after[col],
                     *(
-                        torch.stack([torch.as_tensor(x[col]) for x in spaces[space]])
+                        torch.stack(
+                            [
+                                torch.as_tensor(x[col], dtype=torch.double)
+                                for x in spaces[space]
+                            ]
+                        )
                         for space in ("full", "within")
                     ),
                 )
@@ -772,20 +812,21 @@ def intervene_layers(
                 cells[name] = result
                 report["dose"][name] = {**point, "layers": chosen, "curve": curve}
             if dose in doses:
-                scores = summarize(result, opts)
+                scores = summarize(result, opts, groups)
                 curve.append({**point, "dose": dose[0], "scores": scores})
     matched = {name: report["dose"][name]["matched"] for name in active}
     for name in probes:
         if name in cells:
             report["probe"] = {
                 name: {
-                    **summarize(cells.pop(name), opts),
+                    **summarize(cells.pop(name), opts, groups),
                     "controls_matched": matched[name],
+                    "shared_energy_matched": working_point.shared_energy_matched[name],
                 }
             }
     # An unmatched control is weaker than the edit and proves nothing.
     reached = all(matched[name] for name in cells)
-    return {**report, **decide(cells, names, reached, opts)}
+    return {**report, **decide(cells, names, reached, opts, groups, provenance)}
 
 
 def score_control(

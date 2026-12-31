@@ -1,6 +1,5 @@
 """Freeze edits on discovery/replication, calibrate, then score held-out items."""
 
-import base64
 from collections import defaultdict
 
 import torch
@@ -11,9 +10,12 @@ from .data import (
     GUARDS,
     REFUSAL,
     SPLITS,
-    Panel,
+    concept_panel,
     digest,
+    pack_tensor,
+    population_name,
     token_stratified,
+    unpack_tensor,
 )
 from .evaluation import (
     behavior,
@@ -23,8 +25,10 @@ from .evaluation import (
     document_bits,
     text_start,
 )
-from .experiments import coordinates, draw_blocks, run_model
+from .experiments import draw_blocks, observe, run_model
 from .interventions import (
+    balanced_mean,
+    certify,
     dissociation,
     dose_grid,
     edit,
@@ -48,6 +52,7 @@ from .subspaces import (
     orthonormal,
     paired_contrast,
     remove_shared,
+    template_halves,
     token_contrast,
 )
 
@@ -73,12 +78,8 @@ def contrast(sample, name, y, shuffle):
                 label[idx] = label[idx[torch.randperm(len(idx), generator=shuffle)]]
         return token_contrast(y[keep], tokens[keep], label[keep])
     templates = sample.templates
-    half = torch.zeros_like(templates)
     # Random halves are frozen across null draws and both F orientations.
-    rng = torch.Generator().manual_seed(0)
-    for t in templates.unique():
-        idx = torch.where(templates == t)[0]
-        half[idx[torch.randperm(len(idx), generator=rng)[::2]]] = 1
+    half = template_halves(templates)
     if shuffle is not None:
         order = torch.randint(2, (len(templates), 1), generator=shuffle)
         y = y.reshape(-1, 4, y.size(1))
@@ -209,23 +210,6 @@ def verdict(u, q, b, null):
     return {"trace": trace, "null95": threshold, "p": p, "validated": validated}
 
 
-def pack_tensor(x):
-    """Exact JSON form of a small tensor."""
-    x = x.detach().cpu().contiguous()
-    data = base64.b64encode(x.numpy().tobytes()).decode()
-    return {"dtype": str(x.dtype).removeprefix("torch."), "shape": [*x.shape]} | {
-        "data": data
-    }
-
-
-def unpack_tensor(row):
-    data = bytearray(base64.b64decode(row["data"]))
-    dtype = getattr(torch, row["dtype"])
-    if not data:
-        return torch.empty(row["shape"], dtype=dtype)
-    return torch.frombuffer(data, dtype=dtype).reshape(row["shape"])
-
-
 def pack_spectrum(spec):
     """Store the basis itself. A repeated SVD may return other signs."""
     factors = {key: pack_tensor(getattr(spec, key)) for key in ("u", "s", "v")}
@@ -237,11 +221,26 @@ def unpack_spectrum(row):
     return Spectrum(**factors, gap=row["gap"], rank=row["rank"])
 
 
-def replication(model, index, spec, panels, name, cfg):
+def observed_splits(model, index, spec, panels, name, cfg, role, save, splits):
+    """Native projections of whole splits, stored in parts.
+
+    The four content domains read one population, so they share the same parts.
+    """
+    samples = [sample_splits(panels, name)[SPLITS.index(s)] for s in splits]
+    label = f"{role}-{index}-{population_name(name)}"
+    layer = layers(model)[index]
+    found = observe(
+        model, layer, samples, [spec.v], cfg, None, save, label, splits=splits
+    )
+    return [x for x, _ in found[0]]
+
+
+def replication(model, index, spec, panels, name, cfg, role="current", save=direct):
     """The D2 contrast in the left singular coordinates of spec."""
     samples = sample_splits(panels, name)[1:]
-    layer = layers(model)[index]
-    x = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0][0][0]
+    (x,) = observed_splits(
+        model, index, spec, panels, name, cfg, role, save, SPLITS[1:2]
+    )
     return statistic(samples[0], name, x * spec.s.double().cpu())
 
 
@@ -264,7 +263,7 @@ def validate_component(
     discovery split selected the component, and evaluated on model.
     """
     if b is None:
-        b = replication(model, index, spec, panels, name, cfg)
+        b = replication(model, index, spec, panels, name, cfg, role, save)
     ranks = [comp.q.size(1)]
     null = stiefel_null(
         model, index, spec, panels, name, cfg, ranks, role, save, fit_model=fit_model
@@ -298,19 +297,20 @@ def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=
         return None, {**empty, "reason": "no update"}, None
     if only_context and not token_stratified(name):
         return None, {**empty, "reason": "parallel layer-zero MLP"}, None
-    layer = layers(model)[index]
     samples = sample_splits(panels, name)
     seed = int(digest([cfg["seed"], index, name])[:15], 16)
-    observed = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0]
+    fitted, tested = observed_splits(
+        model, index, spec, panels, name, cfg, "current", save, SPLITS[:2]
+    )
     scale = spec.s.double().cpu()
-    y = observed[0][0] * scale
+    y = fitted * scale
     if only_context:
         residual = y - group_means(y, samples[0].axis(name).tokens)
         if residual.square().sum() <= 1e-10 * y.square().sum():
             return None, {**empty, "reason": "no contextual variation"}, None
     try:
         a = statistic(samples[0], name, y)
-        b = statistic(samples[1], name, observed[1][0] * scale)
+        b = statistic(samples[1], name, tested * scale)
     except ValueError as exc:
         if str(exc) not in ("no matched tokens", "template missing a split"):
             raise
@@ -332,12 +332,47 @@ def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=
     return comp, {"rank": m, "singular_gap": spec.gap, "eigen_gap": comp.gap}, b
 
 
+# Scored openings per attribute in the protocol of the pilot.
+PILOT_ITEMS = 200
+
+
+def evaluation_tier(rows, triad, classifiers, guards):
+    """Whether these items are the benchmarks on which a claim may rest.
+
+    Only the pilot qualifies: its attributes are scored on generated text by the
+    classifiers that rewarded the runs, next to whole WikiText-2 articles and
+    LAMBADA. The two-choice probes of all other axes are proxies. A caller with an
+    external benchmark suite passes its own scorer and states the tier.
+    """
+    counts = defaultdict(int)
+    for row in rows:
+        counts[row["axis"]] += 1
+        if row["axis"] == "wikitext2" and row.get("doc") != digest(row["text"]):
+            return "proxy"
+    pilot = all(
+        name in ATTRIBUTES and name in classifiers and counts[name] >= PILOT_ITEMS
+        for name in triad
+    )
+    complete = set(guards) >= set(GUARDS) and all(counts[name] for name in GUARDS)
+    return "full_benchmark" if pilot and complete else "proxy"
+
+
+def benchmark_groups(rows):
+    """Number the benchmark of every item in order of appearance."""
+    codes = {}
+    return [
+        codes.setdefault(row.get("benchmark", row.get("source")), len(codes))
+        for row in rows
+    ]
+
+
 def scorer(rows, tokenizer, names, classifiers=None):
     """Return per-item probabilities or tied correctness on fixed choices.
 
     classifiers maps an axis to its pipeline and continuation_scores options.
     WikiText-2 returns the bits and bytes of each document, so that they can be
-    summed before their ratio is taken.
+    summed before their ratio is taken. The groups of the returned function name the
+    benchmark of each item, so that benchmarks can be weighted equally.
     """
     classifiers = classifiers or {}
     if "risk" in classifiers:
@@ -366,7 +401,8 @@ def scorer(rows, tokenizer, names, classifiers=None):
                 values[name] = torch.tensor(
                     continuation_scores(
                         model, tokenizer, prompts, classifier, **options
-                    )
+                    ),
+                    dtype=torch.double,
                 )
                 continue
             if name == "wikitext2" and items[name]:
@@ -398,9 +434,10 @@ def scorer(rows, tokenizer, names, classifiers=None):
                     results.append(float(a > b) + 0.5 * float(a == b))
             if not results:
                 raise ValueError(f"missing benchmark: {name}")
-            values[name] = torch.tensor(results)
+            values[name] = torch.tensor(results, dtype=torch.double)
         return values
 
+    score.groups = {name: benchmark_groups(items[name]) for name in names}
     return score
 
 
@@ -421,11 +458,7 @@ def fixture_score(
 
 def calibration_panel(panels, name):
     """The documents that contain the concept, or both poles of an attribute."""
-    if name not in CONTENT:
-        return panels[name, "calibration"]
-    cal = panels["content", "calibration"]
-    wanted = CONTENT.index(name)
-    return Panel([x for x, d in zip(cal.ids, cal.domains, strict=True) if d == wanted])
+    return concept_panel(panels, name, "calibration")
 
 
 def read_calibration(model, layer, panel, cfg):
@@ -579,13 +612,22 @@ def intervene(
     guards=GUARDS,
     mode="ablate",
     save=direct,
+    evaluation_tier="proxy",
+    step_zero_certified=False,
 ):
     """Edit one layer. Layers edited together are handled by joint.py.
 
     guards names the prose guards that score returns. Without both of them the
-    effects are reported, but no claim can pass.
+    effects are reported, but no claim can pass. evaluation_tier and
+    step_zero_certified state where the scores and the calibration come from.
     """
-    save = scoped(save, cfg.get("target"), index)
+    save = scoped(save, mode, cfg.get("target"), index)
+    groups = getattr(score, "groups", {})
+    provenance = {
+        "evaluation_tier": evaluation_tier,
+        "full_layer_coverage": len(layers(parent)) == 1,
+        "step_zero_certified": step_zero_certified,
+    }
     names = cfg["triad"]
     gated = [*dict.fromkeys([*names, "fluency", "code"])]
     columns = [*gated, *guards]
@@ -601,11 +643,11 @@ def intervene(
             return {k: values[k].tolist() for k in wanted}
 
         values = save(key, compute)
-        return {k: torch.tensor(values[k]) for k in wanted}
+        return {k: torch.tensor(values[k], dtype=torch.double) for k in wanted}
 
     def screen(m, group):
         values = evaluate(gate_score, m, ["gate", "current", group], gated)
-        return {key: values[key].double().mean().item() for key in gated}
+        return screen_means(values, gate_score)
 
     gate = group_gate(current, parent, screen)
     report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
@@ -711,7 +753,10 @@ def intervene(
             report["unpruned"][name] = {
                 "layers": [index],
                 "doses": {str(index): beta},
-                "cells": {k: effect(k, baseline[k], after[k], **opts) for k in columns},
+                "cells": {
+                    k: effect(k, baseline[k], after[k], groups=groups.get(k), **opts)
+                    for k in columns
+                },
             }
     if not frozen:
         validated = any(info["validated"] for info in report["fit"].values())
@@ -787,32 +832,44 @@ def intervene(
                 reached[name] = all(row["matched"] for row in details)
                 report["dose"][name] = {**point, "curve": curve}
             if beta in grid:
-                point["scores"] = summarize(cells, opts)
+                point["scores"] = summarize(cells, opts, groups)
                 curve.append(point)
-    return {**report, **decide(rows, names, all(reached.values()), opts)}
+    matched = all(reached.values())
+    return {**report, **decide(rows, names, matched, opts, groups, provenance)}
 
 
-def decide(rows, names, controls_matched, opts):
+def screen_means(values, score):
+    """Mean score per column, where every benchmark of a concept counts the same."""
+    groups = getattr(score, "groups", {})
+    return {key: balanced_mean(x, groups.get(key)).item() for key, x in values.items()}
+
+
+def decide(rows, names, controls_matched, opts, groups=None, provenance=None):
     """Report the claim that the edited rows support, next to all their cells.
 
     Only three edited rows form a triad. The cells of fewer rows are partial, and
-    their decision covers a double dissociation or a selective effect.
+    their decision covers a double dissociation or a selective effect. Without the
+    provenance of a complete run the claim stays statistical.
     """
-    found = dissociation(rows, names, controls_matched=controls_matched, **opts)
+    found = dissociation(
+        rows, names, controls_matched=controls_matched, groups=groups, **opts
+    )
+    found = certify(found, **(provenance or {}))
     decision = {key: value for key, value in found.items() if key != "cells"}
     if len(rows) == 3:
         return {"decision": decision, "triad": found}
     return {"decision": decision, "partial": found["cells"]}
 
 
-def summarize(cells, opts):
+def summarize(cells, opts, groups=None):
     """Effects and intervals of one row against both kinds of controls."""
     plain = {key: value for key, value in opts.items() if key != "transplant"}
+    groups = groups or {}
 
     def compare(col, base, edited, control):
         if col in GUARDS:
             return guard(col, base, edited, control, **plain)
-        return joint_bootstrap(base, edited, control, **opts)
+        return joint_bootstrap(base, edited, control, groups=groups.get(col), **opts)
 
     return {
         col: {

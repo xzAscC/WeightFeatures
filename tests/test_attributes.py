@@ -699,13 +699,21 @@ def test_shift_reads_one_attribute_population(tmp_path, capsys):
         return json.loads(capsys.readouterr().out)
 
     default, explicit = run(), run("--axis", "content")
-    assert default == explicit and "axis" not in default["result"]
+    assert default == explicit and default["result"]["axis"] == "content"
     toxic, formal = run("--axis", "toxicity"), run("--axis", "formality")
     assert toxic["result"]["axis"] == "toxicity"
     assert toxic["result"]["max_error"] < 1e-6
     assert len({default["path"], toxic["path"], formal["path"]}) == 3
     assert toxic["result"]["energies"] != formal["result"]["energies"]
-    for bad in ("if", "math", "honesty"):
+    # One content domain reads its own quarter of the pooled panel.
+    domains = [run("--axis", name)["result"] for name in CONTENT]
+    assert [row["sums"]["count"] for row in domains] == [96] * 4
+    assert default["result"]["sums"]["count"] == 4 * 96
+    for i, order in enumerate(default["result"]["sums"]["orderings"]):
+        for key, value in order.items():
+            parts = [row["sums"]["orderings"][i][key] for row in domains]
+            assert value == pytest.approx(sum(parts), rel=1e-5, abs=1e-7)
+    for bad in ("risk", "honesty"):
         with pytest.raises(SystemExit):
             run("--axis", bad)
     with pytest.raises(SystemExit):

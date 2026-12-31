@@ -84,18 +84,34 @@ class PoliteHub:
         raise ValueError("too many Hub redirects")
 
 
+def published_hash(info):
+    """An empty checksum and the value that the Hub lists for a file."""
+    if "lfs" in info:
+        return hashlib.sha256(), info["lfs"]["sha256"]
+    return hashlib.sha1(f"blob {info['size']}\0".encode()), info["blobId"]
+
+
+def cached(path, info):
+    """Whether the local bytes are the published ones. Equal sizes prove nothing."""
+    if not path.is_file() or path.stat().st_size != info["size"]:
+        return False
+    checksum, expected = published_hash(info)
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            checksum.update(chunk)
+    if checksum.hexdigest() == expected:
+        return True
+    print("cached file differs from the Hub, downloading again:", path.name, flush=True)
+    return False
+
+
 def download(hub, url, path, info, prompt_only=False):
     """Verify the original bytes and publish atomically, redacting PKU in flight."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and (prompt_only or path.stat().st_size == info["size"]):
+    # The redacted copy of a prompt-only file has no published hash.
+    if path.is_file() if prompt_only else cached(path, info):
         return
-    if "lfs" in info:
-        checksum, expected = hashlib.sha256(), info["lfs"]["sha256"]
-    else:
-        checksum, expected = (
-            hashlib.sha1(f"blob {info['size']}\0".encode()),
-            info["blobId"],
-        )
+    checksum, expected = published_hash(info)
     count = 0
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         tmp = Path(output.name)
@@ -394,11 +410,12 @@ def model_specs(args, cfg):
 
     An explicit stage or revision restricts the transfer to that pair.
     """
-    commands = ("sanity", "track") if args.only in ("models", "all") else (args.only,)
+    # Every command on a pair identifies its gate by the initial weights.
+    commands = ("sanity",) if args.only == "sanity" else ("sanity", "track")
     specs = [
         cfg[key]
         for command in commands
-        if command != "tokenizer"
+        if args.only != "tokenizer"
         for key in checkpoint_keys(command, cfg)
     ]
     if args.only in ("models", "all") and not restricted(args):
@@ -406,7 +423,7 @@ def model_specs(args, cfg):
         specs += [
             row[key]
             for row in stage_rows(raw)
-            for key in ("parent", "step0", "target")
+            for key in ("initial", "parent", "step0", "target")
             if key in row
         ]
     return distinct(specs)

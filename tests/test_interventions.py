@@ -382,6 +382,7 @@ def test_cancelling_trace_ties_do_not_validate(monkeypatch):
 def test_stiefel_draws_equal_to_the_observation_do_not_validate(monkeypatch):
     from weight_features import causal
     from weight_features.data import fixture
+    from weight_features.experiments import coordinates
     from weight_features.pipeline import tiny_model
 
     cfg = {"axes": ["risk"], "seed": 7, "eval": 4, "pool_block": 2, "n": 5, "batch": 64}
@@ -389,7 +390,7 @@ def test_stiefel_draws_equal_to_the_observation_do_not_validate(monkeypatch):
     spec = svd(layers(model)[1].W_down)
     monkeypatch.setattr(causal, "stiefel", lambda d, k, rng: spec.v)
     samples = [panels["risk", s] for s in ("discovery", "replication")]
-    x = causal.coordinates(model, layers(model)[1], samples, [spec.v], cfg, None)[0][0]
+    x = coordinates(model, layers(model)[1], samples, [spec.v], cfg, None)[0][0]
     a, b = [
         causal.statistic(p, "risk", y * spec.s.double())
         for p, (y, _) in zip(samples, x, strict=True)
@@ -772,9 +773,11 @@ def test_component_null_resume_and_no_matched_strata(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError):
         run(interrupt)
     assert run(cache) == run(causal.direct)
-    assert len(set(computed)) == len(computed) == 6
-    for prefix in ("stiefel", "permutation"):
-        assert sum(k.startswith(prefix) for k in computed) == 3
+    # The observed forward pass of each half is stored before any null block.
+    assert len(set(computed)) == len(computed) == 8
+    for prefix, count in (("observed", 2), ("stiefel", 3), ("permutation", 3)):
+        assert sum(k.startswith(prefix) for k in computed) == count
+    assert all(k.startswith("observed") for k in computed[:2])
 
 
 @torch.no_grad()

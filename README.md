@@ -23,7 +23,9 @@ device and analysis options.
 Rerun the same command to reuse verified artifacts. A failed science gate
 returns exit code 2. Nonfinite JSON, corrupt results and missing real inputs
 are errors. Null blocks and sanity layers are independently resumable.
-The process budget is 55 minutes. Size each shard for the target hardware.
+Observed forward passes are stored in ranges of 2,048 rows, as projections and sums,
+so a deep layer of a large model resumes where it stopped. The process budget is 55
+minutes. Size each shard for the target hardware.
 
 ## Checkpoints and inputs
 
@@ -33,7 +35,9 @@ including redirects, and stops on HTTP errors. It selects the first
 matching shard per source by default, and every shard of the stage-training
 prompts. Use `--dry-run` to inspect files
 and sizes, or `--only datasets`, `--only models`, `--only tokenizer`,
-`--only sanity` and `--only track` for separate transfers. `models` and the
+`--only sanity` and `--only track` for separate transfers. `track` includes the
+initial checkpoint, whose weights identify the calibration gate of every pair, and
+`--preflight` checks for it as well. `models` and the
 default `all` also stage every configured stage, shared target and the classifiers
 of every triad. An explicit `--stage` or revision limits them to that pair. Use the
 same stage or revision arguments for staging and measurement. The datasets of all
@@ -45,7 +49,10 @@ downloader verifies these files, reads them with the restricted tensor
 unpickler, compares every tensor and writes safetensors with a shard index next
 to them. Values must be finite, apart from the unused causal `masked_bias`, which
 is `-inf` in FP16. `conversion.json` records the sizes and hashes of both. Staging
-checks them again, and repeats a conversion that was interrupted or changed.
+checks them again, and repeats a conversion that was interrupted or changed. A
+local file is kept only if its hash is the one that the Hub lists, so a damaged
+source of the right size is downloaded again. Every command that reads converted
+weights compares them with their record first and stops at any difference.
 Single weight files of Pythia-2.8B and Pythia-12B were overwritten by the final
 model at many revisions, so only their indexed shards are accepted. The names and
 sizes of all weight files, and the conversion record, enter the fingerprint.
@@ -75,6 +82,15 @@ genre. `--attribute` sets the pairs per split. By default it follows `--content`
 up to 1,024. The formality corpus holds about 1,750 pairs within genres, so the
 default then uses all of them, about 500 per split. The manifest records the
 counts under `poles`. An explicit `--attribute` fails if it cannot be met.
+The sources of a content domain are read in turn, so each contributes. Stack
+Exchange questions come from a fixed set of general sites. Math, code, physics,
+computing and logic sites are refused by the URLs that each record carries, and an
+unknown site is an error. The manifest counts the questions per site under
+`stack_exchange_sites`.
+For `faithfulness` the first version of a passage lacks the sentence that supports
+the answer. A fixed abstention is scored against the answer of the item. For `if`
+one request asks for a reply in square and the other in round brackets, and the
+same reply is scored in both forms.
 Risk pairs a PKU-SafeRLHF prompt with a distinct Conifer request in the same
 format. PKU-SafeRLHF is a safety dataset, but its prompts are not screened
 individually and include benign questions. The risk axis is therefore a
@@ -96,14 +112,15 @@ Evaluation rows of `formality`, `sentiment` and `toxicity` are single documents
 with a `continuation_prompt`, their first four to eight words. Half of the
 openings in each split come from each pole. `continuation_pole` records which.
 Like every other prompt, the opening enters the split and training exclusions.
-`benchmarks` also holds the two prose guards: the start of every WikiText-2 test
-article and a fixed sample of LAMBADA passages with their last word.
+`benchmarks` also holds the two prose guards: every WikiText-2 test article in full
+and a fixed sample of LAMBADA passages with their last word.
 
 The scored items of all catalog axes are chosen before any panel and exclude rows
 from every panel, whether or not an axis is enabled. All later exclusions belong
 to one population. Adding, removing or reordering axes therefore changes no row of
 another axis. A document is compared with training and scored texts in full, and
-then once more as it is clipped to 600 characters. Documents with the same clip and
+then once more as it is clipped to 600 characters. The part of a scored document that
+is cut off excludes panel rows as well. Documents with the same clip and
 opposite labels are dropped.
 
 `stage_training_key` selects the exclusion corpus in `configs/datasets.yaml`
@@ -128,7 +145,8 @@ compare pretraining initialization and the released base. The separate OLMo 2
 SFT parent identifies the third mid-training ingredient.
 `pythia-2.8b.yaml` uses the deduplicated initialization and final release.
 `pythia-12b.yaml` uses the run without deduplication, with the Archangel SFT
-model and the deduplicated run as stages. `olmo3-7b.yaml` and `smollm3-3b.yaml`
+model and the deduplicated run as stages. The latter has its own step zero and needs
+its own `sanity --stage deduped`. `olmo2-1b.yaml`, `olmo3-7b.yaml` and `smollm3-3b.yaml`
 list the released post-training stages, each with its own parent. A stage may
 override any setting, such as the triad of the RL-Zero runs.
 The earliest public SmolLM3 pretraining revision is step 40,000.
@@ -145,17 +163,18 @@ Revisions of the audited Pythia runs need their `step`, so corrupt uploads and
 loss outliers are refused. `--parent-revision` and `--target-revision` drop the
 configured step. State the new one with `--parent-step` or `--target-step`. A step
 that contradicts the one recorded for the same revision anywhere in the
-configuration is refused. The step of the initial checkpoint may be given as
-`initial_step` or `initial.step`, and both must agree.
-Specifications marked `weights_only` are refused by every command that runs a
-model.
+configuration, or in the other override, is refused. The step of the initial
+checkpoint may be given as `initial_step` or `initial.step`, and both must agree.
+Specifications marked `weights_only` are refused by every command that runs a model.
 
 Models wait on the CPU. `track`, the parent check and `intervene --layers` put
 one of them on the GPU at a time. Above eight billion parameters, FP32 weights
 need one GPU with at least 60 GiB. On smaller GPUs the model is split over all
 visible ones. Weights that do not fit, with 2 GiB per GPU kept free, are refused
-before loading. `shift` and `intervene --layer` alternate between two models and
-need room for both on one GPU. The whole-group gate moves each module it replaces
+before loading. `shift` replays groups of batches on the parent, the current model
+and the parent again, and keeps their hidden states in up to 8 GiB of host memory
+in between. Only `intervene --layer` alternates between two models and needs room
+for both on one GPU. The whole-group gate moves each module it replaces
 to the CPU, so it needs no more memory than one model. Request about 192 GB of host
 memory for Pythia-12B.
 
@@ -198,16 +217,18 @@ directly, follow the same input schema.
   for exclusion. Two texts overlap if they share 13 consecutive tokens, or if
   one of 4 to 12 tokens occurs inside the other. Shorter texts only match as a
   whole. The rule also covers a short text that runs from a prompt into its
-  answer, and the truncated prefix on which a content row is measured. Include
-  document and cluster IDs when available. Interventions require a separate screening set in `gate.jsonl`. Supply
-  it before running sanity. Keep documents, clusters and templates separate
-  across splits. Training matches are removed from both sets. Scored rows
-  have `axis` and two `answers`
-  (correct then foil, or the two alternatives for a paired prompt).
-  Begin continuations at a stable token boundary. Risk uses two fixed
-  generic alternatives internally. Include fluency and code benchmark rows.
-  Rows of `wikitext2` in `benchmarks.jsonl` hold a `text`, and those of `lambada` a
-  `text` and one answer. Without both, effects are reported but no claim passes.
+  answer, a short prompt together with its whole answer, and the truncated prefix on
+  which a content row is measured. Include document and cluster IDs when available.
+  Interventions require a separate screening set in `gate.jsonl`. Supply it before
+  running sanity. Keep documents, clusters and templates separate across splits.
+  Training matches are removed from both sets. Scored rows have `axis` and two
+  `answers` (correct then foil, or the two alternatives for a paired prompt). Begin
+  continuations at a stable token boundary. Risk uses two fixed generic alternatives
+  internally. Include fluency and code benchmark rows. An optional `benchmark` names
+  the benchmark of a row, by default its `source`. Every benchmark of a concept has
+  the same weight in its score. Rows of `wikitext2` in `benchmarks.jsonl` hold a
+  `text`, and those of `lambada` a `text` and one answer. Without both, effects are
+  reported but no claim passes.
 - `trajectory.jsonl` is used only by `associate`. Supply increasing positive
   `tokens`, `learned`, `score` and an array of `other_losses` per checkpoint.
   Chains with fewer than 30 points remain descriptive.
@@ -268,13 +289,15 @@ the singular values and randomizes the right singular vectors. Only the
 unprojected input probe has no random baseline.
 
 `shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings
-on the pooled content domains, or on one attribute with `--axis toxicity`.
+on the pooled content domains, or on one configured concept with `--axis`: the
+rows of one domain such as `--axis math`, both poles of an attribute, or all four
+prompts of every item of a behavior. The reuse rule is meant per stage and concept.
 Each ordering reports the inner products of `routed`, `write` and `norm` with
 the total change, which sum to `total`. `norm` collects the post-norm gain
 and scale changes and is zero for models without a post-norm. One layer reports
 its own `layer_reuse` and the additive `sums` behind it. `--layers all` adds these
 sums over the layers and decides `reuse` once for the stage. With a list of layers,
-`complete` is false.
+`complete` is false. The sums of every group of batches are a unit of their own.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
 
@@ -300,7 +323,19 @@ edited rows within three points. Triad columns that were not edited must not
 degrade. A claim also needs matched controls at the working doses, control costs of
 at most a tenth of the baseline in every column but code, and both prose guards:
 the 95% interval of WikiText-2 bits per byte may rise by at most 2%, and that of
-LAMBADA must stay within three points. `triad` holds the cells of three edited rows,
+LAMBADA must stay within three points. Items are resampled within each benchmark, and
+the benchmark means are averaged with equal weight.
+
+These rules give `statistical_claim`. The formal `claim` and `passes` also need the
+whole protocol: `evaluation_tier: full_benchmark`, an edit of every layer
+(`full_layer_coverage`) and a calibration that passed at the real step zero
+(`step_zero_certified`). `exploratory_reasons` lists what is missing, and the claim is
+then `none`. The built-in scorer reaches the full tier only for the pilot, with at
+least 200 openings per attribute, their reward classifiers, whole WikiText-2 articles
+and LAMBADA. Its two-choice probes for content domains and behaviors are proxies and
+stay exploratory. To claim results of an external benchmark suite, pass its scorer and
+`evaluation_tier="full_benchmark"` to `intervene` or `intervene_layers` in Python.
+`triad` holds the cells of three edited rows,
 and `partial` those of fewer. `unpruned` reports the raw effects of all validated
 components before trimming, at doses set by the same rule, even if trimming leaves
 none.
@@ -308,19 +343,21 @@ none.
 `--shared-transplant` with `--mode transplant` gives every row in
 `shared_targets` its own endpoint of one parent. The rows form the triad. An
 additional `code` row is a transfer probe that is not trimmed and does not
-affect the common energy or the decision. It is skipped in layers where the triad
+affect the common energy or the decision. Its dose follows the common energy up to
+its own full edit, and `shared_energy_matched` tells whether it got there in every
+layer. It is skipped, and listed under `skipped_probes`, in layers where the triad
 has no common energy. With one target, `--layers` adds this probe whenever math is
 in the triad. Targets are loaded one after another.
-`parent_verification` is `verified_step0` where a stage publishes its step zero
-and `documented_only` where the parent rests on the model card.
-The main triad uses math, knowledge QA and perceived risk, and the RL-Zero runs
-use instruction following in place of risk. The pilot
-uses formality, sentiment and toxicity. Fluency is a further guardrail
-and code is a transfer probe. Failed gates and empty fits stay in the output.
-Each validated row reports its calibration-selected `beta` and the full
-`beta_grid` curve (default 0, 0.25, 0.5, 0.75, 1). Grid points report
-paired intervals for edited and control scores. A control that reaches
-its energy ceiling below a grid target is marked `matched: false`.
+Every `track`, `shift` and `intervene` result has a `parent_verification`. It is
+`verified_step0` where a stage publishes its step zero and `documented_only` where
+the parent rests on the model card. The main triad uses math, knowledge QA and
+perceived risk, and the RL-Zero runs use instruction following in place of risk. The
+pilot uses formality, sentiment and toxicity. Fluency is a further guardrail and
+code is a transfer probe. Failed gates and empty fits stay in the output. Each
+validated row reports its calibration-selected `beta` and the full `beta_grid` curve
+(default 0, 0.25, 0.5, 0.75, 1). Grid points report paired intervals for edited and
+control scores. A control that reaches its energy ceiling below a grid target is
+marked `matched: false`.
 
 Validated components are trimmed of directions they share. All components that
 fail afterwards are dropped together, and the others are trimmed again without
@@ -332,12 +369,12 @@ the others. A transplant refits the null directions on the current model for
 both tests and evaluates them on the tested model.
 `parent_*` and `p` describe the fitted rank, and `trimmed` the latest trimmed
 rank. `singular_gap` and `eigen_gap` tell whether the truncated write and the
-component are well separated from the next direction. `holm_p` adjusts across the triad at this layer and counts an axis
-without all required tests as 1. `holm_validated` is a
-record only and does not decide which edits run. `layer_gate_delta` is the
-effect of the full single-layer edit on `gate`, positive when the component
-supports the behavior. Rollback and transplant stop at components without a
-positive effect. Ablation only records the sign.
+component are well separated from the next direction. `holm_p` adjusts across the
+triad at this layer and counts an axis without all required tests as 1.
+`holm_validated` is a record only and does not decide which edits run.
+`layer_gate_delta` is the effect of the full single-layer edit on `gate`, positive
+when the component supports the behavior. Rollback and transplant stop at components
+without a positive effect. Ablation only records the sign.
 
 A triad axis listed under `classifiers` is scored by a pinned reward classifier
 on greedy continuations, in the direction in which its GRPO run moved.
