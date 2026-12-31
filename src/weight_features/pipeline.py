@@ -31,6 +31,7 @@ from .models import (
     check_layers,
     check_pair,
     classifier_files,
+    content_hash,
     intact_files,
     layers,
     load_checkpoint,
@@ -39,7 +40,6 @@ from .models import (
     snapshot,
     stored_write,
     verify_parent,
-    weight_files,
 )
 from .selectivity import TOP_POOLS
 from .spectral import sqnr, svd
@@ -67,8 +67,9 @@ CODE_SCOPE = {
     "associate": COMMON,
     "prepare-data": COMMON,
     "trace": TRACE,
-    "ablate-bands": TRACE | {"ablation", "interventions", "dose"},
-    "pathway-gate": TRACE | {"mediation", "interventions", "dose", "scoring", "causal"},
+    "ablate-bands": TRACE | {"ablation", "interventions", "dose", "joint", "causal"},
+    "pathway-gate": TRACE
+    | {"mediation", "interventions", "dose", "scoring", "causal", "joint"},
     "select-pilot-step": COMMON | {"pilot"},
     "analyze-trajectories": TRACE | {"trajectories"},
 }
@@ -396,7 +397,7 @@ def configure(
     cfg = yaml.safe_load(path.read_text())
     if cfg.get("top_pool", "all") not in TOP_POOLS:
         raise ValueError("unknown top pool")
-    cfg.pop("_verified_rotation", None)
+    cfg.pop("_gate", None)
     validate_fixture(cfg)
     overrides = {
         "parent": (parent_revision, parent_step),
@@ -476,8 +477,31 @@ def parse_layers(text):
     return found
 
 
+def pilot_specs(cfg):
+    return {
+        f"{name}/{step}": {"repo": row["repo"], "revision": rev}
+        for name, row in cfg.get("pilot_checkpoints", {}).items()
+        for step, rev in row["revisions"].items()
+    }
+
+
+def joint_mode(cfg, layers=None):
+    return layers is not None or any(
+        k in cfg
+        for k in (
+            "shared_targets",
+            "layers",
+            "band",
+            "pathway",
+            "controls_at_working_only",
+        )
+    )
+
+
 def checkpoint_specs(command, cfg):
     """Name every configured checkpoint that a command loads."""
+    if command == "select-pilot-step" and not cfg.get("fixture"):
+        return {"parent": cfg["parent"], **pilot_specs(cfg)}
     keys = checkpoint_keys(command, cfg)
     specs = {key: cfg[key] for key in keys if key in cfg}
     if command == "intervene" and "shared_targets" in cfg:
@@ -506,7 +530,7 @@ def accessed_specs(command, cfg):
     """
     if command in ("prepare-data", "associate"):
         return {}
-    if command in ("trace", "ablate-bands", "pathway-gate"):
+    if command == "trace":
         return checkpoint_specs(command, cfg)
     return {**checkpoint_specs("sanity", cfg), **checkpoint_specs(command, cfg)}
 
@@ -520,6 +544,28 @@ def reject_weights_only(command, cfg):
             raise ValueError(f"{command} needs activations of weights-only {name}")
 
 
+def verify_tokenizers(cfg):
+    from transformers import AutoTokenizer
+
+    def load(spec):
+        return AutoTokenizer.from_pretrained(
+            snapshot(**spec, tokenizer=True),
+            local_files_only=True,
+            trust_remote_code=False,
+        )
+
+    base = load(cfg["tokenizer"])
+    if cfg.get("native_think"):
+        native = load(cfg["target"])
+        if not native.chat_template or native.get_vocab() != base.get_vocab():
+            raise ValueError("Think tokenizer vocabulary mismatch or missing template")
+        native.apply_chat_template(
+            [{"role": "user", "content": "Question"}],
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+
+
 def preflight(args, cfg):
     if cfg.get("fixture"):
         return
@@ -530,35 +576,45 @@ def preflight(args, cfg):
         raise RuntimeError("GPU unavailable")
     for name, spec in specs.items():
         root = snapshot(**spec)
-        for path in [root / "config.json", *weight_files(root, spec["repo"])]:
+        for path in [root / "config.json", *intact_files(root, spec["repo"])]:
             if not path.is_file():
                 raise FileNotFoundError(path)
         if cuda and name in loaded:
             # Fail before minutes of loading if the weights cannot fit.
             size = parameter_count(root, spec["repo"])
             balanced(size, args.device)
-            if (
-                args.command == "intervene"
-                and args.layers is None
-                and "shared_targets" not in cfg
-            ):
+            if args.command == "intervene" and not joint_mode(cfg, args.layers):
                 check_pair(size, args.device)
-    if args.command == "intervene":
-        for spec in active_classifiers(cfg).values():
+    if "tokenizer" in cfg and args.command != "associate":
+        verify_tokenizers(cfg)
+    if args.command in (
+        "intervene",
+        "select-pilot-step",
+        "pathway-gate",
+    ) and not getattr(args, "likelihood_data", None):
+        for spec in (
+            cfg["classifiers"]
+            if args.command == "select-pilot-step"
+            else active_classifiers(cfg)
+        ).values():
             classifier_files(spec)
 
 
 def weight_identity(spec):
     """Name the weight files that a command reads.
 
-    Published files are immutable at a revision and only their sizes enter.
-    Converted ones are not, so they must match the hashes of their record, which
-    enters as well.
+    Bind actual file bytes as well as the revision and conversion record.
     """
     root = snapshot(**spec)
     record = root / "conversion.json"
+    files = intact_files(root, spec["repo"])
     return {
-        "files": {p.name: p.stat().st_size for p in intact_files(root, spec["repo"])},
+        "files": {p.name: p.stat().st_size for p in files},
+        "sha256": {
+            p.name: content_hash(p)
+            for p in [*files, root / "config.json"]
+            if p.is_file()
+        },
         "conversion": file_hash(record) if record.is_file() else None,
     }
 
@@ -756,10 +812,7 @@ def resolve_inputs(args, cfg):
                 excluded.add(record, *sequences(record, tokenizer))
             for record in screening[2]["gate"]:
                 excluded.add(record, *sequences(record, tokenizer))
-            suite = load_suite(args.likelihood_data, tokenizer, excluded)
-            inputs["likelihood"] = digest(suite)
-            inputs["sources"] = file_hash(SOURCES)
-            screening[2]["likelihood"] = suite
+            native = None
             if cfg.get("native_think"):
                 native = AutoTokenizer.from_pretrained(
                     snapshot(**cfg["target"], tokenizer=True),
@@ -770,15 +823,26 @@ def resolve_inputs(args, cfg):
                     raise ValueError("Think tokenizer vocabulary mismatch")
                 screening[2]["native_tokenizer"] = native
                 inputs["native_template"] = digest(native.chat_template)
-            from .scoring import options
+            from .data import register
+            from .scoring import rendered_sequences
 
+            suite = load_suite(args.likelihood_data, tokenizer, excluded, native)
+            inputs["likelihood"] = digest(suite)
+            inputs["sources"] = file_hash(SOURCES)
+            screening[2]["likelihood"] = suite
             for row in suite:
-                if row["benchmark"] == "wikitext2":
-                    plain = {"text": row["text"]}
-                else:
-                    prompt, steps, answers, _ = options(row)
-                    plain = {"text": prompt + steps, "answers": answers}
-                screening[0].add(row, *sequences(plain, tokenizer))
+                screening[0].add(row, *rendered_sequences(row, tokenizer, native))
+                register(
+                    screening[1],
+                    ("template", row.get("template", "likelihood-" + row["benchmark"])),
+                    "benchmarks",
+                )
+                if native is not None and row["benchmark"] in ("gsm8k", "numinamath"):
+                    register(
+                        screening[1],
+                        ("template", inputs["native_template"]),
+                        "benchmarks",
+                    )
         panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
         items = screening[2]
         inputs["weights"] = {
@@ -814,6 +878,7 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
             path.unlink()
 
     save.discard = remove
+    save.exists = lambda name: (out / "parts" / cmd / (name + ".json")).is_file()
 
     if cmd == "select-pilot-step":
         from .pilot import select_pilot
@@ -871,13 +936,23 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
         report.update(
             step_zero_certified=bool(start == 0 and report["passed"]),
             initial_step=start,
-            haar_rotation_certified=False,
+            step_zero_alignment_certified=None,
+            synthetic_haar_certified=False,
+            certification_tier="real_step0"
+            if start == 0
+            else "synthetic_haar_no_step0",
         )
-        if panels and start and report["passed"] and args.head is None:
+        if (
+            panels
+            and ("content", "discovery") in panels
+            and "math" in cfg["axes"]
+            and args.head is None
+        ):
             from .trace import verify_rotation
 
-            report["haar"] = verify_rotation(initial, panels, cfg)
-            report["haar_rotation_certified"] = report["haar"]["passed"]
+            report["haar"] = verify_rotation(initial, panels, cfg, save)
+            for field in ("step_zero_alignment_certified", "synthetic_haar_certified"):
+                report[field] = report["haar"][field]
         return report
     if cmd == "track":
         parent, current = checkpoints(cfg, device)
@@ -921,9 +996,7 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
 
         names = [*cfg["triad"], "fluency", "code"]
         shared = "shared_targets" in cfg
-        joint = shared or any(
-            k in cfg for k in ("layers", "band", "pathway", "controls_at_working_only")
-        )
+        joint = joint_mode(cfg)
         if not joint:
             parent, current = checkpoints(cfg, device)
             index = cfg["layer"]
@@ -967,7 +1040,12 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
         provenance = {
             "evaluation_tier": tier,
             "step_zero_certified": certified,
-            "haar_rotation_certified": cfg.get("_verified_rotation", False),
+            "synthetic_haar_certified": cfg.get("_gate", {}).get(
+                "synthetic_haar_certified", False
+            ),
+            "step_zero_alignment_certified": cfg.get("_gate", {}).get(
+                "step_zero_alignment_certified"
+            ),
             "data_verified": verified,
         }
         if joint:
@@ -1018,6 +1096,98 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
     raise ValueError(cmd)
 
 
+def fingerprint(args, cfg, inputs, code, kind, mode, *, sanity=False):
+    config, sources = cfg.copy(), inputs
+    if sanity:
+        # Sanity never scores text, so one gate serves every classifier.
+        sources = {
+            k: v
+            for k, v in inputs.items()
+            if k not in ("classifiers", "likelihood", "sources", "native_template")
+        }
+        if "weights" in inputs:
+            # Nor does it read the pair that a later command compares.
+            sources["weights"] = {
+                k: v for k, v in inputs["weights"].items() if k == "initial"
+            }
+        for field in (
+            "lineage",
+            "transition_kind",
+            "native_think",
+            "readout_mode",
+            "model",
+            "no_step0",
+            "layer",
+            "layers",
+            "axis",
+            "triad",
+            "controls",
+            "bootstraps",
+            "beta_grid",
+            "shared_targets",
+            "plant_layer",
+            "target",
+            "parent",
+            "step0",
+            "classifier",
+            "classifiers",
+            "stage_training_coverage",
+            "stage_training_key",
+            "stages",
+            "default_stage",
+            "sft_parent",
+        ):
+            config.pop(field, None)
+    dev = args.device
+    if dev.startswith("cuda"):
+        dev = torch.device(dev).type
+    if sanity:
+        for option in ("pathway", "band", "controls_at_working_only"):
+            config.pop(option, None)
+    return digest(
+        [
+            config,
+            sources,
+            code_hash("sanity") if sanity else code,
+            args.head,
+            kind,
+            mode,
+            dev,
+        ]
+    )
+
+
+def calibration_gate(args, cfg, inputs, *, required=True):
+    if not required:
+        inputs = {**inputs, "weights": {"initial": weight_identity(cfg["initial"])}}
+    gate_key = fingerprint(args, cfg, inputs, None, "mlp", "ablate", sanity=True)
+    path = args.output / gate_key / "sanity.json"
+    gate = shard(path, "sanity", gate_key, None) if path.exists() else None
+    if required and (not gate or not gate["passed"]):
+        raise ValueError("run and pass sanity for this configuration first")
+    if not gate:
+        return {"fingerprint": gate_key, "passed": False}
+    return {
+        "fingerprint": gate_key,
+        "digest": digest(gate),
+        **{
+            k: gate[k]
+            for k in (
+                "passed",
+                "step_zero_certified",
+                "initial_step",
+                "synthetic_haar_certified",
+                "step_zero_alignment_certified",
+                "certification_tier",
+                "detection_limit",
+                "layer0_identity",
+                "estimator_limit",
+            )
+            if k in gate
+        },
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=COMMANDS)
@@ -1027,6 +1197,12 @@ def main(argv=None):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--stage")
     parser.add_argument("--model")
+    parser.add_argument("--readout-mode", choices=("anchors", "all"), default="anchors")
+    parser.add_argument(
+        "--time-limit", type=int, default=3300, help="seconds, 0 disables the alarm"
+    )
+    parser.add_argument("--site-window", type=int, default=4)
+    parser.add_argument("--capture-rows", type=int, default=1024)
     parser.add_argument("--likelihood-data", type=Path)
     parser.add_argument(
         "--band", choices=("leading", "subleading", "band10_20", "full")
@@ -1076,6 +1252,8 @@ def main(argv=None):
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--top-pool", choices=TOP_POOLS)
     args = parser.parse_args(argv)
+    if args.time_limit < 0 or min(args.site_window, args.capture_rows) < 1:
+        parser.error("invalid time or capture limits")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
     if args.layers is not None and args.command not in ("intervene", "shift"):
@@ -1136,8 +1314,19 @@ def main(argv=None):
                     "step": point["step"],
                     "revision": point["revision"],
                 }
+                cfg["stage_training_coverage"] = "unverified_pretraining"
+                cfg.pop("stage_training_key", None)
+                cfg.pop("step0", None)
             elif name == "olmo3-7b" and args.likelihood_data:
-                cfg["native_think"] = True
+                cfg["native_think"] = bool(
+                    args.stage and args.stage.startswith("think_")
+                )
+            cfg["lineage"] = {
+                **spec["post_training"],
+                "pretraining_repo": spec["repo"],
+                "stage": args.stage if args.command == "pathway-gate" else None,
+                "joint_pre_post_allowed": spec["post_training"]["same_run"],
+            }
     if (
         args.command == "select-pilot-step"
         and not cfg.get("fixture")
@@ -1170,6 +1359,18 @@ def main(argv=None):
         cfg.pop("layer", None)
         cfg["layers"] = args.layers
     cfg["raw"] = args.raw
+    if args.command in (
+        "trace",
+        "shift",
+        "pathway-gate",
+        "ablate-bands",
+        "sanity",
+        "intervene",
+        "track",
+    ):
+        cfg.update(site_window=args.site_window, capture_rows=args.capture_rows)
+    if args.command == "trace":
+        cfg["readout_mode"] = args.readout_mode
     if args.top_pool:
         cfg["top_pool"] = args.top_pool
     if args.command not in ("track", "sanity") and args.head is not None:
@@ -1189,10 +1390,10 @@ def main(argv=None):
     cudnn = torch.backends.cudnn.allow_tf32
 
     def expired(*_):
-        raise TimeoutError("shard exceeded 55 minutes")
+        raise TimeoutError(f"shard exceeded {args.time_limit} seconds")
 
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(3300)
+    signal.alarm(args.time_limit)
     try:
         # TF32 rounds matmul inputs to 10 mantissa bits on recent GPUs.
         torch.set_float32_matmul_precision("highest")
@@ -1229,73 +1430,38 @@ def main(argv=None):
                 args.data, inputs
             )
 
-        def fingerprint(kind, mode, *, sanity=False):
-            config, sources = cfg.copy(), inputs
-            if sanity:
-                # Sanity never scores text, so one gate serves every classifier.
-                sources = {k: v for k, v in inputs.items() if k != "classifiers"}
-                if "weights" in inputs:
-                    # Nor does it read the pair that a later command compares.
-                    sources["weights"] = {
-                        k: v for k, v in inputs["weights"].items() if k == "initial"
-                    }
-                for field in (
-                    "layer",
-                    "layers",
-                    "axis",
-                    "triad",
-                    "controls",
-                    "bootstraps",
-                    "beta_grid",
-                    "shared_targets",
-                    "plant_layer",
-                    "target",
-                    "parent",
-                    "step0",
-                    "classifier",
-                    "classifiers",
-                    "stage_training_coverage",
-                    "stage_training_key",
-                    "stages",
-                    "default_stage",
-                    "sft_parent",
-                ):
-                    config.pop(field, None)
-            dev = args.device
-            if dev.startswith("cuda"):
-                dev = torch.device(dev).type
-            if sanity:
-                for option in ("pathway", "band", "controls_at_working_only"):
-                    config.pop(option, None)
-            return digest(
-                [
-                    config,
-                    sources,
-                    code_hash("sanity") if sanity else code,
-                    args.head,
-                    kind,
-                    mode,
-                    dev,
-                ]
+        gate = None
+        if args.command in (
+            "track",
+            "shift",
+            "intervene",
+            "ablate-bands",
+            "pathway-gate",
+        ) and not cfg.get("fixture"):
+            gate = calibration_gate(args, cfg, inputs)
+            manifest = args.data / "manifest.json"
+            inputs.update(
+                calibration=gate,
+                built_data=built_data(args.data, inputs),
+                manifest=file_hash(manifest) if manifest.is_file() else None,
             )
-
-        key = fingerprint(args.kind, args.mode, sanity=args.command == "sanity")
+        key = fingerprint(
+            args,
+            cfg,
+            inputs,
+            code,
+            args.kind,
+            args.mode,
+            sanity=args.command == "sanity",
+        )
         folder = args.output / key
         path = folder / (args.command + ".json")
-        gate = None
-        if args.command in ("track", "shift", "intervene") and not cfg.get("fixture"):
-            gate_key = fingerprint("mlp", "ablate", sanity=True)
-            gate_path = args.output / gate_key / "sanity.json"
-            if gate_path.exists():
-                gate = shard(gate_path, "sanity", gate_key, None)
-            if not gate or not gate["passed"]:
-                raise ValueError("run and pass sanity for this configuration first")
 
         def compute():
             certified = gate is not None and gate["step_zero_certified"]
             run_config = cfg
-            if gate and gate.get("haar_rotation_certified"):
-                run_config = {**cfg, "_verified_rotation": True}
+            if gate:
+                run_config = {**cfg, "_gate": gate}
             result = execute(
                 args,
                 run_config,
@@ -1309,15 +1475,17 @@ def main(argv=None):
                 result["stage_training"] = training
             if gate is not None:
                 result["calibration_gate"] = {
-                    "fingerprint": gate_key,
-                    "step_zero_certified": gate["step_zero_certified"],
-                    "initial_step": gate["initial_step"],
-                    **(
-                        {"haar_rotation_certified": gate["haar_rotation_certified"]}
-                        if "haar_rotation_certified" in gate
-                        else {}
-                    ),
+                    k: v for k, v in gate.items() if k not in ("digest", "passed")
                 }
+                result["calibration_digest"] = gate["digest"]
+            if args.command in ("ablate-bands", "pathway-gate"):
+                result.update(
+                    checkpoints=checkpoint_specs(args.command, cfg),
+                    lineage=cfg.get("lineage"),
+                    mlp_read_only=True,
+                    pretraining_coverage_verified=False,
+                )
+                result.setdefault("calibration_gate", None)
             return result
 
         partial = args.command == "sanity" and args.layer is not None

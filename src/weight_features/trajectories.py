@@ -2,12 +2,13 @@
 
 import itertools
 import json
+from dataclasses import dataclass
 from functools import partial
 
 import torch
 
 from .data import CONTENT, digest, unpack_tensor
-from .models import stored_write
+from .models import snapshot, stored_write
 from .panelstats import (
     alignment,
     common_grid,
@@ -17,8 +18,8 @@ from .panelstats import (
     provenance,
     shapley_credit,
 )
-from .sites import canonical, site_gauge, sites
-from .spectral import band_range, fast_svd
+from .sites import canonical, canonical_input, sites, value_gauge
+from .spectral import band_range, blockwise, fast_svd, quantization_floor, sqnr
 from .trace import TABLE, WRITE_BANDS, adjusted, model_at, schedule, seed
 
 
@@ -27,7 +28,7 @@ def trace_path(root, name, n):
 
 
 def load_traces(root, table, fixture, code):
-    from .pipeline import shard
+    from .pipeline import shard, weight_identity
 
     traces = {}
     for name, spec in table["models"].items():
@@ -40,8 +41,15 @@ def load_traces(root, table, fixture, code):
             path = trace_path(root, name, n)
             if not path.exists():
                 continue
-            obj = json.loads(path.read_text())
-            row = shard(path, "trace", obj["fingerprint"], None)
+            identity = (
+                None
+                if fixture
+                else {"target": weight_identity(checkpoint(point, spec["repo"]))}
+            )
+            protocol = json.loads(path.read_text())["result"]["protocol"]
+            row = shard(path, "trace", digest([protocol, name, point, identity]), None)
+            if row["weight_identity"] != identity:
+                raise ValueError("trajectory weights changed")
             if (
                 row["point"] != point
                 or row["model"] != name
@@ -59,40 +67,186 @@ def load_traces(root, table, fixture, code):
     return grid, traces
 
 
-def matrix_at(cfg, row, key, device):
+@dataclass
+class Write:
+    weight: torch.Tensor
+    scale: torch.Tensor | None = None
+    values: torch.Tensor | None = None
+    gauge: torch.Tensor | None = None
+    post: bool = False
+
+    def matrix(self, ref):
+        """Express this write in the input checkpoint's metric, head by head."""
+        if ref.values is None:
+            w = self.weight.float()
+            return (w if ref.scale is None else w * ref.scale).double()
+        if self is ref:
+            return canonical(self.weight, ref.gauge)
+        # O_i (V_i V_j^T) L_j^-T, without materializing dense per-head OV.
+        cross = self.values.double() @ ref.values.double().mT
+        right = torch.linalg.solve_triangular(ref.gauge, cross.mT, upper=False)
+        return blockwise(right, self.weight.double().T).T
+
+    def inputs(self, raw, origin=None):
+        if self.values is None:
+            return (
+                raw.double()
+                if self.scale is None
+                else raw.double() / self.scale[:, None]
+            )
+        if origin is not None and origin is not self:
+            # Project the minimum-norm residual representative of the source
+            # contrast into the frozen parent value rows.
+            x = raw.double().reshape(*origin.gauge.shape[:2], -1)
+            lifted = torch.cholesky_solve(x, origin.gauge)
+            raw = (
+                (self.values.double() @ origin.values.double().mT) @ lifted
+            ).reshape_as(raw)
+        return canonical_input(raw, self.gauge)
+
+
+def head_order(write, ref):
+    """Align whole query heads to the fixed endpoint by Frobenius cosine of OV.
+
+    The Gram blocks avoid allocating one residual-by-residual matrix per head.
+    Repeated GQA value rows belong to distinct output slices.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    count, h, _ = ref.values.shape
+
+    def norms(w):
+        return w.matrix(w).reshape(-1, count, h).square().sum((0, 2)).sqrt()
+
+    target = norms(ref)
+    order = target.argsort(descending=True)
+    if write is ref:
+        return order
+    out = ref.weight.double().T @ write.weight.double()
+    v = ref.values.double().flatten(0, 1) @ write.values.double().flatten(0, 1).T
+    score = (out * v).reshape(count, h, count, h).sum((1, 3))
+    score = score / (target[:, None] * norms(write)).clamp_min(1e-30)
+    _, cols = linear_sum_assignment(score[order].cpu().numpy(), maximize=True)
+    return torch.as_tensor(cols, device=out.device)
+
+
+def ordered(write, order):
+    count, h, _ = write.values.shape
+    w = write.weight.reshape(-1, count, h)[:, order].flatten(1)
+    return Write(
+        w, values=write.values[order], gauge=write.gauge[order], post=write.post
+    )
+
+
+def orient(write):
+    """Fix the remaining orthogonal freedom for shared random frames."""
+    h = write.values.size(1)
+    frame = torch.linalg.solve_triangular(
+        write.gauge, write.values.double(), upper=False
+    )
+    q, r = torch.linalg.qr(frame[:, :, :h])
+    return q * torch.where(r.diagonal(dim1=1, dim2=2) < 0, -1.0, 1.0)[:, None, :]
+
+
+def checkpoint(point, repo):
+    return {"repo": repo, **{k: point[k] for k in ("step", "revision")}}
+
+
+def read_write(spec, key, device, *, raw=False):
+    """Read one write and its value or gating factors from safetensors."""
     index, kind = key.split("/")
-    if cfg.get("fixture"):
-        model = model_at(cfg, row["point"], device)
-        w = next(s.W_down for s in sites(model, kind) if s.name == key)
+    index = int(index)
+    config = json.loads((snapshot(**spec) / "config.json").read_text())
+    neox = config["model_type"] == "gpt_neox"
+    post = config["model_type"] in ("olmo2", "olmo3")
+    w = stored_write(spec, index, kind).to(device)
+    if post:
+        norm = stored_write(spec, index, kind + "_norm")
+        if norm.numel() != len(w) or not torch.isfinite(norm).all():
+            raise ValueError("invalid post-norm weight")
+    if kind == "down":
+        scale = None
+        if not neox and not raw:
+            scale = (
+                stored_write(spec, index, "up")
+                .to(device=device, dtype=torch.float32)
+                .norm(dim=1)
+            )
+            if not (scale > 0).all():
+                raise ValueError("zero up row")
+        return Write(w, scale=scale, post=post)
+    heads = config["num_attention_heads"]
+    h = w.size(1) // heads
+    value = stored_write(spec, index, "value").to(device=device, dtype=torch.float32)
+    if neox:
+        values = value.reshape(heads, 3, h, -1)[:, 2]
     else:
-        spec = {
-            "repo": row["repo"],
-            **{k: row["point"][k] for k in ("step", "revision")},
-        }
-        w = stored_write(spec, int(index), kind).to(device=device, dtype=torch.float32)
-    meta = row["sites"][key]
-    if meta["scale"] is not None:
-        w = w * unpack_tensor(meta["scale"]).to(w)
-    gauge = unpack_tensor(meta["gauge"]).to(device) if meta["gauge"] else None
-    return canonical(w, gauge)
+        groups = value.size(0) // h
+        if heads % groups:
+            raise ValueError("invalid GQA group size")
+        values = value.reshape(groups, h, -1).repeat_interleave(heads // groups, 0)
+    return Write(w, values=values, gauge=value_gauge(values), post=post)
+
+
+def fixture_write(model, key):
+    site = next(s for s in sites(model, key.split("/")[1]) if s.name == key)
+    if site.kind == "down":
+        return Write(site.W_down)
+    values = torch.stack([site.layer.factors(p)[1] for p in range(site.heads)])
+    return Write(site.W_down, values=values, gauge=value_gauge(values))
+
+
+def matrix_at(cfg, row, key, device):
+    if cfg.get("fixture"):
+        return fixture_write(model_at(cfg, row["point"], device), key)
+    return read_write(
+        checkpoint(row["point"], row["repo"]), key, device, raw=cfg["raw"]
+    )
 
 
 def frozen_provenance(anchors, old, new, directions, names, key):
-    """Freeze D1 endpoint contrasts projected onto post-training update read bands."""
-    delta = canonical(new.W_down - old.W_down, site_gauge(old)).to(anchors[0])
-    _, s, v = fast_svd(delta)
+    """One parent metric for all increments, the update and the endpoint contrasts."""
+    directions = [
+        old.inputs(c.contiguous(), anchors[-1]) for c in directions.split(1, 1)
+    ]
+    anchors = [a.matrix(old) for a in anchors]
+    parent, child = old.matrix(old), new.matrix(old)
+    if old.gauge is not None:
+        q = orient(old)
+        anchors = [canonical(a, q) for a in anchors]
+        parent, child = canonical(parent, q), canonical(child, q)
+        directions = [blockwise(q.mT, c) for c in directions]
+    multiplier = 1.0
+    if old.post:
+        multiplier = (parent.norm() / child.norm()).item()
+        child = child * multiplier
+    delta = child - parent
+    scale = old.scale
+    if old.gauge is not None:
+        scale = old.gauge.norm(dim=2).flatten()
+    floor = quantization_floor(new.weight, old.weight, scale) * max(1.0, multiplier)
+    ratio = sqnr(new.weight, old.weight)
+    _, s, v = fast_svd(delta, quant_floor=floor)
     bases = {}
     for band in WRITE_BANDS:
         lo, hi = band_range(len(s), min(delta.shape), band)
         q = v[:, lo:hi]
         for i, name in enumerate(names):
-            r = q @ (q.T @ directions[:, i : i + 1])
+            r = q @ (q.T @ directions[i])
             bases[f"{name}/{band}"] = r / r.norm() if r.norm() > 1e-12 else r[:, :0]
-    return provenance(
-        [b - a for a, b in itertools.pairwise(anchors)],
-        bases,
-        rng=torch.Generator(device=delta.device).manual_seed(seed("provenance", key)),
-    )
+    return {
+        "sqnr": ratio,
+        "sqnr_undecided": ratio < 10,
+        "quantization_floor": floor,
+        "rank": len(s),
+        "bands": provenance(
+            [b - a for a, b in itertools.pairwise(anchors)],
+            bases,
+            rng=torch.Generator(device=delta.device).manual_seed(
+                seed("provenance", key)
+            ),
+        ),
+    }
 
 
 def shared_rotations(matrix, frame, draws, key):
@@ -121,121 +275,259 @@ def shared_rotations(matrix, frame, draws, key):
 
 
 def site_credits(rows, grid, key, cfg, pair, device):
-    cell = [rows[n]["sites"][key]["axes"] for n in grid]
-    names = sorted(cell[0])
+    cells = [rows[n]["sites"][key]["axes"] for n in grid]
+    names = sorted(cells[0])
+    model = cfg["model"]
+    weights = [matrix_at(cfg, rows[n], key, device) for n in grid]
+    raw = [
+        torch.stack([unpack_tensor(cell[a]["nu_raw"]) for a in names], 2).to(device)
+        for cell in cells
+    ]
+    rotations = None
+    if weights[0].values is not None:
+        orders = [head_order(w, weights[-1]) for w in weights]
+        weights = [ordered(w, p) for w, p in zip(weights, orders, strict=True)]
+        raw = [
+            x.reshape(2, len(p), -1, len(names))[:, p].flatten(1, 2)
+            for x, p in zip(raw, orders, strict=True)
+        ]
+        rotations = [orient(w) for w in weights]
     nu = torch.stack(
-        [torch.stack([unpack_tensor(c[a]["nu"]) for a in names], 2) for c in cell]
-    ).to(device=device, dtype=torch.double)
-    nu = torch.nn.functional.normalize(nu, dim=2)
-    t, _, d, k = nu.shape
-    _, frame = torch.linalg.qr(nu.permute(2, 0, 1, 3).reshape(d, -1))
-    frames = frame.reshape(len(frame), t, 2 * k).unbind(1)
-    values, placebo, null, anchors = [], [], [], []
-    for i, n in enumerate(grid):
-        m = matrix_at(cfg, rows[n], key, device)
-        if pair and n in (1, 12, 86):
-            anchors.append(m)
-        q, rot = shared_rotations(
-            m, frames[i], cfg.get("rotation_draws", 1000), seed(key, cfg["seed"])
-        )
-        null.append(rot.cpu())
-        x = nu.permute(1, 2, 0, 3).reshape(2, d, -1)
-        a, b = x
-        values.append(
+        [
             torch.stack(
-                [alignment(m, a, b), alignment(m, a, a), alignment(m, b, b)]
-            ).reshape(3, t, k)
+                [
+                    torch.cat([w.inputs(c.contiguous()) for c in x.split(1, 1)], 1)
+                    for x in row
+                ]
+            )
+            for w, row in zip(weights, raw, strict=True)
+        ]
+    )
+    valid = torch.tensor(
+        [[cell[a]["valid"] for a in names] for cell in cells], device=device
+    )
+    valid &= (nu.norm(dim=2) > 1e-12).all(1)
+    nu = torch.nn.functional.normalize(
+        nu.transpose(-1, -2).contiguous(), dim=-1
+    ).transpose(-1, -2)
+    t, _, d, k = nu.shape
+    draws = cfg.get("rotation_draws", 1000)
+    null = nu.new_empty(draws, t, k)
+    rotated = torch.empty_like(nu)
+    # A separate fixed frame per concept keeps its draw sequence independent
+    # of the number and order of other concepts.
+    stable = nu
+    if rotations:
+        stable = torch.stack(
+            [
+                torch.stack(
+                    [
+                        torch.cat(
+                            [blockwise(q.mT, c.contiguous()) for c in x.split(1, 1)], 1
+                        )
+                        for x in pair_nu
+                    ]
+                )
+                for q, pair_nu in zip(rotations, nu, strict=True)
+            ]
         )
-        ar, br = (q @ frame).reshape(d, t, 2, k).permute(2, 0, 1, 3).reshape(2, d, -1)
-        placebo.append(alignment(m, ar, br).reshape(t, k))
-    x, h1, h2 = torch.stack(values, 1)
-    indices = torch.arange(1, t)
+    for col, name in enumerate(names):
+        frame = torch.linalg.qr(stable[:, :, :, col].reshape(2 * t, d).T).R
+        rng_key = seed(cfg["seed"], model, key, name, "full")
+        for i, ref in enumerate(weights):
+            matrix = ref.matrix(ref)
+            if rotations:
+                matrix = canonical(matrix, rotations[i])
+            pair_frame = frame[:, 2 * i : 2 * i + 2]
+            q, r = shared_rotations(matrix, pair_frame, draws, rng_key)
+            null[:, i, col] = r[:, 0]
+            directions = q @ pair_frame
+            rotated[i, :, :, col] = (
+                blockwise(rotations[i], directions) if rotations else directions
+            ).T
+    # Only neighbors and the fixed endpoint enter the contrasts.
+    values = {}
+    for i, w in enumerate(weights):
+        for j in sorted({i - 1, i, i + 1, t - 1} & set(range(t))):
+            m = w.matrix(weights[j])
+            a, b = nu[j]
+            ar, br = rotated[j]
+            # Keep matrix-vector kernels identical when an unrelated axis is added.
+            norm = m.square().sum()
 
-    def credit(x):
-        i, j = indices, indices - 1
-        return shapley_credit(x[i, i], x[j, i], x[i, j], x[j, j])
+            def gains(left, right, m=m, norm=norm):
+                return torch.cat(
+                    [
+                        alignment(m, x.contiguous(), y.contiguous(), norm=norm)
+                        for x, y in zip(
+                            left.split(1, 1), right.split(1, 1), strict=True
+                        )
+                    ]
+                )
 
-    w, inputs = credit(x)
+            values[i, j] = torch.stack(
+                [gains(a, b), gains(a, a), gains(b, b), gains(ar, br)]
+            )
+    credit = [
+        shapley_credit(
+            values[i, i], values[i - 1, i], values[i, i - 1], values[i - 1, i - 1]
+        )
+        for i in range(1, t)
+    ]
+    w, inputs = [torch.stack(v, 1) for v in zip(*credit, strict=True)]
     result = {
-        "weight": w,
-        "input": inputs,
-        "placebo": credit(torch.stack(placebo))[0],
-        "fixed_86": torch.asinh(x[:, -1]).diff(dim=0),
-        "half1": credit(h1)[0],
-        "half2": credit(h2)[0],
+        "weight": w[0],
+        "input": inputs[0],
+        "half1": w[1],
+        "half2": w[2],
+        "placebo": w[3],
+        "fixed_86": torch.asinh(
+            torch.stack([values[i, t - 1][0] for i in range(t)])
+        ).diff(dim=0),
     }
+    prov = None
+    if pair:
+        if cfg.get("fixture"):
+            from .pipeline import tiny_model
+
+            pair = [
+                fixture_write(tiny_model(role, device), key)
+                for role in ("parent", "target")
+            ]
+        else:
+            pair = [read_write(s, key, device, raw=cfg["raw"]) for s in pair]
+        if rotations:
+            pair = [ordered(w, head_order(w, weights[-1])) for w in pair]
+        prov = frozen_provenance(
+            [weights[grid.index(n)] for n in (1, 12, 86)],
+            *pair,
+            raw[-1][0],
+            names,
+            (model, key),
+        )
     return {
         "names": names,
+        "valid": valid.cpu().tolist(),
+        "head_order": [p.tolist() for p in orders] if rotations else None,
         "credits": {a: b.T.cpu().tolist() for a, b in result.items()},
-        "rot": torch.cat(null, 1).tolist(),
-        "provenance": frozen_provenance(anchors, *pair, nu[-1, 0], names, key)
-        if pair
-        else None,
+        "rot": null.flatten(1).cpu().tolist(),
+        "provenance": prov,
     }
+
+
+def verify_stored_parent(cfg):
+    """Compare learned tensors one at a time, without two resident language models."""
+    from safetensors import safe_open
+
+    from .models import FIXED_BUFFERS, tensors
+
+    maps = []
+    for spec in (cfg["parent"], cfg["step0"]):
+        owners = tensors(snapshot(**spec), spec["repo"])
+        maps.append({k: p for k, p in owners.items() if not k.endswith(FIXED_BUFFERS)})
+    if not maps[0] or maps[0].keys() != maps[1].keys():
+        raise ValueError("parent parameter sets differ")
+    for name in maps[0]:
+        with (
+            safe_open(maps[0][name], framework="pt") as a,
+            safe_open(maps[1][name], framework="pt") as b,
+        ):
+            if not torch.equal(a.get_tensor(name), b.get_tensor(name)):
+                raise ValueError(f"stage step0 differs from parent at {name}")
+    return True
 
 
 def analyze_model(rows, grid, model, spec, path, fixture, device, save):
-    from .pipeline import checkpoints, configure, parent_verification
+    from .pipeline import configure, parent_verification
 
     post = spec["post_training"]
     cfg = configure(path, None if fixture else post["stage"])
-    cfg.update(rows[grid[0]]["settings"])
-    pairs = {}
+    cfg.update(rows[grid[0]]["settings"], model=model)
+    pair = None
     if post["same_run"]:
-        parent, current = checkpoints(cfg, device)
-        pairs = {
-            a.name: (a, b)
-            for a, b in zip(
-                sites(parent, "down+o_proj"), sites(current, "down+o_proj"), strict=True
-            )
-        }
-    scores, prov, obs, perm, rot, labels = [], {}, {}, [], [], []
+        if "step0" in cfg:
+            save(model + "-parent", partial(verify_stored_parent, cfg))
+        pair = (cfg.get("parent"), cfg.get("target"))
+    scores, prov, obs, perm, rot, labels = [], {}, [], [], [], []
+    validity = {}
     for key in rows[grid[0]]["sites"]:
         found = save(
             f"{model}-{key.replace('/', '-')}",
-            partial(site_credits, rows, grid, key, cfg, pairs.get(key), device),
+            partial(site_credits, rows, grid, key, cfg, pair, device),
         )
         names = found["names"]
-        scores.append(
-            {
-                k: torch.tensor(v, dtype=torch.double)
-                for k, v in found["credits"].items()
-            }
-        )
+        valid = torch.tensor(found["valid"])
+        validity[key] = found["valid"]
+        scores.append((valid.all(0), found["credits"]))
         prov[key] = found["provenance"]
-        rot.append(torch.tensor(found["rot"], dtype=torch.double))
-        for n in grid:
-            for name in names:
+        draws = torch.tensor(found["rot"], dtype=torch.double)
+        for i, n in enumerate(grid):
+            for j, name in enumerate(names):
+                if not valid[i, j]:
+                    continue
                 row = rows[n]["sites"][key]["axes"][name]
-                label = f"{n}/{key}/{name}"
-                labels.append(label)
-                obs[label] = row["A"]["full"]
+                labels.append(f"{n}/{key}/{name}")
+                obs.append(row["A"]["full"])
                 perm.append(unpack_tensor(row["permutation"]))
-    p = adjusted(
-        torch.tensor(list(obs.values()), dtype=torch.double),
-        torch.stack(perm, 1),
-        torch.cat(rot, 1),
+                rot.append(draws[:, i * len(names) + j])
+    p = (
+        adjusted(
+            torch.tensor(obs, dtype=torch.double),
+            torch.stack(perm, 1),
+            torch.stack(rot, 1),
+        )
+        if obs
+        else torch.empty(0)
     )
-    avg = {k: torch.stack([x[k] for x in scores]).mean(0) for k in scores[0]}
-    h = torch.stack([avg.pop(k).flatten() for k in ("half1", "half2")])
-    reliability = torch.corrcoef(h)[0, 1].item() if h.std(1).min() > 0 else None
+    avg = {k: [] for k in scores[0][1]}
+    support = {}
+    for i, name in enumerate(names):
+        kept = [s for mask, s in scores if mask[i]]
+        support[name] = len(kept)
+        for k, col in avg.items():
+            col.append(
+                torch.tensor([s[k][i] for s in kept], dtype=torch.double)
+                .mean(0)
+                .tolist()
+                if kept
+                else None
+            )
+    h = torch.tensor(
+        [[z for line in avg.pop(k) if line for z in line] for k in ("half1", "half2")],
+        dtype=torch.double,
+    )
+    reliability = (
+        torch.corrcoef(h)[0, 1].item() if h.size(1) > 1 and h.std(1).min() > 0 else None
+    )
     initial = 0 if "initial" in spec else grid[0]
+    first = rows.get(initial, {})
     return {
         "axes": names,
-        "credits": {k: v.tolist() for k, v in avg.items()},
+        "credits": avg,
+        "valid": validity,
+        "support": support,
+        "coverage_verified": all(support.get(a) for a in CONTENT),
         "split_half_reliability": reliability,
         "max_t": dict(zip(labels, p.tolist(), strict=True)),
         "Y": {name: [rows[n]["Y"][name] for n in grid] for name in CONTENT},
-        "haar_rotation_certified": initial in rows and rows[initial]["haar"]["passed"],
+        "step_zero_alignment_certified": first.get("step_zero_alignment_certified")
+        if initial == 0
+        else None,
+        "synthetic_haar_certified": first.get("synthetic_haar_certified", False),
+        "certification_tier": first.get("certification_tier", "missing_initial"),
+        "calibration_gate": first.get("calibration_gate"),
+        "stage_training": first.get("stage_training"),
+        "built_data": first.get("built_data", False),
         "step_zero_alignment": {
-            key: {a: r["A"] for a, r in s["axes"].items()}
-            for key, s in rows[0]["sites"].items()
+            k: {a: r["A"] for a, r in s["axes"].items()}
+            for k, s in rows[0]["sites"].items()
         }
         if 0 in rows
         else None,
+        "lineage": post,
         "lineage_mismatch_pre_vs_post": not post["same_run"],
-        "parent_verification": parent_verification(cfg) if pairs else None,
-        "provenance": prov if pairs else None,
+        "parent_verification": parent_verification(cfg) if pair else None,
+        "provenance": prov if pair else None,
     }
 
 
@@ -248,6 +540,13 @@ def panel_tests(models, families, grid):
         raise ValueError("all six models and three families required")
     if len(grid) == 3:
         return {}
+    if any(
+        not row.get("coverage_verified", True)
+        or not set(CONTENT) <= set(row["axes"])
+        or any(None in row["Y"][a] for a in CONTENT)
+        for row in models.values()
+    ):
+        return {"status": "unresolved by this panel"}
     tests = {}
     for control, lag in (
         ("weight", 0),
@@ -260,7 +559,9 @@ def panel_tests(models, families, grid):
         dx, dy = {}, {}
         for m, row in models.items():
             indices = [row["axes"].index(name) for name in CONTENT]
-            x = torch.tensor(row["credits"][control], dtype=torch.double)[indices]
+            x = torch.tensor(
+                [row["credits"][control][i] for i in indices], dtype=torch.double
+            )
             y = torch.tensor([row["Y"][a] for a in CONTENT], dtype=torch.double).diff(
                 dim=1
             )
@@ -277,44 +578,95 @@ def panel_tests(models, families, grid):
     return tests
 
 
+def confirmatory(models, tests, grid, fixture):
+    weight = tests.get("weight", {})
+
+    def certified(row):
+        gate = row.get("calibration_gate") or {}
+        return bool(
+            row["coverage_verified"]
+            and row["synthetic_haar_certified"]
+            and row["step_zero_alignment_certified"]
+            and row["built_data"]
+            and row["stage_training"]["coverage"] == "verified"
+            and gate.get("step_zero_certified")
+            and gate.get("detection_limit")
+            and all(gate["detection_limit"].get(n) is not None for n in CONTENT)
+        )
+
+    return bool(
+        not fixture
+        and len(grid) >= 9
+        and len(models) == 6
+        and all(certified(r) for r in models.values())
+        and weight.get("holds_jointly")
+        and weight.get("holds_in_each_model")
+        and weight["intersection_union_p"] <= 0.05
+        and all(
+            tests.get(k, {}).get("holds_jointly") is False
+            for k in ("placebo", "lag_-1")
+        )
+    )
+
+
 @torch.no_grad()
 def analyze(args, code, fixture):
-    from .pipeline import code_hash, file_hash, shard
+    from .pipeline import code_hash, configure, file_hash, shard, weight_identity
 
     path = TABLE if fixture else args.config
     table = schedule(path)
+    if args.model:
+        table = {**table, "models": {args.model: table["models"][args.model]}}
     grid, rows = load_traces(args.output, table, fixture, code_hash("trace"))
-    inputs = {
-        m: [digest(tr[n]) for n in [0, *grid] if n in tr] for m, tr in rows.items()
-    }
-    # Frozen post-training subspaces depend on the stage config as well as the grid.
-    configs = {
-        m: file_hash(args.config if fixture else path.parent / spec["config"])
-        for m, spec in table["models"].items()
-    }
-    key = digest([code, table, inputs, configs, args.device])
+    keys = {}
+    configs = {}
+    for m, spec in table["models"].items():
+        config = args.config if fixture else path.parent / spec["config"]
+        configs[m] = config
+        inputs = [digest(rows[m][n]) for n in [0, *grid] if n in rows[m]]
+        post = {}
+        if spec["post_training"]["same_run"] and not fixture:
+            cfg = configure(config, spec["post_training"]["stage"])
+            post = {
+                k: weight_identity(cfg[k])
+                for k in ("parent", "step0", "target")
+                if k in cfg
+            }
+        keys[m] = digest(
+            [code, m, spec, grid, file_hash(config), inputs, post, args.device]
+        )
 
-    def save(label, fn):
-        return shard(args.output / key / "parts" / f"{label}.json", label, key, fn)
+    def model_part(m):
+        def save(label, fn):
+            return shard(
+                args.output / keys[m] / "parts" / f"{label}.json", label, keys[m], fn
+            )
+
+        return save(
+            m,
+            partial(
+                analyze_model,
+                rows[m],
+                grid,
+                m,
+                table["models"][m],
+                configs[m],
+                fixture,
+                args.device,
+                save,
+            ),
+        )
+
+    if args.model:
+        m = args.model
+        return {
+            "path": str(args.output / keys[m] / "parts" / f"{m}.json"),
+            "result": model_part(m),
+        }
+    key = digest([code, table, keys])
 
     def run():
-        models = {}
-        for m, spec in table["models"].items():
-            config = args.config if fixture else path.parent / spec["config"]
-            models[m] = save(
-                m,
-                partial(
-                    analyze_model,
-                    rows[m],
-                    grid,
-                    m,
-                    spec,
-                    config,
-                    fixture,
-                    args.device,
-                    save,
-                ),
-            )
+        models = {m: model_part(m) for m in table["models"]}
         tests = panel_tests(
             models, {m: s["family"] for m, s in table["models"].items()}, grid
         )
@@ -329,14 +681,7 @@ def analyze(args, code, fixture):
             "joint_provenance_models": [
                 m for m, r in models.items() if not r["lineage_mismatch_pre_vs_post"]
             ],
-            "confirmatory_test_passed": bool(
-                not fixture
-                and len(grid) >= 9
-                and all(m["haar_rotation_certified"] for m in models.values())
-                and tests["weight"].get("holds_jointly")
-                and tests["weight"].get("holds_in_each_model")
-                and tests["weight"]["intersection_union_p"] <= 0.05
-            ),
+            "confirmatory_test_passed": confirmatory(models, tests, grid, fixture),
             "claim": "none",
         }
 

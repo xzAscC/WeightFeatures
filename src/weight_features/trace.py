@@ -8,15 +8,15 @@ import torch
 import yaml
 from scipy.stats import kstest
 
-from .capture import site_inputs
-from .data import CONTENT, SPLITS, digest, pack_tensor, validate_revision
+from .capture import projected_sites, ranges
+from .data import CONTENT, SPLITS, digest, pack_tensor, unpack_tensor, validate_revision
 from .evaluation import REFUSAL, behavior, text_start
 from .experiments import content_permutation_blocks, groups
 from .models import layers, load_checkpoint, weight
-from .panelstats import band_alignment, max_t, rotation_null
-from .readout import contrast, ridge_readout
+from .panelstats import alignment, band_alignment, max_t, rotation_null
+from .readout import contrast, ridge_readouts
 from .sites import canonical, canonical_input, site_gauge, sites
-from .spectral import band_range, fast_svd, null_basis, stiefel
+from .spectral import band_range, left_spectrum, null_basis, rank_floor, stiefel
 
 WRITE_BANDS = ("full", "leading", "subleading", "band10_20")
 TABLE = Path(__file__).resolve().parents[2] / "configs/trajectories.yaml"
@@ -118,38 +118,137 @@ def adjusted(observed, perm, rot):
     return torch.maximum(*result)
 
 
-def measure_site(site, buffers, samples, names, labels, cfg, scale):
-    matrix = site.W_down
+def rotation_probe(m, a, b, squares, draws, key):
+    """Independent dense Haar observation. Only the span of a,b needs rotating."""
+    if not a.norm() or not b.norm():
+        return None
+
+    def rng(tag):
+        return torch.Generator(device=m.device).manual_seed(seed(key, tag))
+
+    frame = torch.linalg.qr(torch.cat([a, b], 1).double()).R
+    g = torch.randn(
+        len(a), len(frame), device=m.device, dtype=torch.double, generator=rng("probe")
+    )
+    q, r = torch.linalg.qr(g)
+    rotated = (q * r.diagonal().sign()) @ frame
+    observed = alignment(m, *rotated.split(1, 1))[0]
+    null = rotation_null(squares[None], len(a), a, b, draws, rng("reference")).flatten()
+    if not torch.isfinite(null).all() or not torch.isfinite(observed):
+        raise FloatingPointError("nonfinite Haar test")
+    if null.std() <= 1e-14:
+        return None
+    return pvalue(observed, null).item()
+
+
+def rotation_report(found, draws, step):
+    def gate(field):
+        by_kind = {}
+        for kind in ("down", "o_proj"):
+            rows = [
+                s["axes"]["math"] for k, s in found.items() if k.endswith("/" + kind)
+            ]
+            ranks = [r[field] for r in rows if r["valid"] and r[field] is not None]
+            by_kind[kind] = haar_gate(ranks, draws)
+        return {**by_kind, "passed": all(r["passed"] for r in by_kind.values())}
+
+    synthetic = gate("synthetic_rank")
+    observed = gate("haar_rank") if step == 0 else None
+    return {
+        "synthetic_haar": synthetic,
+        "synthetic_haar_certified": synthetic["passed"],
+        "step_zero_alignment": observed,
+        "step_zero_alignment_certified": observed["passed"] if observed else None,
+        "certification_tier": "real_step0" if step == 0 else "synthetic_haar_no_step0",
+        "passed": synthetic["passed"] and (observed is None or observed["passed"]),
+    }
+
+
+def trace_plan(site, cfg, wide):
+    """Use the dense operator for full, including the numerical rank complement."""
     gauge = site_gauge(site)
-    m = canonical(matrix, gauge)
-    _, s, v = fast_svd(m)
-    if not len(s):
+    m = canonical(site.W_down, gauge)
+    squares, u = left_spectrum(m)
+    rank = int((squares.sqrt() > rank_floor(squares[0].sqrt(), m.shape)).sum())
+    if not rank:
         raise ValueError("zero write")
     d = m.size(1)
-    ranges = {b: slice(*band_range(len(s), min(m.shape), b)) for b in WRITE_BANDS}
-    masks = s.new_zeros(len(WRITE_BANDS), len(s))
+    key = seed(cfg["seed"], cfg.get("model"), site.name)
+    bases = {}
+    if wide is not None:
+        v = (m.T @ u[:, :rank]) / squares[:rank].sqrt()
+        for band in (*WRITE_BANDS, "read_nullspace"):
+            if not wide and band in ("full", "subleading"):
+                continue
+            if band == "read_nullspace":
+                basis = null_basis(
+                    v, band_range(rank, min(m.shape), "leading")[1], seed(key, band)
+                )
+            else:
+                basis = v[:, slice(*band_range(rank, min(m.shape), band))]
+            if basis.size(1):
+                bases[band + "/observed"] = basis.float().cpu()
+                rng = torch.Generator(device=m.device).manual_seed(
+                    seed(key, band, "random")
+                )
+                bases[band + "/random"] = stiefel(d, basis.size(1), rng).cpu()
+    return site, gauge, squares, u.cpu(), rank, bases, key
+
+
+def project_trace(plan, z, split, start, *, labels):
+    site, gauge, _, _, _, bases, _ = plan
+    z = z.to(site.W_down)
+    x = canonical_input(z.T, gauge).T.float()
+    return {
+        "contrasts": {
+            name: pack_tensor(z.T @ pair[split][start : start + len(z)].to(z))
+            for name, pair in labels.items()
+        },
+        "features": {k: pack_tensor(x @ v.to(x)) for k, v in bases.items()},
+    }
+
+
+def finish_trace(plan, chunks, *, samples, names, cfg, scales):
+    site, gauge, squares, u, rank, bases, key = plan
+    m = canonical(site.W_down, gauge)
+    scale = scales.get(site.index) if site.kind == "down" else None
+    ranges = {b: slice(*band_range(len(squares), min(m.shape), b)) for b in WRITE_BANDS}
+    masks = squares.new_zeros(len(ranges), len(squares))
     for mask, rows in zip(masks, ranges.values(), strict=True):
-        mask[rows] = s[rows].square()
-    x = [canonical_input(z[site.name].to(matrix).T, gauge).T.float() for z in buffers]
+        mask[rows] = squares[rows]
+    draws = cfg.get("rotation_draws", 1000)
     out = {}
+    u = u.to(m)
     for name in names:
-        key = seed(cfg["seed"], site.name, name)
-        rng = torch.Generator(device=m.device).manual_seed(key)
-        y = labels[name]
-        nu = [z.T @ l.to(z) for z, l in zip(x, y, strict=True)]
-        a, b = [torch.nn.functional.normalize(w.double(), dim=0) for w in nu]
-        coords = [s[:, None] * (v.T @ h) for h in (a, b)]
+        raw = [
+            sum(unpack_tensor(c["contrasts"][name]).to(m) for c in split)
+            for split in chunks
+        ]
+        nu = [canonical_input(x, gauge) for x in raw]
+        native = torch.stack([x[:, 0] for x in raw])
+        if scale is not None:
+            native = native * scale.to(native)
+        valid = all(x[:, 0].norm().item() > 1e-12 for x in nu)
+        a, b = [torch.nn.functional.normalize(x, dim=0) for x in nu]
         values = band_alignment(
-            *coords, (a * b).sum(0), {"ranges": ranges, "all": s.square()}, d
+            u.T @ (m @ a),
+            u.T @ (m @ b),
+            (a * b).sum(0),
+            {"ranges": ranges, "all": squares},
+            m.size(1),
         )
+        values["full"] = alignment(m, a, b)
         values = torch.stack(list(values.values()), 1)
-        draws = cfg.get("rotation_draws", 1000)
-        null = rotation_null(masks, d, a[:, :1], b[:, :1], draws + 1, rng)[:, :, 0]
-        observed, perm, rot = values[0], values[1:], null[1:]
-        pp, pr = (pvalue(observed, t) for t in (perm, rot))
-        axes = [p.axis(name) for p in samples]
+        rng = torch.Generator(device=m.device).manual_seed(
+            seed(key, name, "full", "null")
+        )
+        rot = rotation_null(masks, m.size(1), a[:, :1], b[:, :1], draws, rng)[:, :, 0]
+        observed, perm = values[0], values[1:]
+        pp, pr = (pvalue(observed, x) for x in (perm, rot))
         row = {
-            "nu": pack_tensor(torch.stack([n[:, 0] for n in nu])),
+            "nu_raw": pack_tensor(native),
+            "nu": pack_tensor(torch.stack([x[:, 0] for x in nu])),
+            "valid": valid,
             "A": dict(zip(WRITE_BANDS, observed.tolist(), strict=True)),
             "p_perm": pp.tolist(),
             "p_rot": pr.tolist(),
@@ -157,35 +256,40 @@ def measure_site(site, buffers, samples, names, labels, cfg, scale):
             "bands": list(WRITE_BANDS),
             "permutation": pack_tensor(perm[:, 0]),
             "rotation": pack_tensor(rot[:, 0]),
-            "haar_rank": pvalue(null[0, 0], rot[:, 0]).item()
-            if rot[:, 0].std() > 1e-14
+            "haar_rank": pr[0].item() if valid and rot[:, 0].std() > 1e-14 else None,
+            "synthetic_rank": rotation_probe(
+                m, a[:, :1], b[:, :1], squares, draws, seed(key, name, "full")
+            )
+            if name == "math"
             else None,
-            "readout": {},
+            "readout": dict.fromkeys((*WRITE_BANDS, "read_nullspace")),
         }
-        if not all(n[:, 0].norm() for n in nu):
+        if not valid:
             row["status"] = "unresolved by this panel"
-        for band, basis in [(k, v[:, sl]) for k, sl in ranges.items()] + [
-            ("read_nullspace", null_basis(v, ranges["leading"].stop, key))
-        ]:
-            rank = basis.size(1)
-            if rank == 0:
-                row["readout"][band] = None
-                continue
-
-            def fit(q, axes=axes, key=key):
-                return ridge_readout(
-                    *(z @ q.float() for z in x), *axes, samples[0].clusters, seed=key
-                )
-
-            row["readout"][band] = {
-                "observed": fit(basis),
-                "random": fit(stiefel(d, rank, rng)),
-            }
         out[name] = row
-    # These factors reconstruct canonical weights from one offline shard at a time.
+    axes = {
+        name: [p.axis(name) for p in samples] for name in names if out[name]["valid"]
+    }
+    for label in bases:
+        band, mode = label.split("/")
+        x = [
+            torch.cat([unpack_tensor(c["features"].pop(label)) for c in split]).to(
+                site.W_down
+            )
+            for split in chunks
+        ]
+        found = ridge_readouts(
+            *x, axes, samples[0].clusters, seed=seed(key, band, "folds")
+        )
+        for name, value in found.items():
+            if out[name]["readout"][band] is None:
+                out[name]["readout"][band] = {}
+            out[name]["readout"][band][mode] = value
     return {
         "axes": out,
-        "rank": len(s),
+        "rank": rank,
+        "full_frobenius_squared": m.square().sum().item(),
+        "numerical_complement_energy": squares[rank:].sum().item(),
         "scale": pack_tensor(scale) if scale is not None else None,
         "gauge": pack_tensor(gauge) if gauge is not None else None,
     }
@@ -228,9 +332,22 @@ def log_bpb(loss):
     return (loss[..., 0].sum(-1) / (math.log(2) * loss[..., 2].sum(-1))).log()
 
 
-def capability(model, panels, tokenizer, items, cfg):
+def capability(model, panels, tokenizer, items, cfg, save):
     panel = panels["content", "calibration"]
-    losses = document_losses(model, panel, tokenizer, cfg["batch"])
+    losses = torch.cat(
+        [
+            torch.tensor(
+                save(
+                    f"capability-content-{start}",
+                    lambda part=part: document_losses(
+                        model, part, tokenizer, cfg["batch"]
+                    ).tolist(),
+                ),
+                dtype=torch.double,
+            )
+            for start, part in ranges(panel, cfg)
+        ]
+    )
     result = {
         name: -log_bpb(losses[panel.domains == i]).item()
         for i, name in enumerate(CONTENT)
@@ -261,7 +378,12 @@ def capability(model, panels, tokenizer, items, cfg):
                 (r["prompts"], *(REFUSAL if name == "risk" else r["answers"]))
                 for r in rows
             ]
-            effects = torch.tensor(behavior(model, tokenizer, pairs)["items"])
+            effects = torch.tensor(
+                save(
+                    f"capability-{name}",
+                    lambda pairs=pairs: behavior(model, tokenizer, pairs)["items"],
+                )
+            )
         rms = effects.square().mean().sqrt()
         result[name] = (effects.mean() / rms).item() if rms else None
     return result
@@ -279,7 +401,6 @@ def trace(cfg, point, resolved, device, save):
     chosen = [s for s in sites(model, "down+o_proj") if not s.token_only]
     found = {}
     for population, names, samples in groups(cfg, panels):
-        buffers = [site_inputs(model, chosen, p, cfg["batch"]) for p in samples]
         labels = {
             name: [
                 torch.cat(
@@ -297,58 +418,69 @@ def trace(cfg, point, resolved, device, save):
             ]
             for name in names
         }
-        for site in chosen:
-            scale = scales.get(site.index) if site.kind == "down" else None
-            part = save(
-                f"{population}-{site.index}-{site.kind}",
-                partial(
-                    measure_site, site, buffers, samples, names, labels, cfg, scale
-                ),
-            )
+        wide = cfg.get("readout_mode") == "all" or point["n"] in (0, 1, 12, 86)
+        for site, part in projected_sites(
+            model,
+            chosen,
+            samples,
+            cfg,
+            save,
+            lambda s, population=population: f"{population}-{s.index}-{s.kind}",
+            partial(trace_plan, cfg=cfg, wide=wide),
+            partial(project_trace, labels=labels),
+            partial(finish_trace, samples=samples, names=names, cfg=cfg, scales=scales),
+        ):
             found.setdefault(site.name, {**part, "axes": {}})["axes"].update(
                 part["axes"]
             )
-        del buffers
-    ranks = [r["axes"]["math"]["haar_rank"] for r in found.values()]
-    gate = haar_gate(
-        [p for p in ranks if p is not None], cfg.get("rotation_draws", 1000)
-    )
+    report = rotation_report(found, cfg.get("rotation_draws", 1000), point["step"])
+    if point["step"] and not cfg.get("no_step0"):
+        report["certification_tier"] = "noninitial_checkpoint"
     return {
         "sites": found,
-        "Y": capability(model, panels, tokenizer, items, cfg),
-        "haar": gate,
+        "Y": save(
+            "capability",
+            partial(capability, model, panels, tokenizer, items, cfg, save),
+        ),
+        **report,
         "step_zero": point["step"] == 0,
         "point": point,
     }
 
 
-def verify_rotation(model, panels, cfg):
+def verify_rotation(model, panels, cfg, save=None):
+    from .pipeline import initial_step
+
     chosen = [s for s in sites(model, "down+o_proj") if not s.token_only]
     samples = [panels["content", part] for part in SPLITS[:2]]
-    nu = []
-    for sample in samples:
-        buffers = site_inputs(model, chosen, sample, cfg["batch"])
-        label = contrast(sample.axis("math"))
-        nu.append({k: z.T @ label[:, None] for k, z in buffers.items()})
-        del buffers
-    values = []
-    draws = cfg.get("rotation_draws", 1000)
-    for site in chosen:
-        gauge = site_gauge(site)
-        m = canonical(site.W_down, gauge)
-        a, b = [canonical_input(row[site.name].to(m), gauge) for row in nu]
-        rng = torch.Generator(device=m.device).manual_seed(
-            seed(cfg["seed"], site.name, "verify")
+    labels = {"math": [contrast(p.axis("math"))[:, None] for p in samples]}
+    found = {
+        s.name: r
+        for s, r in projected_sites(
+            model,
+            chosen,
+            samples,
+            cfg,
+            save or (lambda _, fn: fn()),
+            lambda s: f"verify-{s.index}-{s.kind}",
+            partial(trace_plan, cfg=cfg, wide=None),
+            partial(project_trace, labels=labels),
+            partial(finish_trace, samples=samples, names=["math"], cfg=cfg, scales={}),
         )
-        squares = fast_svd(m)[1].square()[None]
-        null = rotation_null(squares, len(a), a, b, draws + 1, rng).flatten()
-        if null.std() > 1e-14:
-            values.append(pvalue(null[0], null[1:]).item())
-    return haar_gate(values, draws)
+    }
+    return rotation_report(found, cfg.get("rotation_draws", 1000), initial_step(cfg))
 
 
 def run_trace(args, cfg, code):
-    from .pipeline import preflight, resolve_inputs, shard
+    from .pipeline import (
+        built_data,
+        calibration_gate,
+        check_training,
+        file_hash,
+        preflight,
+        resolve_inputs,
+        shard,
+    )
 
     table = schedule(getattr(args, "trajectory_table", TABLE))
     fixture = cfg.get("fixture", False)
@@ -371,18 +503,46 @@ def run_trace(args, cfg, code):
                 "revision": point["revision"],
                 "step": point["step"],
             }
+            run["stage_training_coverage"] = "unverified_pretraining"
+            run.pop("stage_training_key", None)
             if args.preflight:
                 preflight(args, run)
+        run.update(model=model, no_step0="initial" not in spec)
         resolved = resolve_inputs(args, run)
         inputs = {k: v for k, v in resolved[0].items() if k != "weights"}
+        if not fixture:
+            training = check_training(args.data, run, inputs)
+            manifest = args.data / "manifest.json"
+            inputs.update(
+                training=training,
+                verified=built_data(args.data, inputs),
+                manifest=file_hash(manifest) if manifest.exists() else None,
+            )
+            inputs["calibration_gate"] = calibration_gate(
+                args, run, resolved[0], required=False
+            )
         protocol = digest([cfg, inputs, code, args.device])
         key = digest([protocol, model, point, resolved[0].get("weights")])
 
         def save(label, fn, key=key):
             return shard(args.output / key / "parts" / f"{label}.json", label, key, fn)
 
+        folder = args.output / key / "parts"
+        save.exists = lambda name, folder=folder: (folder / f"{name}.json").is_file()
+
+        def discard(prefix, folder=folder):
+            for path in folder.glob(prefix + "*.json"):
+                path.unlink(missing_ok=True)
+
+        save.discard = discard
+
         def compute(
-            run=run, point=point, resolved=resolved, protocol=protocol, save=save
+            run=run,
+            point=point,
+            resolved=resolved,
+            protocol=protocol,
+            save=save,
+            inputs=inputs,
         ):
             settings = {
                 k: run[k] for k in ("rotation_draws", "seed", "raw") if k in run
@@ -390,6 +550,10 @@ def run_trace(args, cfg, code):
             return {
                 **trace(run, point, resolved, args.device, save),
                 "model": model,
+                "weight_identity": resolved[0].get("weights"),
+                "stage_training": inputs.get("training"),
+                "built_data": inputs.get("verified", False),
+                "calibration_gate": inputs.get("calibration_gate"),
                 "fixture": fixture,
                 "settings": settings,
                 "protocol": protocol,

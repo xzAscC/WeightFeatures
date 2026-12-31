@@ -73,13 +73,14 @@ models:
     - {n: 38, step: 65000, revision: 50d056b2c9189186a716ef86ffa91149c3227c6a}
     - {n: 57, step: 95000, revision: 08089fcc96da1155670bdd8f20e7b837abe3fbc0}
     - {n: 86, step: 143000, revision: 346f515745789fe4b4acbc74b105707cc9d5a36d}
-  # No step zero is public. The first point calibrates this model like all others.
+  # No step zero is public. The first point supports only the synthetic Haar check.
   smollm3-3b:
     family: smollm3
     config: smollm3-3b.yaml
     repo: HuggingFaceTB/SmolLM3-3B-checkpoints
     post_training:
-      stage: null
+      stage: mid_training
+      transition_kind: first_stage
       same_run: true
     checkpoints:
     - {n: 1, step: 40000, revision: 524d818535ee98e56a4f0d621c84dd5c8fb8d3d4}

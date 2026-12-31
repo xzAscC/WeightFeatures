@@ -46,7 +46,7 @@ from .interventions import (
 )
 from .models import layers
 from .selectivity import holm
-from .sites import sites
+from .sites import sites, truncate_update
 from .spectral import Spectrum, stiefel, svd
 from .subspaces import (
     fit,
@@ -237,14 +237,24 @@ def pack_spectrum(spec):
     factors = {key: pack_tensor(getattr(spec, key)) for key in ("u", "s", "v")}
     if spec.gauge is not None:
         factors["gauge"] = pack_tensor(spec.gauge)
-    return {**factors, "gap": spec.gap, "rank": spec.rank}
+    return {
+        **factors,
+        "gap": spec.gap,
+        "rank": spec.rank,
+        "quant_floor": spec.quant_floor,
+    }
 
 
 def unpack_spectrum(row):
     factors = {key: unpack_tensor(row[key]) for key in ("u", "s", "v")}
     if "gauge" in row:
         factors["gauge"] = unpack_tensor(row["gauge"])
-    return Spectrum(**factors, gap=row["gap"], rank=row["rank"])
+    return Spectrum(
+        **factors,
+        gap=row["gap"],
+        rank=row["rank"],
+        quant_floor=row.get("quant_floor", 0.0),
+    )
 
 
 def observed_splits(model, index, spec, panels, name, cfg, role, save, splits):
@@ -673,7 +683,8 @@ def intervene(
     save=direct,
     evaluation_tier="proxy",
     step_zero_certified=False,
-    haar_rotation_certified=False,
+    synthetic_haar_certified=False,
+    step_zero_alignment_certified=None,
     data_verified=False,
 ):
     """Edit one layer. Layers edited together are handled by joint.py.
@@ -687,7 +698,8 @@ def intervene(
     provenance = {
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": len(layers(parent)) == 1,
-        "haar_rotation_certified": haar_rotation_certified,
+        "synthetic_haar_certified": synthetic_haar_certified,
+        "step_zero_alignment_certified": step_zero_alignment_certified,
         "step_zero_certified": step_zero_certified,
         "data_verified": data_verified,
     }
@@ -721,10 +733,17 @@ def intervene(
     old, trained = layers(parent)[index], layers(current)[index]
     layer = old if transplant else trained
     fitted = trained.W_down if mode == "ablate" else trained.W_down - old.W_down
+
     # The signs of the basis enter the controls, so a resumed run reads them back.
-    spec = unpack_spectrum(
-        save(f"spectrum-{mode}", lambda: pack_spectrum(svd(fitted)))
-    ).to(fitted.device)
+    def decompose():
+        spec = svd(fitted)
+        if mode != "ablate":
+            spec = truncate_update(spec, sites(current)[index], sites(parent)[index])
+        return pack_spectrum(spec)
+
+    spec = unpack_spectrum(save(f"spectrum-{mode}", decompose)).to(fitted.device)
+    if mode != "ablate":
+        report["quantization_floor"] = spec.quant_floor
     if not len(spec.s):
         return {**report, "rank": 0, "status": "no update"}
     comps = {}

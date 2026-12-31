@@ -135,9 +135,16 @@ def test_pilot_likelihood_uses_common_coupling_rows(monkeypatch):
         return scores
 
     monkeypatch.setattr(module, "scorer", screen)
-    monkeypatch.setattr(module, "likelihood", lambda *args: {"axes": axes})
     monkeypatch.setattr(
-        module, "task_writes", lambda a, b, p, names, cfg: {n: [] for n in names}
+        module,
+        "likelihood",
+        lambda *args, **kwargs: {
+            "axes": axes,
+            "items": {k: [{"score": v}] for k, v in axes.items()},
+        },
+    )
+    monkeypatch.setattr(
+        module, "task_writes", lambda a, b, p, names, cfg, *args: {n: [] for n in names}
     )
     report = module.pathway_gate(
         parent,

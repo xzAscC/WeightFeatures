@@ -156,6 +156,8 @@ COMPLETE = {
     "evaluation_tier": "full_benchmark",
     "full_layer_coverage": True,
     "step_zero_certified": True,
+    "synthetic_haar_certified": True,
+    "step_zero_alignment_certified": True,
     "data_verified": True,
 }
 

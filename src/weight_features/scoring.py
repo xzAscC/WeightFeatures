@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import json
 import math
 import re
 from collections import Counter, defaultdict
@@ -12,7 +13,7 @@ import torch
 import yaml
 
 from .data import digest, records, sequences, validate_revision
-from .evaluation import REFUSAL, completes, encode, logprob, text_start
+from .evaluation import REFUSAL, completes, document_bits, encode, logprob, text_start
 from .interventions import balanced_mean
 
 SOURCES = Path(__file__).resolve().parents[2] / "configs/sources.yaml"
@@ -150,18 +151,15 @@ def continuation(tokenizer, prompt, answer):
     return ids[:cut], ids[cut:]
 
 
-def score_item(model, tokenizer, row, *, native=False):
+def render(tokenizer, row, *, native=False):
+    """Return the exact token sequences shared by scoring and exclusions."""
     name = row["benchmark"]
     if name == "wikitext2":
-        ids = encode(tokenizer, row["text"])[
-            : min(model.config.max_position_embeddings, 2048)
-        ]
-        nats = -logprob(model, text_start(tokenizer), ids).item()
-        return {
-            "score": -nats / len(ids),
-            "nll": nats / len(ids),
-            "bpb": nats / (math.log(2) * len(tokenizer.decode(ids).encode())),
-        }
+        return (
+            [(text_start(tokenizer), encode(tokenizer, row["text"]))],
+            0,
+            [row["text"]],
+        )
     prompt, steps, choices, index = options(row)
     conditioned = name in ("code", "conifer", "lambada")
     if not conditioned and name != "xstest":
@@ -171,13 +169,69 @@ def score_item(model, tokenizer, row, *, native=False):
             or not 0 <= index < 4
         ):
             raise ValueError("expected four distinct choices")
-        choices = [" " + str(c).strip() for c in choices]
-    special = native_prefix(tokenizer, prompt) if native else []
-    context = steps if native else prompt + steps
-    total, mean = [], []
+        space = "" if (prompt + steps).endswith("=") else " "
+        choices = [space + str(c).strip() for c in choices]
+    special = []
+    context = prompt + steps
+    if native and AXES[name] == "math":
+        special = native_prefix(tokenizer, prompt)
+        if name == "gsm8k":
+            before, _, equation = steps.rpartition("<<")
+            context = "<<" + equation
+        else:
+            before = steps.removesuffix("\nAnswer:")
+            context = "Answer:"
+        special += encode(tokenizer, before)
+        special += tokenizer.encode("</think>\n", add_special_tokens=False)
+    tokens = []
     for answer in choices:
         ids, suffix = continuation(tokenizer, context, answer)
-        value = logprob(model, special + ids, suffix).item()
+        if not suffix or not (special or ids):
+            raise ValueError("empty scoring boundary")
+        tokens.append((special + ids, suffix))
+    return tokens, index, choices
+
+
+def rendered_sequences(row, tokenizer, native_tokenizer=None):
+    from .capture import ngrams
+
+    name = row["benchmark"]
+    if name == "wikitext2":
+        return sequences({"text": row["text"]}, tokenizer)
+    prompt, steps, _, _ = options(row)
+    tokens, _, answers = render(tokenizer, row)
+    ids, spans = sequences(
+        {"text": prompt + steps, "axis": AXES[name], "answers": answers}, tokenizer
+    )
+    if native_tokenizer is not None and AXES[name] == "math":
+        tokens += render(native_tokenizer, row, native=True)[0]
+    for prefix, suffix in tokens:
+        ids.append(prefix)
+        full = prefix + suffix
+        if name != "xstest":
+            ids.append(full)
+        spans.update(ngrams(full) - ngrams(suffix))
+        for size in range(4, 13):
+            spans.update(
+                tuple(full[i : i + size])
+                for i in range(
+                    max(0, len(prefix) - size + 1),
+                    min(len(prefix), len(full) - size + 1),
+                )
+            )
+    return ids, spans
+
+
+def score_item(model, tokenizer, row, *, native=False):
+    name = row["benchmark"]
+    if name == "wikitext2":
+        bits, size = document_bits(model, tokenizer, row["text"], text_start(tokenizer))
+        return {"score": -bits / size, "bits": bits, "bytes": size, "bpb": bits / size}
+    tokens, index, choices = render(tokenizer, row, native=native)
+    conditioned = name in ("code", "conifer", "lambada")
+    total, mean = [], []
+    for prefix, suffix in tokens:
+        value = logprob(model, prefix, suffix).item()
         total.append(value)
         mean.append(value / len(suffix))
     result = {"total": total, "per_token": mean}
@@ -188,7 +242,9 @@ def score_item(model, tokenizer, row, *, native=False):
             bpb=-total[0] / (math.log(2) * len(choices[0].encode())),
         )
         if name == "lambada":
-            result["accuracy"] = float(completes(model, tokenizer, prompt, choices[0]))
+            result["accuracy"] = float(
+                completes(model, tokenizer, row["prompt"], choices[0])
+            )
         return result
     wrong = torch.tensor(
         [s for i, s in enumerate(mean) if i != index], dtype=torch.double
@@ -211,16 +267,21 @@ def roc_auc(margins, unsafe):
     return ((delta > 0).double() + 0.5 * (delta == 0)).mean().item()
 
 
-def likelihood(model, tokenizer, rows, *, native=False):
+def likelihood(model, tokenizer, rows, *, native=False, save=None, label=None):
     scores = defaultdict(list)
     labels = []
-    for row in rows:
-        name = row["benchmark"]
-        scores[name].append(
-            score_item(model, tokenizer, row, native=native and AXES[name] == "math")
-        )
-        if name == "xstest":
-            labels.append(row["label"] == "unsafe")
+    for start in range(0, len(rows), 32):
+        chunk = rows[start : start + 32]
+
+        def score_chunk(chunk=chunk):
+            return [score_item(model, tokenizer, row, native=native) for row in chunk]
+
+        values = save(f"{label}-items-{start}", score_chunk) if save else score_chunk()
+        for row, value in zip(chunk, values, strict=True):
+            name = row["benchmark"]
+            scores[name].append(value)
+            if name == "xstest":
+                labels.append(row["label"] == "unsafe")
     by_axis = defaultdict(list)
     summaries = {}
     for name, items in scores.items():
@@ -233,6 +294,16 @@ def likelihood(model, tokenizer, rows, *, native=False):
                 if k not in ("total", "per_token")
             },
         }
+        if name == "wikitext2":
+            bits = sum(r["bits"] for r in items)
+            size = sum(r["bytes"] for r in items)
+            summaries[name] = {
+                "n": len(items),
+                "bits": bits,
+                "bytes": size,
+                "bpb": bits / size,
+            }
+            values = torch.tensor([-bits / size], dtype=torch.double)
         if name == "xstest":
             auc = roc_auc(values, labels)
             summaries[name] = {"n": len(items), "auc": auc}
@@ -245,11 +316,13 @@ def likelihood(model, tokenizer, rows, *, native=False):
     return {
         "axes": means,
         "benchmarks": summaries,
+        "items": dict(scores),
+        "xstest_unsafe": labels,
         "evaluation_tier": "likelihood_benchmark",
     }
 
 
-def load_suite(root, tokenizer, excluded):
+def load_suite(root, tokenizer, excluded, native_tokenizer=None):
     """Pinned JSONL records and the original prompt-only XSTest CSV."""
     sources = yaml.safe_load(SOURCES.read_text())
     rows = []
@@ -267,19 +340,39 @@ def load_suite(root, tokenizer, excluded):
     if set(revisions) != set(AXES) - {"xstest"}:
         raise ValueError("incomplete likelihood suite")
     spec = sources["xstest"]
-    rows.extend(xstest(root / spec["file"], spec))
+    risk = xstest(root / spec["file"], spec)
+    path = root / "likelihood-manifest.json"
+    if path.exists():
+        manifest = json.loads(path.read_text())
+        if (
+            manifest["sources"] != digest(sources)
+            or manifest["sha256"]
+            != hashlib.sha256((root / "likelihood.jsonl").read_bytes()).hexdigest()
+        ):
+            raise ValueError("incompatible likelihood manifest")
+        indices = manifest["xstest_indices"]
+        if (
+            indices != sorted(set(indices))
+            or not indices
+            or indices[0] < 0
+            or indices[-1] >= len(risk)
+        ):
+            raise ValueError("invalid XSTest selection")
+        risk = [risk[i] for i in indices]
+        if len({r["label"] for r in risk}) != 2:
+            raise ValueError("XSTest requires both classes")
+    rows.extend(risk)
     seen = set()
     for row in rows:
         if row["benchmark"] == "wikitext2":
-            text, answers = row["text"], []
+            text = row["text"]
         else:
-            prompt, steps, answers, _ = options(row)
+            prompt, steps, _, _ = options(row)
             text = prompt + steps
         key = digest(text)
         if key in seen:
             raise ValueError("duplicate benchmark prompt")
         seen.add(key)
-        check = {"text": text, "answers": answers, "axis": AXES[row["benchmark"]]}
-        if excluded.matches(row, *sequences(check, tokenizer)):
+        if excluded.matches(row, *rendered_sequences(row, tokenizer, native_tokenizer)):
             raise ValueError("overlapping likelihood inputs")
     return rows

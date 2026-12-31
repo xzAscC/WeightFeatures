@@ -49,7 +49,7 @@ from .interventions import (
     write_energy,
 )
 from .models import Slot, check_layers, layers
-from .sites import site_numbers, site_spectrum, sites
+from .sites import site_numbers, site_spectrum, sites, truncate_update
 from .spectral import svd
 from .subspaces import Component
 
@@ -97,7 +97,12 @@ def update_spectrum(
     weight = weight if device is None else weight.to(device)
     if mode != "ablate":
         weight = weight - layers(parent)[index].W_down.to(weight.device)
-    return svd(weight)
+    spec = svd(weight)
+    return (
+        spec
+        if mode == "ablate"
+        else truncate_update(spec, sites(target)[index], sites(parent)[index])
+    )
 
 
 def fit_layer(target, index, spec, panels, name, cfg, save, *, keep):
@@ -364,6 +369,11 @@ class Calibration:
         return dict(zip(found, rows, strict=True))
 
 
+def joint_interaction(after, down, attention, baseline, *, transplant):
+    sign = 1 if transplant else -1
+    return sign * (after - down - attention + baseline)
+
+
 def plain_effects(baseline, after, opts, groups):
     return {
         k: effect(k, baseline[k], after[k], groups=groups.get(k), **opts)
@@ -387,7 +397,8 @@ def intervene_layers(
     device=None,
     evaluation_tier="proxy",
     step_zero_certified=False,
-    haar_rotation_certified=False,
+    synthetic_haar_certified=False,
+    step_zero_alignment_certified=None,
     data_verified=False,
 ):
     """Fit, trim, dose and score every row on all layers where it survives.
@@ -423,7 +434,8 @@ def intervene_layers(
     provenance = {
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": list(indices) == list(range(len(layers(parent)))),
-        "haar_rotation_certified": haar_rotation_certified,
+        "synthetic_haar_certified": synthetic_haar_certified,
+        "step_zero_alignment_certified": step_zero_alignment_certified,
         "step_zero_certified": step_zero_certified,
         "data_verified": data_verified,
     }
@@ -578,6 +590,8 @@ def intervene_layers(
 
                     found = local(f"fit-{ell}-{name}", compute)
                     fit[name] = found["info"]
+                    if mode != "ablate":
+                        fit[name]["quantization_floor"] = spectrum(ell).quant_floor
                     if "component" in found:
                         fitted[name, ell] = found
                         bases[name, ell] = spectrum(ell).u
@@ -703,6 +717,11 @@ def intervene_layers(
         }
     active = [name for name in rows if retained[name]]
     if plain is not None and any(plain.betas.values()):
+        if "+" in pathway:
+            refs = locations if mode != "ablate" else sites(edited(), pathway)
+            for n, doses in plain.betas.items():
+                factor = budget(doses, refs, whole[n])
+                plain.betas[n] = {i: b * factor for i, b in doses.items()}
         baseline = evaluate(score, ["evaluation", role, origin, "baseline"], edited)
         report["unpruned"] = {
             name: {
@@ -740,11 +759,14 @@ def intervene_layers(
     model = edited()
     blocks = sites(model, pathway)
     controls, panels_of = working_point.controls, working_point.panels
+    refs = blocks if mode == "ablate" else locations
+    scales = {n: budget(betas[n], refs, retained[n]) for n in active}
+    raw = {n: dict(betas[n]) for n in active}
     if working_only:
         report["operating_point"] = {}
         for name in active:
             factors = betas[name]
-            scale = budget(factors, blocks, retained[name])
+            scale = scales[name]
             edits = [
                 (blocks[i], retained[name][i], scale * b) for i, b in factors.items()
             ]
@@ -760,19 +782,34 @@ def intervene_layers(
                     calibration_panel(panels, "prose"),
                     cfg["batch"],
                     transplant=transplant,
+                    save=save,
+                    label=f"prose-{name}",
+                    cfg=cfg,
                 ),
             )
             report["operating_point"][name] = {**point, "budget_scale": scale}
-            betas[name] = {i: b * scale * point["beta"] for i, b in factors.items()}
+        common = min(report["operating_point"][n]["beta"] for n in active if n in names)
+        for name in active:
+            factor = min(common, report["operating_point"][name]["beta"])
+            report["operating_point"][name]["applied_beta"] = factor
+            betas[name] = {i: b * scales[name] * factor for i, b in raw[name].items()}
         active = [name for name in active if any(betas[name].values())]
         if not any(n in names for n in active):
             return {**report, "status": "no feasible positive dose"}
+    else:
+        for n in active:
+            betas[n] = {i: b * scales[n] for i, b in raw[n].items()}
     baseline = evaluate(score, ["evaluation", role, origin, "baseline"], edited)
     report.update(beta_grid=list(grid), dose={})
     cells = {}
     for name in active:
         chosen = list(retained[name])
-        doses = [] if working_only else [tuple([float(b)] * len(chosen)) for b in grid]
+        curve_scale = budget(dict.fromkeys(chosen, 1.0), refs, retained[name])
+        doses = (
+            {}
+            if working_only
+            else {tuple([float(b) * curve_scale] * len(chosen)): b for b in grid}
+        )
         working = tuple(betas[name][ell] for ell in chosen)
         plan = [
             [targets[n].key, n, list(ranks[n].items()), list(retained[n])]
@@ -832,10 +869,13 @@ def intervene_layers(
                     }
                     report.setdefault("I_joint", {})[name] = {
                         col: oriented(
-                            after[col]
-                            - singles["down"][col]
-                            - singles["o_proj"][col]
-                            + baseline[col],
+                            joint_interaction(
+                                after[col],
+                                singles["down"][col],
+                                singles["o_proj"][col],
+                                baseline[col],
+                                transplant=transplant,
+                            ),
                             score,
                             col,
                         )
@@ -909,10 +949,23 @@ def intervene_layers(
             }
             if dose == working:
                 cells[name] = result
-                report["dose"][name] = {**point, "layers": chosen, "curve": curve}
+                report["dose"][name] = {
+                    **point,
+                    "raw_beta": {str(i): b for i, b in raw[name].items()},
+                    "budget_scale": scales[name],
+                    "layers": chosen,
+                    "curve": curve,
+                }
             if dose in doses:
                 scores = summarize(result, opts, groups)
-                curve.append({**point, "dose": dose[0], "scores": scores})
+                curve.append(
+                    {
+                        **point,
+                        "dose": doses[dose],
+                        "budget_scale": curve_scale,
+                        "scores": scores,
+                    }
+                )
     matched = {name: report["dose"][name]["matched"] for name in active}
     for name in probes:
         if name in cells:
@@ -924,7 +977,17 @@ def intervene_layers(
                 }
             }
     # An unmatched control is weaker than the edit and proves nothing.
+    shared = {}
+    for i in indices:
+        energies = [
+            report["dose"][n]["energy"][str(i)] for n in cells if i in retained[n]
+        ]
+        if len(energies) > 1:
+            shared[str(i)] = max(energies) - min(energies) <= 1e-4 * max(energies)
+    report["shared_energy_matched"] = all(shared.values())
+    report["shared_energy_by_site"] = shared
     reached = all(matched[name] for name in cells)
+    provenance["shared_energy_matched"] = report["shared_energy_matched"]
     return {**report, **decide(cells, names, reached, opts, groups, provenance)}
 
 

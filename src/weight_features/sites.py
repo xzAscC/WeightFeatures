@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from .models import Layer, layers, weight
-from .spectral import band_spectrum, blockwise
+from .spectral import band_spectrum, blockwise, quantization_floor
 
 KINDS = ("down", "o_proj")
 PATHWAYS = (*KINDS, "down+o_proj")
@@ -91,18 +91,27 @@ def head_gauge(layer):
     singular values of O. Those of O L do not depend on A when L L.T = V V.T. Query
     heads that share a value head share its factor.
     """
-    found = []
-    for p in range(layer.heads):
-        _, v, _ = layer.factors(p)
-        v = v.double()
-        metric = v @ v.T
-        scale = metric.trace() / len(metric)
-        if not torch.isfinite(scale) or scale <= 0:
-            raise ValueError("degenerate value head")
-        # The jitter only matters for a value matrix without full rank.
-        metric.diagonal().add_(1e-12 * scale)
-        found.append(torch.linalg.cholesky(metric))
-    return torch.stack(found)
+    return value_gauge(torch.stack([layer.factors(p)[1] for p in range(layer.heads)]))
+
+
+def value_gauge(values):
+    v = values.double()
+    metric = v @ v.mT
+    scale = metric.diagonal(dim1=-2, dim2=-1).mean(-1)
+    if not torch.isfinite(scale).all() or (scale <= 0).any():
+        raise ValueError("degenerate value head")
+    # A fixed isotropic ridge is not equivariant to a change of value coordinates.
+    # Only add it to heads where the exact Cholesky factor does not exist.
+    lower, info = torch.linalg.cholesky_ex(metric)
+    if info.any():
+        bad = info != 0
+        ridge = (
+            scale[bad, None, None]
+            * torch.eye(v.size(1), device=v.device, dtype=v.dtype)
+            * 1e-12
+        )
+        lower[bad] = torch.linalg.cholesky(metric[bad] + ridge)
+    return lower
 
 
 def site_gauge(site):
@@ -127,6 +136,40 @@ def canonical_input(x, gauge):
     return torch.linalg.solve_triangular(gauge, blocks, upper=False).reshape(x.shape)
 
 
+def released_write(site):
+    from .models import stored_write
+
+    checkpoint = getattr(site.down, "_wf_checkpoint", None)
+    if checkpoint is not None:
+        return stored_write(checkpoint, site.index, site.kind)
+    return site.W_down.cpu()
+
+
+def update_floor(site, parent, gauge=None):
+    scale = None if gauge is None else gauge.norm(dim=2).flatten()
+    # The pipeline attaches release tensors lazily, before canonicalization
+    # can mask their original storage precision.
+    current, old = [released_write(s) for s in (site, parent)]
+    factors = [
+        torch.as_tensor(getattr(s.down, "_wf_scale", 1.0)) for s in (site, parent)
+    ]
+    multiplier = torch.maximum(*factors)
+    if scale is not None:
+        multiplier = multiplier * scale.cpu()
+    return quantization_floor(current, old, multiplier)
+
+
+def truncate_update(spec, site, parent):
+    """Apply the release floor to a legacy leading SVD without changing its signs."""
+    floor = update_floor(site, parent)
+    k = int((spec.s > floor).sum())
+    if k < len(spec.s):
+        spec.rank = k
+        spec.u, spec.s, spec.v = spec.u[:, :k], spec.s[:k], spec.v[:, :k]
+    spec.quant_floor = floor
+    return spec
+
+
 def site_spectrum(site, band="leading", *, parent=None, quant_floor=0.0, device=None):
     """One band of a write, or of its update from parent, for native inputs.
 
@@ -141,7 +184,10 @@ def site_spectrum(site, band="leading", *, parent=None, quant_floor=0.0, device=
     gauge = site_gauge(site if parent is None else parent)
     if gauge is not None:
         gauge = gauge.to(matrix.device)
+    if parent is not None:
+        quant_floor = max(quant_floor, update_floor(site, parent, gauge))
     spec = band_spectrum(canonical(matrix, gauge), band, quant_floor=quant_floor)
+    spec.quant_floor = quant_floor
     if gauge is None:
         return spec
     # V.T @ L^-1 @ z = (L^-T @ V).T @ z

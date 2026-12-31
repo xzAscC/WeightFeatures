@@ -73,9 +73,11 @@ def test_calibration_requires_uniformity_and_preserves_other_conditions():
         "evaluation_tier": "full_benchmark",
         "full_layer_coverage": True,
         "control_draws": 40,
-        "haar_rotation_certified": True,
+        "synthetic_haar_certified": True,
     }
     found = {"claim": "selective", "passes": True}
+    assert not certify(found, data_verified=True, **opts)["passes"]
+    opts.update(step_zero_certified=True, step_zero_alignment_certified=True)
     assert certify(found, data_verified=True, **opts)["passes"]
     assert not certify(found, **opts)["passes"]
     perm = torch.randn(99, 2, dtype=torch.double)
@@ -187,9 +189,15 @@ def test_trace_and_analysis_cli(tmp_path, imports, capsys):
     assert a["full"] == pytest.approx(a["leading"] + a["subleading"])
     assert axis["p"][0] == max(axis["p_perm"][0], axis["p_rot"][0])
     assert "read_nullspace" in axis["readout"]
+    pipeline.main(
+        ["analyze-trajectories", *flags, "--model", "pythia-70m", "--device", "cpu"]
+    )
+    part = json.loads(capsys.readouterr().out)
+    assert Path(part["path"]).is_file()
     pipeline.main(["analyze-trajectories", *flags])
     assert imports <= pipeline.CODE_SCOPE["analyze-trajectories"]
     report = json.loads(capsys.readouterr().out)["result"]
+    assert report["models"]["pythia-70m"] == part["result"]
     assert report["T"] == 3 and not report["tests"]
     assert report["models"]["pythia-2.8b"]["lineage_mismatch_pre_vs_post"]
     assert len(report["joint_provenance_models"]) == 5

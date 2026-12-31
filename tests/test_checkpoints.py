@@ -480,8 +480,11 @@ def test_all_staging_covers_stages_shared_rows_and_classifiers(
     raw = yaml.safe_load(PILOT.read_text())
     runs = [row["target"]["repo"] for row in raw["stages"].values()]
     weights, rewards = run("--only", "models")
-    # Initial and parent, then step zero and the endpoint of every stage.
-    assert len(weights) == 2 + 2 * 3 and set(runs) < set(weights)
+    # Include every candidate of all three pilot refinements, deduplicating endpoints.
+    assert len(weights) == 2 + sum(
+        len(r["revisions"]) for r in raw["pilot_checkpoints"].values()
+    )
+    assert set(runs) < set(weights)
     assert rewards == [spec["repo"] for spec in raw["classifiers"].values()]
     weights, _ = run("--only", "models", "--stage", "toxicity")
     assert set(weights) == {"EleutherAI/pythia-70m-deduped", runs[2]}
@@ -655,6 +658,12 @@ def test_preflight_rejects_a_model_that_cannot_fit(monkeypatch, tmp_path):
     ):
         args = SimpleNamespace(command=command, device="cuda", layers=layers_)
         if refused:
+            for option in (
+                {"pathway": "o_proj"},
+                {"band": "leading"},
+                {"controls_at_working_only": True},
+            ):
+                pipeline.preflight(args, {**cfg, **option})
             with pytest.raises(RuntimeError, match="54 GiB"):
                 pipeline.preflight(args, cfg)
         else:

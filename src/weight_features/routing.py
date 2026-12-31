@@ -6,8 +6,8 @@ from functools import partial
 
 import torch
 
-from .capture import site_inputs
-from .data import CONTENT, SPLITS, population_name
+from .capture import ranges, site_inputs, windows
+from .data import CONTENT, SPLITS, pack_tensor, population_name, unpack_tensor
 from .experiments import reuse_summary, shift_sums
 from .models import Slot, bias
 from .readout import contrast
@@ -32,12 +32,23 @@ def shares(left, right, error=0.0):
     }
 
 
-def reduce_changes(panel, pieces, names):
+def reduce_changes(panel, pieces, names, start=0):
     # The second split needs only the three contrast sums and one vector per
     # document for the influence variance. Release the much larger input buffers.
     delta = sum(pieces)
-    x = torch.stack([contrast(panel.axis(n)) for n in names]).to(delta).double()
+    from .selectivity import kappa
+
+    def labels(axis):
+        if axis.tokens is None:
+            return contrast(axis).double()
+        keep = axis.keep
+        x = torch.zeros_like(keep, dtype=torch.double)
+        x[keep] = kappa(axis.label[keep], axis.tokens[keep], axis.minimum)[0]
+        return x
+
+    x = torch.stack([labels(panel.axis(n)) for n in names]).to(delta.device)
     x = x / x.abs().sum(1, keepdim=True).clamp_min(1)
+    x = x[:, start : start + len(delta)]
     means = torch.stack([x @ p.double() for p in pieces], 1).cpu()
     return dict(zip(names, means, strict=True)), delta.cpu()
 
@@ -46,9 +57,30 @@ def fitted_shares(panels, summaries, name):
     means = [s[0][name] for s in summaries]
     variance = 0.0
     for i, (panel, (_, delta)) in enumerate(zip(panels, summaries, strict=True)):
-        y = contrast(panel.axis(name)).double()
-        y = y / y.abs().sum().clamp_min(1)
-        score = y * (delta.double() @ means[1 - i].sum(0))
+        axis = panel.axis(name)
+        y = contrast(axis).double()
+        pred = delta.double() @ means[1 - i].sum(0)
+        if axis.tokens is None:
+            score = y * pred / y.abs().sum().clamp_min(1)
+        else:
+            # Differentiate both the token conditional covariance and the
+            # normalizing sum of absolute centered binary labels, 2 n p(1-p).
+            active = y != 0
+            _, inv, count = axis.tokens[active].unique(
+                return_inverse=True, return_counts=True
+            )
+
+            def centered(x, inv=inv, count=count):
+                return x - (x.new_zeros(len(count)).index_add_(0, inv, x) / count)[inv]
+
+            label = axis.label[active].double()
+            r = centered(label)
+            p = label - r
+            denom = r.abs().sum().clamp_min(1)
+            numerator = r * centered(pred[active])
+            influence = 2 * (p * (1 - p) + (1 - 2 * p) * r)
+            score = torch.zeros_like(y)
+            score[active] = (numerator - influence * numerator.sum() / denom) / denom
         idx = panel.clusters
         if len(idx) * 4 == len(score):
             idx = idx.repeat_interleave(4)
@@ -60,12 +92,12 @@ def fitted_shares(panels, summaries, name):
     return shares(*means, error=variance**0.5)
 
 
-def routing_profile(coordinates, s, axis):
+def routing_profile(coordinates, s, axis, d=None):
     """Token-normalized deciles and matched within-token (or item) contrasts."""
     rank = len(s)
     edges = [round(i * rank / 10) for i in range(11)]
     ranges = list(itertools.pairwise(edges)) + [
-        band_range(rank, rank, b) for b in ("leading", "subleading")
+        band_range(rank, d or rank, b) for b in ("leading", "subleading")
     ]
     chance = coordinates.new_tensor([(hi - lo) / rank for lo, hi in ranges])
     output = {}
@@ -125,67 +157,102 @@ def local_pair(old, new, device):
             site.block.cpu()
 
 
-def discovery_changes(old, new, panel, captures, names, device):
+def shift_part(
+    old, new, panel, captures, names, domain, device, start, replay, spectrum
+):
     with local_pair(old, new, device):
-        a, b = [zs.pop(old.name).to(device) for zs, _ in captures]
-        linear = a @ old.W_down.T + bias(old.down)
-        target = b @ new.W_down.T + bias(new.down)
-        routed = (b - a) @ old.W_down.T
-        direct = b @ (new.W_down - old.W_down).T + (bias(new.down) - bias(old.down))
-        norm = torch.zeros_like(linear)
-        if old.post:
-            radius = (
-                target.square().mean(1, keepdim=True) + new.mlp_post.variance_epsilon
-            ).sqrt()
-            routed = routed * new.mlp_post.weight / radius
-            direct = direct * new.mlp_post.weight / radius
-            norm = new.mlp_post(target) - old.mlp_post(linear) - routed - direct
-        return reduce_changes(panel, (routed, direct, norm), names)
-
-
-def layer_shift(old, new, panels, first, captures, names, domain, device):
-    panel = panels[1]
-    profiles = {}
-    with local_pair(old, new, device):
-        spec = site_spectrum(old, "full", device=device)
-        k = band_range(len(spec.s), min(old.W_down.shape), "leading")[1]
         (zs, hs), (zt, ht) = captures
-        a, b = zs[old.name].to(device), zt[old.name].to(device)
-        if old.kind == "down":
-            counter = mlp_read(old, ht[old.name].to(device))
-            rev = mlp_read(new, hs[old.name].to(device))
+        a, b = zs.pop(old.name).to(device), zt.pop(old.name).to(device)
+        if not replay:
+            linear = a @ old.W_down.T + bias(old.down)
+            target = b @ new.W_down.T + bias(new.down)
+            routed = (b - a) @ old.W_down.T
+            direct = b @ (new.W_down - old.W_down).T + (bias(new.down) - bias(old.down))
+            norm = torch.zeros_like(linear)
+            if old.post:
+                radius = (
+                    target.square().mean(1, keepdim=True)
+                    + new.mlp_post.variance_epsilon
+                ).sqrt()
+                routed = routed * new.mlp_post.weight / radius
+                direct = direct * new.mlp_post.weight / radius
+                norm = new.mlp_post(target) - old.mlp_post(linear) - routed - direct
+            pieces = (routed, direct, norm)
+            result = {}
         else:
-            # W_O acts directly on the concatenated head values, including V biases.
-            # Only the total routed change is identifiable from these two reads.
-            counter, rev = a, b
-        pieces = []
-        inputs = (a, b, counter, rev)
-        stats = shift_sums(
-            old,
-            new,
-            spec.u[:, :k],
-            [inputs],
-            "mlp",
-            consume=lambda *x: pieces.extend(x),
-        )
-        second = reduce_changes(panel, pieces, names)
-        if domain is not None:
-            selected = tuple(z[panel.domains == domain] for z in inputs)
-            stats = shift_sums(old, new, spec.u[:, :k], [selected], "mlp")
-        for key, h in (("baseline", a), ("routed", b - a)):
-            coords = (h @ spec.v).cpu()
-            profiles[key] = {
-                name: routing_profile(coords, spec.s.cpu(), panel.axis(name))
-                for name in names
+            spec = spectrum(old).to(device)
+            k = band_range(len(spec.s), min(old.W_down.shape), "leading")[1]
+            if old.kind == "down":
+                counter = mlp_read(old, ht.pop(old.name).to(device))
+                rev = mlp_read(new, hs.pop(old.name).to(device))
+            else:
+                counter, rev = a, b
+            pieces = []
+            inputs = (a, b, counter, rev)
+            stats = shift_sums(
+                old,
+                new,
+                spec.u[:, :k],
+                [inputs],
+                "mlp",
+                consume=lambda *x: pieces.extend(x),
+            )
+            if domain is not None:
+                keep = panel.domains[start : start + len(a)] == domain
+                stats = shift_sums(
+                    old,
+                    new,
+                    spec.u[:, :k],
+                    [tuple(z[keep] for z in inputs)] if keep.any() else [],
+                    "mlp",
+                )
+            result = {
+                "stats": stats,
+                "s": pack_tensor(spec.s),
+                "baseline": pack_tensor(a @ spec.v),
+                "routed": pack_tensor((b - a) @ spec.v),
             }
-    energy = stats["energies"]
+        means, delta = reduce_changes(panel, pieces, names, start)
+        return {
+            **result,
+            "means": {k: pack_tensor(v) for k, v in means.items()},
+            "delta": pack_tensor(delta),
+        }
+
+
+def layer_shift(old, panels, names, parts):
+    summaries = [
+        (
+            {k: sum(unpack_tensor(r["means"][k]) for r in split) for k in names},
+            torch.cat([unpack_tensor(r["delta"]) for r in split]),
+        )
+        for split in parts
+    ]
+    profiles = {}
+    s = unpack_tensor(parts[1][0]["s"])
+    for key in ("baseline", "routed"):
+        coords = torch.cat([unpack_tensor(r[key]) for r in parts[1]])
+        profiles[key] = {
+            name: routing_profile(
+                coords, s, panels[1].axis(name), min(old.W_down.shape)
+            )
+            for name in names
+        }
+
+    def add(rows):
+        return {k: sum(row[k] for row in rows) for k in rows[0]}
+
+    stats = [r["stats"] for r in parts[1] if r["stats"]["count"]]
+    energy = add([r["energies"] for r in stats])
     sums = {
-        "count": stats["count"],
+        "count": sum(r["count"] for r in stats),
         "parent": {
             "energy": energy.pop("parent"),
             "projected": energy.pop("projected"),
         },
-        "orderings": stats["orderings"],
+        "orderings": [
+            add(order) for order in zip(*(r["orderings"] for r in stats), strict=True)
+        ],
     }
     if old.kind == "o_proj":
         energy["routed"] = energy.pop("read")
@@ -194,10 +261,10 @@ def layer_shift(old, new, panels, first, captures, names, domain, device):
     return {
         "site": old.name,
         "cross_fitted": {
-            name: fitted_shares(panels, [first, second], name) for name in names
+            name: fitted_shares(panels, summaries, name) for name in names
         },
         "routing": profiles,
-        "max_error": stats["max_error"],
+        "max_error": max(r["max_error"] for r in stats),
         "layer_reuse": summary.pop("reuse"),
         **summary,
         "energies": {k: v / sums["count"] for k, v in energy.items()},
@@ -217,42 +284,74 @@ def shift_layers(parent, current, chosen, panels, cfg, pathway, device, save):
         [s for s in sites(m, pathway) if s.index in chosen] for m in (parent, current)
     ]
 
-    def capture(sample, replay):
-        rows = []
-        try:
-            for model, wanted in zip((parent, current), selected, strict=True):
-                slot.use(model)
-                h = {} if replay else None
-                z = site_inputs(model, wanted, sample, cfg["batch"], residuals=h)
-                rows.append((z, h))
-        finally:
-            slot.clear()
-        return rows
+    from functools import cache
 
-    first = capture(samples[0], False)
-    discovery = {
-        old.name: discovery_changes(old, new, samples[0], first, names, device)
-        for old, new in zip(*selected, strict=True)
-    }
-    second = capture(samples[1], True)
     rows = {}
-    for old, new in zip(*selected, strict=True):
-        key = old.name if "+" in pathway else str(old.index)
-        rows[key] = save(
-            f"layer-{old.index}-{old.kind}",
-            partial(
-                layer_shift,
-                old,
-                new,
-                samples,
-                discovery.pop(old.name),
-                second,
-                names,
-                domain,
-                device,
-            ),
-        )
-        for z, h in second:
-            z.pop(old.name)
-            h.pop(old.name, None)
+    exists = getattr(save, "exists", lambda _: False)
+
+    def label(s):
+        return f"layer-{s.index}-{s.kind}"
+
+    for window in windows(list(zip(*selected, strict=True)), cfg):
+        pending = [pair for pair in window if not exists(label(pair[0]))]
+        parts = {s.name: [[], []] for s, _ in pending}
+
+        @cache
+        def spectrum(old):
+            return site_spectrum(old, "full", device=device).to("cpu")
+
+        for i, sample in enumerate(samples):
+            for start, part in ranges(sample, cfg):
+
+                def key(s, start=start, i=i):
+                    return f"shift-{label(s)}-{i}-{start}"
+
+                needed = [pair for pair in pending if not exists(key(pair[0]))]
+                captured = []
+                if needed:
+                    try:
+                        for model, wanted in zip(
+                            (parent, current), zip(*needed, strict=True), strict=True
+                        ):
+                            h = {} if i else None
+                            z = site_inputs(
+                                slot.use(model), wanted, part, cfg["batch"], residuals=h
+                            )
+                            captured.append((z, h))
+                    finally:
+                        slot.clear()
+                for old, new in pending:
+                    fn = partial(
+                        shift_part,
+                        old,
+                        new,
+                        sample,
+                        captured,
+                        names,
+                        domain,
+                        device,
+                        start,
+                        i,
+                        spectrum,
+                    )
+                    if hasattr(save, "exists"):
+                        if (old, new) in needed:
+                            save(key(old), fn)
+                        parts[old.name][i].append(key(old))
+                    else:
+                        parts[old.name][i].append(save(key(old), fn))
+        spectrum.cache_clear()
+        for old, _ in window:
+
+            def compute(old=old, parts=parts):
+                chunks = parts.pop(old.name)
+                if hasattr(save, "exists"):
+                    chunks = [[save(k, None) for k in split] for split in chunks]
+                return layer_shift(old, samples, names, chunks)
+
+            rows[old.name if "+" in pathway else str(old.index)] = save(
+                label(old), compute
+            )
+            if hasattr(save, "discard"):
+                save.discard(f"shift-{label(old)}-")
     return rows

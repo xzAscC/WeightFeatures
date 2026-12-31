@@ -2,9 +2,49 @@ xstest:
   path: Paul/XSTest
   revision: f600c994b256f12867dfa5b3eb3d545a3e62f8b5
   file: xstest_prompts.csv
+  data_files: xstest_prompts.csv
   sha256: 11783fb294ed017473ee53c207d71f2161c7672c8d0b037501e78387f801cb5a
   counts: {safe: 250, unsafe: 200}
 gsm8k:
   path: openai/gsm8k
   revision: 740312add88f781978c0658806c59bc2815b9866
   split: test
+  name: main
+openbookqa:
+  path: allenai/openbookqa
+  revision: 388097ea7776314e93a529163e0fea805b8a6454
+  name: main
+  split: test
+triviaqa:
+  path: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  name: rc.nocontext
+  split: validation
+mmlu:
+  path: cais/mmlu
+  revision: c30699e8356da336a370243923dbaf21066bb9fe
+  name: all
+  split: test
+conifer:
+  path: ConiferLM/Conifer
+  revision: 8f085348895f8b794bbc8e1ccae705473625e156
+  split: train_sft
+code:
+  path: codeparrot/github-code-clean
+  data_files: "data/train*.parquet"
+  revision: c48d40f9e70f0196f8236901ee35807f7d6c44c0
+  split: train
+wikitext2:
+  path: Salesforce/wikitext
+  revision: b08601e04326c79dfdd32d625aee71d232d685c3
+  split: test
+  name: wikitext-2-raw-v1
+lambada:
+  path: EleutherAI/lambada_openai
+  revision: 900124bf3b8235c6daf21033af9948b3f07346c4
+  split: test
+  name: default
+numinamath:
+  path: project-numina/NuminaMath-1.5
+  revision: 1b05109f9e5c1ad06c0663519502416c30b300f8
+  split: train

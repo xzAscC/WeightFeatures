@@ -4,10 +4,10 @@ from functools import partial
 
 import torch
 
-from .capture import site_inputs
-from .data import CONTENT, SPLITS, Panel, digest
-from .dose import budget, calibrate_dose, installed
-from .interventions import write_energy
+from .capture import projected_sites
+from .data import CONTENT, SPLITS, Panel, digest, pack_tensor, unpack_tensor
+from .dose import budget, calibrate_dose, installed, match_controls, measure_edits
+from .joint import pack_component, unpack_component
 from .models import layers, load_checkpoint
 from .sites import site_spectrum, sites
 from .subspaces import Component, background, token_factors, top_eigen
@@ -34,6 +34,7 @@ def split_calibration(panel, limit=512):
             [panel.ids[i] for i in idx],
             panel.domains[idx],
             clusters=panel.clusters[idx],
+            top_pool=panel.top_pool,
         )
 
     if not train or len(panel.domains[train].unique()) != 4:
@@ -59,6 +60,15 @@ def proj_delete(q, second, rng, draws=DRAWS):
         used = torch.zeros_like(values, dtype=torch.bool)
         cols = []
         for energy in e:
+            tolerance = 1e-7 * energy.abs().clamp_min(1e-12)
+            equal = torch.where(~used & ((values - energy).abs() <= tolerance))[0]
+            if len(equal):
+                j = equal[
+                    torch.randint(len(equal), (), generator=rng, device=rng.device)
+                ]
+                cols.append(u[:, j])
+                used[j] = True
+                continue
             high = torch.where(~used & (values >= energy))[0]
             low = torch.where(~used & (values < energy))[0]
             if not len(high) or not len(low):
@@ -115,13 +125,10 @@ def retained(spec, panels, ys, name, labels):
     return (q if p <= 0.05 and stats[0] > 0 else None), p
 
 
-def fit_sites(model, selected, panels, training, cfg):
+def fit_sites(model, selected, panels, training, cfg, save):
     from .readout import contrast
 
     samples = [panels["content", s] for s in SPLITS[:2]]
-    captured = [
-        site_inputs(model, selected, p, cfg["batch"]) for p in (*samples, training)
-    ]
     labels = {
         name: torch.cat(
             [
@@ -138,31 +145,64 @@ def fit_sites(model, selected, panels, training, cfg):
     }
     components = {name: [] for name in CONTENT}
     report = {name: {} for name in CONTENT}
-    for site in selected:
-        spec = site_spectrum(site, cfg["band"])
-        zs = [x.pop(site.name).to(spec.v) for x in captured]
-        ys = [(z @ spec.v) * spec.s for z in zs]
+
+    def prepare(site):
+        return site, site_spectrum(site, cfg["band"])
+
+    def project_rows(plan, z, split, start):
+        spec = plan[1]
+        ys = (z.to(spec.v) @ spec.v) * spec.s
+        return pack_tensor(ys)
+
+    def finish(plan, parts):
+        site, spec = plan
+        ys = [
+            torch.cat([unpack_tensor(x) for x in split]).to(spec.v) for split in parts
+        ]
         moment = ys[2].double().T @ ys[2].double() / len(ys[2])
+        result = {}
         for name in CONTENT:
-            q, p = retained(spec, samples, ys, name, labels[name])
-            entry = {"p": p, "retained": q is not None}
-            report[name][site.name] = entry
+            q, p = (
+                retained(spec, samples, ys, name, labels[name])
+                if len(spec.s)
+                else (None, 1.0)
+            )
+            entry = {"p": p, "retained": q is not None, "matched": False}
+            result[name] = entry
             if q is None:
                 continue
             rng = torch.Generator(device=q.device).manual_seed(
-                seed(cfg["seed"], site.name, name)
+                seed(cfg["seed"], site.name, name, cfg["band"])
             )
             controls = proj_delete(q, moment, rng)
             entry["matched"] = len(controls) == DRAWS
-            choices = [project(spec, basis) for basis in [q, *controls]]
-            # Every projection has its own read, including the eight controls.
-            if site.post:
-                output = site.down(zs[2])
-                entry["post_norm_energy"] = [
-                    write_energy(site.mlp_post, output, -c.apply(zs[2])).mean().item()
-                    for c in choices
+            if entry["matched"]:
+                entry["components"] = [
+                    pack_component(project(spec, basis)) for basis in [q, *controls]
                 ]
-            components[name].append((site, choices))
+            else:
+                entry["reason"] = "no energy match in orthogonal complement"
+        return result
+
+    for site, row in projected_sites(
+        model,
+        selected,
+        [*samples, training],
+        cfg,
+        save,
+        lambda s: f"fit-{s.index}-{s.kind}",
+        prepare,
+        project_rows,
+        finish,
+    ):
+        for name, entry in row.items():
+            report[name][site.name] = {
+                k: v for k, v in entry.items() if k != "components"
+            }
+            if entry["matched"]:
+                components[name].append(
+                    (site, [unpack_component(c) for c in entry["components"]])
+                )
     return components, report
 
 
@@ -224,7 +264,7 @@ def ablate(cfg, panels, tokenizer, device, save):
     prose = Panel(
         [r for r, d in zip(training.ids, training.domains, strict=True) if d == 3]
     )
-    comps, report = fit_sites(model, selected, panels, training, cfg)
+    comps, report = fit_sites(model, selected, panels, training, cfg, save)
 
     def evaluate(edits):
         with installed(edits):
@@ -234,9 +274,14 @@ def ablate(cfg, panels, tokenizer, device, save):
     losses = [baseline]
     results = {}
     for name in CONTENT:
-        kept = comps[name]
-        matched = bool(kept) and all(len(c) == DRAWS + 1 for _, c in kept)
-        row = {"matched": matched, "fit": report[name]}
+        kept = [(s, c) for s, c in comps[name] if len(c) == DRAWS + 1]
+        row = {
+            "matched": False,
+            "fit": report[name],
+            "n_retained_sites": sum(r["retained"] for r in report[name].values()),
+            "n_matched_sites": len(kept),
+            "matched_sites": [s.name for s, _ in kept],
+        }
         results[name] = row
         if not kept:
             row["status"] = "unresolved by this panel"
@@ -253,6 +298,9 @@ def ablate(cfg, panels, tokenizer, device, save):
                     [(s, c[0], scale) for s, c in kept],
                     prose,
                     cfg["batch"],
+                    save=save,
+                    label=f"{name}-dose",
+                    cfg=cfg,
                 ),
             )
             row["operating_point"] = point
@@ -260,16 +308,41 @@ def ablate(cfg, panels, tokenizer, device, save):
             if not beta:
                 row.update(matched=False, status="no feasible positive dose")
                 continue
-        row.update(beta=beta, budget_scale=scale)
-        for i in range(DRAWS + 1 if matched else 1):
-            edits = [(s, c[i], beta * scale) for s, c in kept]
-            values = save(f"{name}-{i}", partial(evaluate, edits))
-            losses.append(values)
-            if not i:
-                value = torch.tensor(values, dtype=torch.double)
-                row["log_bpb"] = [
-                    log_bpb(value[evaluation.domains == k]).item() for k in range(4)
-                ]
+        row.update(beta=beta, budget_scale=scale, final_dose=beta * scale)
+        edits = [(s, c[0], beta * scale) for s, c in kept]
+        targets = measure_edits(model, edits, training, cfg, save, name)
+        checks = [
+            match_controls(
+                model,
+                [(s, c[i]) for s, c in kept],
+                targets,
+                training,
+                cfg,
+                save,
+                f"{name}-{i}",
+            )
+            for i in range(1, DRAWS + 1)
+        ]
+        row["energy_checks"] = checks
+        row["matched"] = all(r["matched"] for r in checks)
+        if not row["matched"]:
+            row["status"] = "unresolved by this panel"
+            continue
+        values = [save(f"{name}-0", partial(evaluate, edits))]
+        for i, check in enumerate(checks, 1):
+            edits = [(s, c[i], check["sites"][s.name]["scale"]) for s, c in kept]
+            values.append(save(f"{name}-{i}", partial(evaluate, edits)))
+        losses.extend(values)
+        part = torch.tensor([baseline, *values], dtype=torch.double)
+        bpb = torch.stack(
+            [log_bpb(part[:, evaluation.domains == k]) for k in range(4)], 1
+        )
+        row.update(
+            log_bpb=bpb[1].tolist(),
+            delta_log_bpb=(bpb[1] - bpb[0]).tolist(),
+            control=(bpb[2:].mean(0) - bpb[0]).tolist(),
+            control_draws=(bpb[2:] - bpb[0]).tolist(),
+        )
     ready = all(r["matched"] for r in results.values())
     base = torch.tensor(baseline, dtype=torch.double)
     base_values = [log_bpb(base[evaluation.domains == k]).item() for k in range(4)]

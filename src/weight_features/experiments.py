@@ -765,6 +765,7 @@ def split_calibration(cal):
             wrappers=rows(cal.wrappers),
             poles=rows(cal.poles),
             groups=rows(cal.groups),
+            top_pool=cal.top_pool,
         )
 
     return subset(fit), subset(~fit)

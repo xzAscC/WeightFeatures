@@ -11,7 +11,7 @@ CONFIRMATORY = 9
 FAMILY_LEVEL, LEAVE_OUT_LEVEL = 0.01, 0.05
 
 
-def alignment(matrix, a, b):
+def alignment(matrix, a, b, *, norm=None):
     """Excess gain of a write along contrasts a and b [inputs, axes] of two halves.
 
     d <M a, M b> / |M|^2 - <a, b> for unit columns. An input rotation drawn from the
@@ -20,7 +20,8 @@ def alignment(matrix, a, b):
     a, b = (normalize(x.double(), dim=0) for x in (a, b))
     matrix = matrix.double()
     gain = ((matrix @ a) * (matrix @ b)).sum(0)
-    return len(a) * gain / matrix.square().sum() - (a * b).sum(0)
+    total = matrix.square().sum() if norm is None else norm
+    return len(a) * gain / total - (a * b).sum(0)
 
 
 def band_alignment(coordinates_a, coordinates_b, inner, energies, size):
@@ -127,6 +128,8 @@ def matched(dx, dy):
     """
     if dx.shape != dy.shape or dx.ndim != 2 or not torch.isfinite(dx + dy).all():
         raise ValueError("trajectories must be finite and of one shape")
+    if any((v.amax(1) == v.amin(1)).any() for v in (dx, dy)):
+        raise ValueError("degenerate trajectory")
     x, y = (center(normal_scores(v)) for v in (dx, dy))
     scale = x.norm() * y.norm()
     if scale < 1e-12:
@@ -260,6 +263,12 @@ def provenance(steps, bands, *, rng=None, draws=8):
     total = sum(steps)
     result = {}
     for name, basis in bands.items():
+        if rng is not None:
+            from .data import digest
+
+            local = torch.Generator(device=rng.device).manual_seed(
+                int(digest([rng.initial_seed(), name])[:15], 16)
+            )
         basis = basis.double()
         rank, size = basis.size(1), basis.size(0)
         if not rank:
@@ -285,7 +294,7 @@ def provenance(steps, bands, *, rng=None, draws=8):
         null = []
         for _ in range(draws if rng is not None else 0):
             g = torch.randn(
-                size, rank, dtype=torch.double, device=rng.device, generator=rng
+                size, rank, dtype=torch.double, device=local.device, generator=local
             ).to(basis)
             q = torch.linalg.qr(g).Q
             null.append(

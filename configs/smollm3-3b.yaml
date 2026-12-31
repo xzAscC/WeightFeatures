@@ -38,6 +38,7 @@ target:
 # follow the order of the published recipe and are labelled documented_only.
 stages:
   mid_training:
+    transition_kind: first_stage
     parent: &base
       repo: HuggingFaceTB/SmolLM3-3B-Base
       revision: d78a42f79198603e614095753484a04c10c2b940

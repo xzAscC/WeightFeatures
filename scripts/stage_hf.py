@@ -38,6 +38,7 @@ from weight_features.models import (
     TOKENIZER_FILES,
     VOCABULARIES,
     WEIGHT_FILES,
+    check_single_step,
     check_step,
     single_file,
 )
@@ -47,8 +48,10 @@ from weight_features.pipeline import (
     checkpoint_keys,
     configure,
     file_hash,
+    pilot_specs,
     pinned_steps,
     training_specs,
+    verify_tokenizers,
     with_steps,
 )
 
@@ -366,6 +369,7 @@ def stage(
     if weights:
         # Loss outliers may be staged for comparisons of weights alone.
         check_step(repo, spec.get("step"), weights_only=True)
+        check_single_step(repo, spec["revision"], spec.get("step"))
     rev = spec["revision"]
     with hub.open(f"{HUB}api/{kind}s/{repo}/revision/{rev}?blobs=true") as response:
         meta = json.load(response)
@@ -452,6 +456,7 @@ def model_specs(args, cfg):
     if args.only in ("models", "all") and not restricted(args):
         raw = yaml.safe_load(args.config.read_text())
         raw = with_steps(raw, pinned_steps(raw))
+        specs.extend(pilot_specs(cfg).values())
         specs += [
             row[key]
             for row in stage_rows(raw)
@@ -516,6 +521,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage")
+    parser.add_argument("--model")
+    parser.add_argument("--tier", choices=("A0", "A", "B", "C", "all"), default="all")
+    parser.add_argument(
+        "--preflight", action="store_true", help="verify the selected snapshots offline"
+    )
     parser.add_argument("--parent-revision")
     parser.add_argument("--target-revision")
     parser.add_argument("--parent-step", type=int)
@@ -530,6 +540,42 @@ def main():
     args = parser.parse_args()
     if args.shards < 1:
         parser.error("positive shard count required")
+    hub = PoliteHub()
+    if args.config.name == "sources.yaml":
+        for spec in yaml.safe_load(args.config.read_text()).values():
+            if args.preflight:
+                from weight_features.data import cached_source
+
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                next(cached_source(spec))
+            else:
+                stage(hub, spec, shards=args.shards, dry_run=args.dry_run)
+        return
+    if args.config.name == "trajectories.yaml":
+        from argparse import Namespace
+
+        from weight_features.trace import schedule, select_points
+
+        table = schedule(args.config)
+        if args.model and args.model not in table["models"]:
+            parser.error("unknown trajectory model")
+        for name, spec in table["models"].items():
+            if args.model and name != args.model:
+                continue
+            points = select_points(spec, table["tiers"], tier=args.tier)
+            extra = [
+                {"repo": spec["repo"], "revision": r["revision"], "step": r["step"]}
+                for r in points
+            ]
+            local = Namespace(**vars(args))
+            local.config = args.config.parent / spec["config"]
+            local.stage = spec["post_training"]["stage"]
+            stage_config(hub, local, extra)
+        return
+    stage_config(hub, args)
+
+
+def stage_config(hub, args, extra=()):
     cfg = configure(
         args.config,
         args.stage,
@@ -538,26 +584,58 @@ def main():
         args.parent_step,
         args.target_step,
     )
-    hub = PoliteHub()
     if args.only != "datasets":
+        from weight_features.pipeline import weight_identity
+
         tokenizer = cfg["tokenizer"]
         models = model_specs(args, cfg)
-        for i, spec in enumerate([tokenizer, *models]):
-            if spec not in [tokenizer, *models][:i]:
+        if args.only in ("models", "all", "track"):
+            models = distinct([*models, *extra])
+        think = [
+            row["target"]
+            for name, row in cfg.get("stages", {}).items()
+            if name.startswith("think_")
+            and (not restricted(args) or row["target"] == cfg.get("target"))
+        ]
+        tokenizers = [
+            tokenizer,
+            *[s for s in think if s in models or args.only == "tokenizer"],
+        ]
+        for spec in distinct([*tokenizers, *models]):
+            if args.preflight:
+                if spec in models:
+                    weight_identity(spec)
+                if spec in tokenizers:
+                    verify_tokenizers(
+                        {**cfg, "target": spec, "native_think": spec != tokenizer}
+                    )
+            else:
                 stage(
                     hub,
                     spec,
-                    tokenizer=spec == tokenizer,
+                    tokenizer=spec in tokenizers,
                     weights=spec in models,
                     dry_run=args.dry_run,
                 )
+
         if args.only in ("models", "all"):
             for spec in classifier_specs(args, cfg):
-                stage(hub, spec, classifier=True, dry_run=args.dry_run)
+                if args.preflight:
+                    from weight_features.models import classifier_files
+
+                    classifier_files(spec)
+                else:
+                    stage(hub, spec, classifier=True, dry_run=args.dry_run)
     if args.only in ("all", "datasets"):
         catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
         for spec in dataset_specs(args, cfg, catalog):
-            stage(hub, spec, shards=args.shards, dry_run=args.dry_run)
+            if args.preflight:
+                from weight_features.data import cached_source
+
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                next(cached_source(spec))
+            else:
+                stage(hub, spec, shards=args.shards, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

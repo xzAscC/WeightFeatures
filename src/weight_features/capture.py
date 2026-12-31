@@ -59,6 +59,13 @@ def head_inputs(h, alpha, ids, positions, bos=None, mask=None):
     return z, source.masked_fill(~valid.any(-1), -1)
 
 
+def verify_write(expected, actual):
+    if not torch.isfinite(actual).all():
+        raise FloatingPointError("nonfinite native output")
+    scale = max(1.0, actual.detach().abs().amax().item())
+    torch.testing.assert_close(expected, actual, atol=1e-4 * scale, rtol=1e-4)
+
+
 @contextmanager
 def capture(
     layer,
@@ -87,12 +94,6 @@ def capture(
 
     def remember(module, args, output):
         native[module] = read(output)
-
-    def verify_write(expected, actual):
-        if not torch.isfinite(actual).all():
-            raise FloatingPointError("nonfinite native output")
-        scale = max(1.0, actual.detach().abs().amax().item())
-        torch.testing.assert_close(expected, actual, atol=1e-4 * scale, rtol=1e-4)
 
     def check_mlp(module, args, output):
         from .models import bias
@@ -205,9 +206,7 @@ def site_inputs(model, selected, panel, batch, *, residuals=None):
             if not torch.isfinite(z).all() or not torch.isfinite(actual).all():
                 raise FloatingPointError("nonfinite write")
             if offset == 0:
-                torch.testing.assert_close(
-                    z @ site.W_down.T + bias(module), actual, atol=1e-4, rtol=1e-4
-                )
+                verify_write(z @ site.W_down.T + bias(module), actual)
             buffers[site.name][offset : offset + len(ids)].copy_(z)
             seen.add(site.name)
 
@@ -231,7 +230,11 @@ def site_inputs(model, selected, panel, batch, *, residuals=None):
                         target.register_forward_pre_hook(partial(remember, s))
                     )
                 handles.append(s.down.register_forward_hook(partial(collect, s)))
-            run_model(model, ids, mask)
+            last = max(selected, key=lambda s: s.index)
+            stop = (
+                last.block if last.index + 1 < model.config.num_hidden_layers else None
+            )
+            run_model(model, ids, mask, stop_after=stop)
             if seen != buffers.keys():
                 raise ValueError("missing write site")
         finally:
@@ -239,3 +242,66 @@ def site_inputs(model, selected, panel, batch, *, residuals=None):
                 handle.remove()
         offset += len(ids)
     return buffers
+
+
+def windows(selected, cfg):
+    size = cfg.get("site_window", 4)
+    for i in range(0, len(selected), size):
+        yield selected[i : i + size]
+
+
+def ranges(panel, cfg):
+    from .data import Panel
+
+    size = cfg.get("capture_rows", 1024)
+    for start in range(0, len(panel.ids), size):
+        yield start, Panel(panel.ids[start : start + size])
+
+
+def projected_sites(
+    model, selected, samples, cfg, save, label, prepare, project, finish
+):
+    """Resume bounded site windows, retaining only projections and sufficient statistics.
+
+    Each range has its own immutable key. A complete site needs neither a forward
+    nor a spectrum, even if another site of the same window still needs work.
+    """
+    from functools import partial
+
+    exists = getattr(save, "exists", lambda name: False)
+    for window in windows(selected, cfg):
+        pending = [s for s in window if not exists(label(s))]
+        plans = {s.name: prepare(s) for s in pending}
+        parts = {s.name: [[] for _ in samples] for s in pending}
+        for i, sample in enumerate(samples):
+            for start, batch in ranges(sample, cfg):
+                keys = {s.name: f"projection-{label(s)}-{i}-{start}" for s in pending}
+                missing = [s for s in pending if not exists(keys[s.name])]
+                raw = (
+                    site_inputs(model, missing, batch, cfg["batch"]) if missing else {}
+                )
+                for s in pending:
+                    key = keys[s.name]
+                    fn = partial(
+                        project, plans[s.name], raw.pop(s.name, None), i, start
+                    )
+                    # Reopen disk-backed projections one site at a time.
+                    if hasattr(save, "exists"):
+                        if s in missing:
+                            save(key, fn)
+                        parts[s.name][i].append(key)
+                    else:
+                        parts[s.name][i].append(save(key, fn))
+                del raw
+        for s in window:
+
+            def compute(s=s, parts=parts, plans=plans):
+                chunks = parts.pop(s.name)
+                if hasattr(save, "exists"):
+                    chunks = [[save(k, None) for k in split] for split in chunks]
+                return finish(plans.pop(s.name), chunks)
+
+            result = save(label(s), compute)
+            if hasattr(save, "discard"):
+                save.discard(f"projection-{label(s)}-")
+            yield s, result

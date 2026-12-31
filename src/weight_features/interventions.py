@@ -574,14 +574,16 @@ def certify(
     evaluation_tier="proxy",
     full_layer_coverage=False,
     step_zero_certified=False,
-    haar_rotation_certified=False,
+    synthetic_haar_certified=False,
+    step_zero_alignment_certified=None,
     data_verified=False,
     control_draws=0,
+    shared_energy_matched=True,
 ):
     """Let a statistical claim stand only if the whole protocol supports it.
 
     The matrix and its statistical claim are always kept. A formal claim needs the
-    benchmarks of the concepts, an edit of every layer, a calibration at step zero or by Haar rotation, data whose manifest proves the exclusion of all training text, and
+    benchmarks of the concepts, an edit of every layer, a calibration at step zero, data whose manifest proves the exclusion of all training text, and
     REQUIRED_CONTROLS draws of either control. exploratory_reasons names what is
     missing.
     """
@@ -591,9 +593,14 @@ def certify(
         "proxy_evaluation": evaluation_tier
         in ("full_benchmark", "likelihood_benchmark"),
         "partial_layer_coverage": bool(full_layer_coverage),
-        "step_zero_not_certified": bool(step_zero_certified or haar_rotation_certified),
+        "step_zero_not_certified": bool(
+            step_zero_certified
+            and step_zero_alignment_certified is True
+            and synthetic_haar_certified
+        ),
         "data_not_verified": bool(data_verified),
         "too_few_controls": control_draws >= REQUIRED_CONTROLS,
+        "unequal_row_energy": shared_energy_matched,
     }
     reasons = [name for name, met in conditions.items() if not met]
     return {
@@ -604,7 +611,11 @@ def certify(
         "statistical_passes": found["passes"],
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": bool(full_layer_coverage),
-        "haar_rotation_certified": haar_rotation_certified,
+        "synthetic_haar_certified": synthetic_haar_certified,
+        "step_zero_alignment_certified": step_zero_alignment_certified,
+        "certification_tier": "real_step0"
+        if step_zero_certified or step_zero_alignment_certified is not None
+        else ("synthetic_haar_no_step0" if synthetic_haar_certified else "unverified"),
         "step_zero_certified": bool(step_zero_certified),
         "data_verified": bool(data_verified),
         "control_draws": control_draws,

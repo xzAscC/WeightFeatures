@@ -25,6 +25,7 @@ class Spectrum:
     # Input gauge [blocks, h, h] of an attention write. v then holds pulled-back
     # vectors, and a random basis has to be pulled back the same way.
     gauge: torch.Tensor | None = None
+    quant_floor: float = 0.0
 
     @property
     def matrix(self):
@@ -275,9 +276,11 @@ def quantization_floor(current, parent, scale=None):
     """
     if current.shape != parent.shape:
         raise ValueError("stored writes differ in shape")
-    energy = sum(
-        spacing(x, stored_dtype(x)).square().sum(0) / 12 for x in (current, parent)
-    )
+    energy = torch.zeros(current.size(1), device=current.device, dtype=torch.double)
+    for x in (current, parent):
+        kind = stored_dtype(x)
+        for block in x.split(512):
+            energy += spacing(block, kind).square().sum(0) / 12
     if scale is not None:
         energy = energy * scale.to(energy).square()
     rows, columns = current.shape

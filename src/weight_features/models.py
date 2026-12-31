@@ -128,6 +128,7 @@ def snapshot(
     if not tokenizer:
         # A corrupt upload of weights leaves the vocabulary of its run intact.
         check_step(repo, step, weights_only=weights_only)
+        check_single_step(repo, revision, step)
     from huggingface_hub import snapshot_download
 
     return Path(
@@ -139,6 +140,12 @@ def snapshot(
             allow_patterns=TOKENIZER_FILES if tokenizer else WEIGHT_FILES,
         )
     )
+
+
+def check_single_step(repo, revision, step):
+    known = single_file(repo, revision)
+    if known and step != known["step"]:
+        raise ValueError("single file revision requires its recorded step")
 
 
 def single_file(repo, revision):
@@ -175,7 +182,7 @@ _HASHED = {}
 def content_hash(path):
     """SHA-256 of a file, computed once per process while the file is unchanged."""
     stat = path.stat()
-    key = str(path), stat.st_size, stat.st_mtime_ns
+    key = str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
     if key not in _HASHED:
         with open(path, "rb") as stream:
             _HASHED[key] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -269,6 +276,10 @@ def parameter_count(root, repo):
 WRITES = {
     "down": r"mlp\.(?:dense_4h_to_h|c_proj|down_proj)",
     "o_proj": r"(?:attention\.dense|attn\.c_proj|self_attn\.o_proj)",
+    "value": r"(?:attention\.query_key_value|self_attn\.v_proj)",
+    "up": r"mlp\.up_proj",
+    "down_norm": "post_feedforward_layernorm",
+    "o_proj_norm": "post_attention_layernorm",
 }
 
 
@@ -383,6 +394,10 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     for name, p in model.named_parameters():
         if not torch.isfinite(p).all():
             raise FloatingPointError(name)
+    if not factory:
+        for layer in layers(model):
+            for module in (layer.down, layer.out):
+                module._wf_checkpoint = spec
     return place(model.eval().float(), device)
 
 
@@ -658,6 +673,7 @@ class Layer:
             raise ValueError("canonicalization requires FP32")
         if self.gate is not None:
             norms = weight(self.up).norm(dim=1)
+            self.down._wf_scale = norms.cpu()
             if (norms == 0).any():
                 raise ValueError("zero up row")
             weight(self.up).div_(norms[:, None])
@@ -675,6 +691,7 @@ class Layer:
                 if min(target, current) <= 0:
                     raise ValueError("degenerate write")
                 scale = (target / current).item()
+                module._wf_scale = getattr(module, "_wf_scale", 1.0) * scale
                 module.weight.mul_(scale)
                 if module.bias is not None:
                     module.bias.mul_(scale)

@@ -75,21 +75,6 @@ def pilot_inputs(args, cfg):
         return {}, None, None, None
     panel = args.data / "panel.jsonl"
     catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
-    rows = [
-        r
-        for r in records(panel)
-        if r["split"] == "calibration" and r["axis"] in ATTRIBUTES
-    ]
-    prompts = {}
-    for name in ATTRIBUTES:
-        candidates = [r for r in rows if r["axis"] == name]
-        ordered = sorted(candidates, key=lambda r: digest([cfg["seed"], r["doc"]]))
-        clean = materialize(ordered, catalog)
-        prompts[name] = list(
-            dict.fromkeys(p for r in clean if (p := opening(r["text"])))
-        )[:200]
-        if len(prompts[name]) != 200:
-            raise ValueError("need 200 distinct calibration openings")
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(
@@ -97,9 +82,45 @@ def pilot_inputs(args, cfg):
         local_files_only=True,
         trust_remote_code=False,
     )
+    from .data import screened, sequences
+    from .pipeline import pilot_specs, weight_identity
+
+    excluded, _, _ = screened(args.data, tok)
+    rows = materialize([r for r in records(panel) if r["axis"] in ATTRIBUTES], catalog)
+    for row in rows:
+        if row["split"] != "calibration":
+            excluded.add(row, *sequences(row, tok))
+            short = opening(row["text"])
+            if short:
+                excluded.add(row, *sequences({"text": short}, tok))
+    prompts = {}
+    for name in ATTRIBUTES:
+        candidates = [
+            r for r in rows if r["axis"] == name and r["split"] == "calibration"
+        ]
+        ordered = sorted(candidates, key=lambda r: digest([cfg["seed"], r["doc"]]))
+        clean = [r for r in ordered if not excluded.matches(r, *sequences(r, tok))]
+        prompts[name] = list(
+            dict.fromkeys(
+                p
+                for r in clean
+                if (p := opening(r["text"]))
+                and not excluded.matches(r, *sequences({"text": p}, tok))
+            )
+        )[:200]
+        if len(prompts[name]) != 200:
+            raise ValueError("need 200 distinct calibration openings")
     inputs = {
         "calibration": digest(prompts),
         "panel": file_hash(panel),
+        "exclusions": {
+            key: file_hash(args.data / f"{key}.jsonl")
+            for key in ("stage-training", "gate", "benchmarks")
+        },
+        "weights": {
+            k: weight_identity(v)
+            for k, v in {"parent": cfg["parent"], **pilot_specs(cfg)}.items()
+        },
         "classifiers": {
             n: [file_hash(f) for f in classifier_files(cfg["classifiers"][n])]
             for n in ATTRIBUTES

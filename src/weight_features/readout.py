@@ -159,8 +159,8 @@ def nested_readout(spec, weight, calibration, fit, axis, predict, draws, seed):
 RIDGES = (1e-3, 1e-2, 1e-1, 1.0)
 
 
-def ridge_weights(x, label, penalties=RIDGES):
-    """Solve all scaled ridge systems in the smaller of feature and sample space."""
+def ridge_system(x):
+    """Factor once for every target and penalty on this exact discovery population."""
     x = x.double()
     x = x - x.mean(0)
     dual = x.size(1) > len(x)
@@ -172,89 +172,118 @@ def ridge_weights(x, label, penalties=RIDGES):
     if tau <= 0:
         return None
     eig, q = torch.linalg.eigh(gram)
-    right = label.to(x) if dual else x.T @ label.to(x)
-    solution = q @ (
-        (q.T @ right)[:, None]
-        / (eig.clamp_min(0)[:, None] + tau * x.new_tensor(penalties))
-    )
-    return x.T @ solution if dual else solution
+
+    def solve(label, penalties):
+        right = label.to(x) if dual else x.T @ label.to(x)
+        solution = q @ (
+            (q.T @ right)[:, None]
+            / (eig.clamp_min(0)[:, None] + tau * x.new_tensor(penalties))
+        )
+        return x.T @ solution if dual else solution
+
+    return solve
+
+
+def ridge_weights(x, label, penalties=RIDGES):
+    solve = ridge_system(x)
+    return solve(label, penalties) if solve else None
+
+
+def ridge_readouts(x1, x2, axes, clusters=None, *, seed=0):
+    """Share folds and eigensystems only when axes really have the same rows."""
+    from .selectivity import kappa
+
+    result = dict.fromkeys(axes)
+    if not x1.size(1):
+        return result
+    groups = {}
+    for name, (a, _) in axes.items():
+        key = None if a.tokens is None else a.keep.numpy().tobytes()
+        groups.setdefault(key, []).append(name)
+    for key, names in groups.items():
+        paired = key is None
+        keep = (
+            torch.ones(len(x1), dtype=torch.bool) if paired else axes[names[0]][0].keep
+        )
+        x = x1[keep].float()
+        ids = (
+            clusters
+            if clusters is not None
+            else torch.arange(len(x1) // (4 if paired else 1))
+        )
+        ids = ids.repeat_interleave(4) if paired else ids[keep]
+        unique, index = ids.unique(return_inverse=True)
+        if len(unique) < 5:
+            continue
+        folds = (
+            torch.randperm(len(unique), generator=torch.Generator().manual_seed(seed))[
+                index
+            ]
+            % 5
+        )
+        scores = {n: [] for n in names}
+        traces = {n: [] for n in names}
+        for fold in range(5):
+            train = folds != fold
+            solve = ridge_system(x[train])
+            if solve is None:
+                break
+            val_x = x[~train].double()
+            for n in names:
+                axis = axes[n][0]
+                label = axis.label[keep]
+                if paired:
+                    y, val = label[train].float() / 4, label[~train].float() / 4
+                else:
+                    tokens = axis.tokens[keep]
+                    y = kappa(label[train], tokens[train], axis.minimum)[0].float()
+                    val = kappa(label[~train], tokens[~train], 2)[0].float()
+                if not y.any() or not val.any():
+                    continue
+                w = solve(y, RIDGES)
+                preds = val_x @ w
+                r = val_x.T @ val.to(preds)
+                if not r.norm():
+                    continue
+                scores[n].append(
+                    torch.nn.functional.cosine_similarity(
+                        preds - preds.mean(0), val.to(preds)[:, None], dim=0
+                    )
+                )
+                traces[n].append(
+                    torch.nn.functional.cosine_similarity(w, r[:, None], dim=0).square()
+                )
+        solve = ridge_system(x)
+        for n in names:
+            if solve is None or len(scores[n]) != 5:
+                continue
+            cv = torch.stack(scores[n]).mean(0)
+            best = int(cv.argmax())
+            a, b = axes[n]
+            y = contrast(a)[keep]
+            if not y.any():
+                continue
+            w = solve(y, [RIDGES[best]])
+            raw = x.double().T @ y.to(w)
+            found = heldout(b, (x2.double() @ torch.cat((raw[:, None], w), 1)).cpu())
+            if found is None:
+                continue
+            rank = x.size(1)
+            t = torch.stack(traces[n])[:, best]
+            result[n] = {
+                "rank": rank,
+                "lambda": RIDGES[best],
+                "cv": cv.tolist(),
+                "raw": found[0].item(),
+                "ridge": found[1].item(),
+                "T_f": t.tolist(),
+                "chance": 1 / rank,
+                "T_f_adj": ((t - 1 / rank) / (1 - 1 / rank)).tolist()
+                if rank > 1
+                else None,
+            }
+    return result
 
 
 def ridge_readout(x1, x2, axis1, axis2, clusters=None, *, seed=0):
-    """Five grouped discovery folds. x1 and x2 are unscaled band coordinates."""
-    from .selectivity import kappa
-
-    if not x1.size(1):
-        return None
-    paired = axis1.tokens is None
-    keep = torch.ones(len(x1), dtype=torch.bool) if paired else axis1.keep
-    x = x1[keep].float()
-    if clusters is None:
-        clusters = torch.arange(len(x1) // (4 if paired else 1))
-    ids = clusters.repeat_interleave(4) if paired else clusters[keep]
-    groups, index = ids.unique(return_inverse=True)
-    if len(groups) < 5:
-        return None
-    folds = (
-        torch.randperm(len(groups), generator=torch.Generator().manual_seed(seed))[
-            index
-        ]
-        % 5
-    )
-    label = axis1.label[keep]
-
-    def target(rows):
-        if paired:
-            return label[rows].float() / 4
-        return kappa(label[rows], axis1.tokens[keep][rows], axis1.minimum)[0].float()
-
-    scores, traces = [], []
-    for fold in range(5):
-        train = folds != fold
-        y = target(train)
-        # Restrict the validation contrast to the fold. A token may be sparse here.
-        val = (
-            label[~train].float() / 4
-            if paired
-            else kappa(label[~train], axis1.tokens[keep][~train], 2)[0].float()
-        )
-        if not y.any() or not val.any():
-            return None
-        w = ridge_weights(x[train], y)
-        if w is None:
-            return None
-        preds = x[~train].double() @ w
-        scores.append(
-            torch.nn.functional.cosine_similarity(
-                preds - preds.mean(0), val.to(preds)[:, None], dim=0
-            )
-        )
-        # Each held-out contrast spans at most one dimension.
-        r = x[~train].double().T @ val.to(preds)
-        if not r.norm():
-            return None
-        traces.append(
-            torch.nn.functional.cosine_similarity(w, r[:, None], dim=0).square()
-        )
-    cv = torch.stack(scores)
-    best = int(cv.mean(0).argmax())
-    y = contrast(axis1)[keep]
-    w = ridge_weights(x, y, [RIDGES[best]])
-    if w is None or not y.any():
-        return None
-    raw = x.double().T @ y.to(w)
-    scores = heldout(axis2, (x2.double() @ torch.cat((raw[:, None], w), 1)).cpu())
-    if scores is None:
-        return None
-    rank = x.size(1)
-    t = torch.stack(traces)[:, best]
-    return {
-        "rank": rank,
-        "lambda": RIDGES[best],
-        "cv": cv.mean(0).tolist(),
-        "raw": scores[0].item(),
-        "ridge": scores[1].item(),
-        "T_f": t.tolist(),
-        "chance": 1 / rank,
-        "T_f_adj": ((t - 1 / rank) / (1 - 1 / rank)).tolist() if rank > 1 else None,
-    }
+    return ridge_readouts(x1, x2, {0: (axis1, axis2)}, clusters, seed=seed)[0]
