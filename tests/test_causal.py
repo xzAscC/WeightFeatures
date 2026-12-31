@@ -485,6 +485,9 @@ def test_classifier_revision_and_bytes_change_the_fingerprint(
     weights = tmp_path / "pytorch_model.bin"
     weights.write_bytes(b"first")
     (tmp_path / "model.safetensors").write_bytes(b"language model")
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"gpt_neox","num_attention_heads":4}'
+    )
     cfg = yaml.safe_load(PILOT.read_text())
     cfg["datasets"] = str(Path("configs/datasets.yaml").resolve())
     config = tmp_path / "pilot.yaml"
@@ -562,6 +565,9 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     weights = tmp_path / "weights"
     weights.write_bytes(b"x")
     (tmp_path / "model.safetensors").write_bytes(b"language model")
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"gpt_neox","num_attention_heads":4}'
+    )
     for name in ("panel", "benchmarks", "stage-training", "gate"):
         (tmp_path / f"{name}.jsonl").write_text("{}\n")
     used, options = [], {}
@@ -771,7 +777,7 @@ def test_shared_endings_are_no_leak_but_boundary_training_text_is(
             ("qa", f"{stem} ?", {"choices": labels, "answerKey": "A"}),
             ("prose", f"{stem} and they said it was a very good day", {}),
         ):
-            text, answers = builder.choice(name, row, text)
+            text, answers = builder.choice(name, row, text, split)
             axis = "fluency" if name == "prose" else name
             yield {"axis": axis, "text": text, "answers": answers}
 
@@ -799,7 +805,8 @@ def test_shared_endings_are_no_leak_but_boundary_training_text_is(
     # The splits do share such endings. Behavioral wrappers differ by split, and a
     # passage only gets a common ending from its wrapper.
     behavioral = {"faithfulness", "sycophancy", "if"}
-    assert {k for k, v in shared.items() if v} >= set(shared) - (
+    # Math and QA now use split-specific answer delimiters.
+    assert {k for k, v in shared.items() if v} >= set(shared) - {"math", "qa"} - (
         behavioral if wrapped else {"faithfulness"}
     )
 

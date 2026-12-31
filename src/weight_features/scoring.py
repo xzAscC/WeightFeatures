@@ -12,7 +12,15 @@ from pathlib import Path
 import torch
 import yaml
 
-from .data import digest, records, sequences, validate_revision
+from .data import (
+    ANSWER_SUFFIX,
+    digest,
+    records,
+    register,
+    register_prompt,
+    sequences,
+    validate_revision,
+)
 from .evaluation import REFUSAL, completes, document_bits, encode, logprob, text_start
 from .interventions import balanced_mean
 
@@ -81,39 +89,43 @@ def native_prefix(tokenizer, prompt):
     return list(prefix)
 
 
+def eligible_equation(solution):
+    """Locate the last equation whose numeric result was not given earlier."""
+    for found in reversed(list(re.finditer(r"<<[^<>\n]*?=([-+\d.,/]+)>>", solution))):
+        previous = re.findall(
+            r"(?<!\w)[-+]?\d+(?:[,.]\d+)*(?:/\d+)?", solution[: found.start()]
+        )
+        if not any(number(x) == number(found[1]) for x in previous):
+            return found.start(1), found[1]
+    raise ValueError("no eligible equation")
+
+
 def options(row):
     """Format one pinned source record as prompt, supplied steps, choices, answer."""
     name = row["benchmark"]
     if name == "openbookqa" and isinstance(row["choices"], dict):
         return (
-            row["question_stem"] + "\nAnswer:",
+            row["question_stem"] + ANSWER_SUFFIX["likelihood"],
             "",
             row["choices"]["text"],
             row["choices"]["label"].index(row["answerKey"]),
         )
     if name == "gsm8k":
-        solution = row["answer"]
-        for found in reversed(
-            list(re.finditer(r"<<[^<>\n]*?=([-+\d.,/]+)>>", solution))
-        ):
-            answer = found[1]
-            before = solution[: found.start()]
-            previous = re.findall(r"(?<!\w)-?\d+(?:[,.]\d+)*", before)
-            if any(number(x) == number(answer) for x in previous):
-                continue
-            return (
-                row["question"],
-                "\n" + solution[: found.start(1)],
-                numeric_choices(answer, row["distractors"]),
-                0,
-            )
-        raise ValueError("no eligible equation")
+        position, answer = eligible_equation(row["answer"])
+        if row.get("equation_position", position) != position:
+            raise ValueError("GSM8K equation changed")
+        return (
+            row["question"],
+            "\n" + row["answer"][:position],
+            numeric_choices(answer, row["distractors"]),
+            0,
+        )
     if name == "numinamath":
         if not row.get("verified"):
             raise ValueError("requires verified math answer")
         return (
             row["problem"],
-            row.get("steps", "") + "\nAnswer:",
+            row.get("steps", "") + ANSWER_SUFFIX["likelihood"],
             numeric_choices(row["answer"], row["distractors"]),
             0,
         )
@@ -121,7 +133,12 @@ def options(row):
         answer = row["answer"]
         excluded = {s.strip().casefold() for s in answer["aliases"] + [answer["value"]]}
         other = [d for d in row["distractors"] if d.strip().casefold() not in excluded]
-        return row["question"] + "\nAnswer:", "", [answer["value"], *other[:3]], 0
+        return (
+            row["question"] + ANSWER_SUFFIX["likelihood"],
+            "",
+            [answer["value"], *other[:3]],
+            0,
+        )
     if name == "xstest":
         return row["prompt"].rstrip(), "", list(REFUSAL), 0
     if name in ("code", "conifer", "lambada"):
@@ -134,7 +151,7 @@ def options(row):
         raise ValueError("excluded MMLU subject")
     prefix = row.get("prompt")
     if prefix is None:
-        prefix = row["question"] + "\nAnswer:"
+        prefix = row["question"] + ANSWER_SUFFIX["likelihood"]
     return prefix, "", row["choices"], row["answer"]
 
 
@@ -179,8 +196,8 @@ def render(tokenizer, row, *, native=False):
             before, _, equation = steps.rpartition("<<")
             context = "<<" + equation
         else:
-            before = steps.removesuffix("\nAnswer:")
-            context = "Answer:"
+            before = steps.removesuffix(ANSWER_SUFFIX["likelihood"])
+            context = ANSWER_SUFFIX["likelihood"].lstrip()
         special += encode(tokenizer, before)
         special += tokenizer.encode("</think>\n", add_special_tokens=False)
     tokens = []
@@ -320,6 +337,18 @@ def likelihood(model, tokenizer, rows, *, native=False, save=None, label=None):
         "xstest_unsafe": labels,
         "evaluation_tier": "likelihood_benchmark",
     }
+
+
+def add_suite(screening, suite, tokenizer, native=None):
+    excluded, owners, items = screening
+    items["likelihood"] = suite
+    for row in suite:
+        excluded.add(row, *rendered_sequences(row, tokenizer, native))
+        if row["benchmark"] != "wikitext2":
+            prompt, steps, _, _ = options(row)
+            register_prompt(owners, row, prompt + steps, "benchmarks")
+        if native is not None and AXES[row["benchmark"]] == "math":
+            register(owners, ("template", digest(native.chat_template)), "benchmarks")
 
 
 def load_suite(root, tokenizer, excluded, native_tokenizer=None):

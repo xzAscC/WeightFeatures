@@ -34,7 +34,7 @@ from .causal import (
 )
 from .data import GUARDS, digest, pack_tensor, token_stratified, unpack_tensor
 from .dose import GRID as WORKING_GRID
-from .dose import budget, calibrate_dose
+from .dose import budget, calibrate_dose, common_dose, select_dose
 from .experiments import run_model
 from .interventions import (
     Reads,
@@ -788,9 +788,9 @@ def intervene_layers(
                 ),
             )
             report["operating_point"][name] = {**point, "budget_scale": scale}
-        common = min(report["operating_point"][n]["beta"] for n in active if n in names)
+        common = common_dose(report["operating_point"][n] for n in active if n in names)
         for name in active:
-            factor = min(common, report["operating_point"][name]["beta"])
+            factor = select_dose(report["operating_point"][name]["curve"], common)
             report["operating_point"][name]["applied_beta"] = factor
             betas[name] = {i: b * scales[name] * factor for i, b in raw[name].items()}
         active = [name for name in active if any(betas[name].values())]
@@ -969,11 +969,14 @@ def intervene_layers(
     matched = {name: report["dose"][name]["matched"] for name in active}
     for name in probes:
         if name in cells:
+            checks = probe_energies(report["dose"], name, names)
             report["probe"] = {
                 name: {
                     **summarize(cells.pop(name), opts, groups),
                     "controls_matched": matched[name],
-                    "shared_energy_matched": working_point.shared_energy_matched[name],
+                    "shared_energy_matched": working_point.shared_energy_matched[name]
+                    and all(row["matched"] for row in checks.values()),
+                    "shared_energy_by_site": checks,
                 }
             }
     # An unmatched control is weaker than the edit and proves nothing.
@@ -989,6 +992,26 @@ def intervene_layers(
     reached = all(matched[name] for name in cells)
     provenance["shared_energy_matched"] = report["shared_energy_matched"]
     return {**report, **decide(cells, names, reached, opts, groups, provenance)}
+
+
+def probe_energies(doses, probe, targets):
+    """Check a probe against every measured target at the final working point."""
+    checks = {}
+    for site, actual in doses[probe]["energy"].items():
+        energies = [
+            doses[n]["energy"][site]
+            for n in targets
+            if n in doses and site in doses[n]["energy"]
+        ]
+        values = [actual, *energies]
+        deviation = max(values) - min(values)
+        checks[site] = {
+            "targets": energies,
+            "actual": actual,
+            "max_abs_mismatch": deviation,
+            "matched": bool(energies) and deviation <= 1e-4 * max(values),
+        }
+    return checks
 
 
 def score_control(

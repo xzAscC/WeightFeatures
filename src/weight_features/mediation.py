@@ -14,8 +14,15 @@ from .data import (
     population_name,
     unpack_tensor,
 )
-from .dose import budget, calibrate_dose, installed, match_controls, measure_edits
-from .interventions import benchmark_items, group_gate, random_write
+from .dose import (
+    budget,
+    calibrate_dose,
+    energy_panel,
+    installed,
+    match_controls,
+    measure_edits,
+)
+from .interventions import benchmark_items, group_gate, random_write, span_basis
 from .joint import pack_component, unpack_component
 from .models import Slot, load_classifier
 from .readout import contrast
@@ -228,6 +235,9 @@ def mediation_intervals(report, base, final, swaps, sign, epsilon):
         "delta": {g: {} for g in GROUPS},
         "mediation": {g: {} for g in GROUPS},
     }
+    report["total_effect_ci95"] = result["T"]
+    report["retained_bootstrap_fraction"] = {}
+    report["ratio_ci_identifiable"] = {}
     for n in base:
         total = final[n] - base[n]
         result["T"][n] = interval(total)
@@ -236,11 +246,18 @@ def mediation_intervals(report, base, final, swaps, sign, epsilon):
             effects["down+o_proj"] - effects["down"] - effects["o_proj"]
         )
         valid = total.abs() > epsilon[n] + 1e-12
+        lo, hi = result["T"][n]
+        fraction = valid.double().mean().item()
+        report["retained_bootstrap_fraction"][n] = fraction
+        identifiable = fraction >= 0.90 and (lo > epsilon[n] or hi < -epsilon[n])
+        report["ratio_ci_identifiable"][n] = (
+            identifiable and report["mediation"]["down"][n] is not None
+        )
         for g, v in effects.items():
             result["delta"][g][n] = interval(v)
             result["mediation"][g][n] = (
                 interval(v[valid] / total[valid])
-                if report["mediation"][g][n] is not None and valid.any()
+                if report["ratio_ci_identifiable"][n]
                 else None
             )
     report["ci95"] = result
@@ -262,6 +279,25 @@ def coupling_intervals(base, edits, controls, scales, triad):
             else None
         )
     return result
+
+
+def proxy_values(model, rows, tokenizer, names, classifiers, save, label):
+    """Keep item order and use the full column's groups when averaging shards."""
+    values = {}
+    for name in names:
+        column = [r for r in rows if r["axis"] == name]
+        if not column:
+            raise ValueError(f"missing benchmark: {name}")
+        chunks = []
+        for start in range(0, len(column), 32):
+
+            def compute(batch=column[start : start + 32], name=name):
+                score = scorer(batch, tokenizer, [name], classifiers)
+                return score(model)[name].tolist()
+
+            chunks.extend(save(f"{label}-items-{name}-{start}", compute))
+        values[name] = torch.tensor(chunks, dtype=torch.double)
+    return values
 
 
 def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
@@ -289,10 +325,19 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
     path = cfg["pathway"]
     groups = (path, *(g for g in GROUPS if g != path))
 
+    calibration = energy_panel(panels["content", "calibration"])
+
+    def proxy(model, label, split, fn):
+        if cfg.get("fixture"):
+            return fn(model)
+        return proxy_values(
+            model, items[split], tokenizer, names, classifiers, save, label
+        )
+
     def evaluate(model, label):
         if suite:
             return likelihood(model, tokenizer, suite, save=save, label=label)
-        values = score(model)
+        values = proxy(model, label, "benchmarks", score)
         groups = {
             k: torch.as_tensor(v).tolist()
             for k, v in getattr(score, "groups", {}).items()
@@ -320,7 +365,10 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
                 parent,
                 child,
                 lambda m, g: save(
-                    f"screen-{g}", lambda: screen_means(screen(m), screen)
+                    f"screen-{g}",
+                    lambda: screen_means(
+                        proxy(m, f"screen-{g}", "gate", screen), screen
+                    ),
                 ),
                 groups=(path,),
                 gain=True,
@@ -352,6 +400,7 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
             },
             "scales": scales,
             "epsilon": epsilon,
+            "energy_calibration_rows": len(calibration.ids),
             "pathway": path,
             "band": cfg["band"],
             "evaluation_tier": "likelihood_benchmark" if suite else "proxy",
@@ -384,6 +433,16 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
             parent, child, panels, tasks, cfg, save, report["precision"]
         )
         edits, controls, edit_draws, ctrl_draws = {}, {}, {}, {}
+        factored = {}
+        exists = getattr(save, "exists", lambda _: False)
+
+        def draw_control(s, c, u, rng, space):
+            if space == "full":
+                return random_write(c, rng)
+            if s.name not in factored:
+                factored[s.name] = span_basis(u)
+            return random_write(c, rng, factored[s.name], factored=True)
+
         for name, parts in writes.items():
             if not parts:
                 report["dose"][name] = {
@@ -421,10 +480,9 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
             }
             if not point["beta"]:
                 continue
-            panel = concept_panel(panels, name, "calibration")
             changes = [(s, c, dose["final_dose"]) for s, c, _ in parts]
             targets = measure_edits(
-                parent, changes, panel, cfg, save, name, transplant=True
+                parent, changes, calibration, cfg, save, name, transplant=True
             )
 
             def score_row(label, changes):
@@ -437,15 +495,27 @@ def pathway_gate(parent, child, panels, tokenizer, items, cfg, device, save):
             for space in ("full", "within"):
                 for i in range(5):
                     key = f"control-{name}-{space}-{i}"
+                    if exists(key) and exists(f"{key}-match"):
+                        row["controls"][key] = {
+                            **save(f"{key}-match", None),
+                            "scores": save(key, None),
+                        }
+                        continue
                     rng = torch.Generator().manual_seed(
                         seed(cfg["seed"], name, space, i)
                     )
                     ctrls = [
-                        (s, random_write(c, rng, u if space == "within" else None))
-                        for s, c, u in parts
+                        (s, draw_control(s, c, u, rng, space)) for s, c, u in parts
                     ]
                     check = match_controls(
-                        parent, ctrls, targets, panel, cfg, save, key, transplant=True
+                        parent,
+                        ctrls,
+                        targets,
+                        calibration,
+                        cfg,
+                        save,
+                        key,
+                        transplant=True,
                     )
                     changes = [
                         (s, c, check["sites"][s.name]["scale"]) for s, c in ctrls

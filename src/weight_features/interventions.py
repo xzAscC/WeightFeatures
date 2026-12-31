@@ -143,7 +143,22 @@ def edit(layer, matrix, alpha, *, transplant=False):
         handle.remove()
 
 
-def random_write(component, rng, span=None):
+def span_basis(span):
+    """Orthonormalize a checked span once for all draws at this site."""
+    if span.size(1) > span.size(0) or not torch.isfinite(span).all():
+        raise ValueError("span is not orthonormal")
+    sd = span.double()
+    eye = torch.eye(sd.size(1), device=sd.device, dtype=torch.double)
+    u, r = torch.linalg.qr(sd)
+    # Small Gram entries alone allow a rank defect in high dimensions.
+    if not (
+        (sd.T @ sd - eye).abs().max() <= 1e-3 and (r.diagonal().abs() >= 0.5).all()
+    ):
+        raise ValueError("span is not orthonormal")
+    return u
+
+
+def random_write(component, rng, span=None, *, factored=False):
     q = component.q
     d, m = q.shape
     if m == 0 or 2 * m > (d if span is None else span.size(1)):
@@ -153,18 +168,7 @@ def random_write(component, rng, span=None):
         raise ValueError("nonfinite component")
     x = torch.randn(d, m, device=q.device, dtype=torch.double, generator=rng)
     if span is not None:
-        # Remove solver error from the projector, but reject any other basis.
-        if span.size(1) > d or not torch.isfinite(span).all():
-            raise ValueError("span is not orthonormal")
-        sd = span.double()
-        eye = torch.eye(sd.size(1), device=sd.device, dtype=torch.double)
-        u, r_u = torch.linalg.qr(sd)
-        # Small Gram entries alone allow a rank defect in high dimensions.
-        if not (
-            (sd.T @ sd - eye).abs().max() <= 1e-3
-            and (r_u.diagonal().abs() >= 0.5).all()
-        ):
-            raise ValueError("span is not orthonormal")
+        u = span if factored else span_basis(span)
         if not torch.allclose(u @ (u.T @ qd), qd, atol=2e-5):
             raise ValueError("component outside span")
         x = u @ (u.T @ x)
@@ -206,7 +210,7 @@ def matches(energy, target):
     return energy > 0 and abs(energy - target) <= MATCH * target * (1 + 1e-9)
 
 
-def dose_grid(energy, maximum=128.0):
+def dose_grid(energy, maximum=128.0, *, stop_at=None):
     """Resolve interior peaks before bisection, including beyond unit scale."""
     grid = [(0.0, 0.0)]
     lo, hi = 0.0, min(1.0, maximum)
@@ -217,6 +221,8 @@ def dose_grid(energy, maximum=128.0):
             if not math.isfinite(value):
                 raise FloatingPointError("nonfinite control energy")
             grid.append((scale, value))
+            if stop_at is not None and value >= stop_at:
+                return grid
         lo, hi = hi, min(2 * hi, maximum)
     return grid
 
@@ -276,22 +282,29 @@ def scale_control(layer, control, target, calibrate, sign):
             "max_abs_mismatch": 0.0,
         }
     y, z = calibrate(layer)
-    delta = sign * write(control, z)
+    return scale_perturbation(layer.mlp_post, y, sign * write(control, z), target)
+
+
+def scale_perturbation(post, y, delta, target):
+    """Match the measured post-norm change at the actual read positions."""
+    requested = target.mean().item()
+    if not math.isfinite(requested) or requested < 0:
+        raise FloatingPointError("invalid target energy")
 
     def energies(a):
-        return write_energy(layer.mlp_post, y, a * delta)
+        return write_energy(post, y, a * delta)
 
     def mean_energy(a):
         return energies(a).mean().item()
 
-    if isinstance(layer.mlp_post, nn.Identity):
+    if isinstance(post, nn.Identity):
         # The energy is quadratic in the scale.
         unit = mean_energy(1.0)
         if not math.isfinite(unit):
             raise FloatingPointError("nonfinite control energy")
         alpha = min(128.0, math.sqrt(requested / unit)) if unit else 0.0
     else:
-        grid = dose_grid(mean_energy)
+        grid = dose_grid(mean_energy, stop_at=requested)
         ceiling = max(v for _, v in grid)
         alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
     actual = energies(alpha)

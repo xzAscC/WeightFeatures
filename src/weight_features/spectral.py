@@ -44,7 +44,7 @@ class Spectrum:
         return replace(self, **moved)
 
 
-def svd(matrix, *, head_dim=None, k=None, nested=False):
+def svd(matrix, *, head_dim=None, k=None, nested=False, quant_floor=0.0):
     d = head_dim or min(matrix.shape)
     k = k or max(2, round(0.1 * d))
     if not 1 <= k <= min(matrix.shape):
@@ -56,7 +56,7 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
     u, s, vh = torch.linalg.svd(matrix.double(), full_matrices=False)
     # The weights are at most FP32, so rounding noise sits at that precision.
     tol = s[0] * max(matrix.shape) * torch.finfo(torch.float32).eps
-    rank = int((s > tol).sum())
+    rank = int((s > max(tol, quant_floor)).sum())
     k = min(k, rank)
     k20 = min(rank, max(k, round(0.2 * d)))
     v20 = vh[:k20].T.float().contiguous() if nested else None
@@ -69,6 +69,7 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
         rank,
         v20,
         s.float() if nested else None,
+        quant_floor=quant_floor,
     ).to(device)
 
 
@@ -267,25 +268,54 @@ def sqnr(current, parent, *, rows=512):
     return signal / noise
 
 
-def quantization_floor(current, parent, scale=None):
-    """Largest singular value expected from the rounding of both releases alone.
+def rounding_energy(matrix, scale=None):
+    """Expected squared Frobenius rounding error in one scaled release."""
+    kind = stored_dtype(matrix)
+    energy = torch.zeros(matrix.size(1), device=matrix.device, dtype=torch.double)
+    for block in matrix.split(512):
+        energy += spacing(block, kind).square().sum(0) / 12
+    if scale is not None:
+        energy *= scale.to(energy).square()
+    return energy.sum().item()
 
-    Independent entries of RMS size e give a spectral norm of about
-    (sqrt(rows) + sqrt(columns)) * e. scale multiplies the columns, as the canonical
-    form of a gated MLP does.
+
+def ov_rounding_energy(output, values, frame=None):
+    """Propagate O and V rounding through each O @ V @ frame.T.
+
+    The frozen reference frame has orthonormal rows. Without a frame the
+    destination is the original residual space. Orthogonal output rotations
+    preserve this energy. Include the product of the two rounding errors.
     """
+    heads, width, _ = values.shape
+    columns = output.reshape(len(output), heads, width)
+    o_var = spacing(columns, stored_dtype(output)).square().sum(0) / 12
+    v_var = spacing(values, stored_dtype(values)).square() / 12
+    transported = values.double()
+    if frame is not None:
+        transported = transported @ frame.mT
+        v_var *= frame.square().sum(1, keepdim=True)
+    return (
+        (
+            o_var * transported.square().sum(-1)
+            + (columns.double().square().sum(0) + o_var) * v_var.sum(-1)
+        )
+        .sum()
+        .item()
+    )
+
+
+def noise_floor(energy, shape):
+    """Spectral threshold from the RMS entry noise of the measured operator."""
+    rows, columns = shape
+    return math.sqrt(energy / (rows * columns)) * (math.sqrt(rows) + math.sqrt(columns))
+
+
+def quantization_floor(current, parent, scale=None):
+    """Largest singular value expected from the rounding of both releases alone."""
     if current.shape != parent.shape:
         raise ValueError("stored writes differ in shape")
-    energy = torch.zeros(current.size(1), device=current.device, dtype=torch.double)
-    for x in (current, parent):
-        kind = stored_dtype(x)
-        for block in x.split(512):
-            energy += spacing(block, kind).square().sum(0) / 12
-    if scale is not None:
-        energy = energy * scale.to(energy).square()
-    rows, columns = current.shape
-    return (energy.sum() / (rows * columns)).sqrt().item() * (
-        math.sqrt(rows) + math.sqrt(columns)
+    return noise_floor(
+        rounding_energy(current, scale) + rounding_energy(parent, scale), current.shape
     )
 
 

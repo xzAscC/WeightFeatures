@@ -31,7 +31,9 @@ from weight_features.trajectories import Write
 TINY = Path("configs/tiny.yaml")
 
 
-def credits(monkeypatch, weights, contrasts, kind="o_proj", extra=False):
+def credits(
+    monkeypatch, weights, contrasts, kind="o_proj", extra=False, matching="identity"
+):
     monkeypatch.setattr(trajectories, "matrix_at", lambda cfg, row, *args: row["write"])
     key = f"1/{kind}"
     rows = {}
@@ -44,7 +46,12 @@ def credits(monkeypatch, weights, contrasts, kind="o_proj", extra=False):
         rows,
         list(rows),
         key,
-        {"seed": 7, "model": "fixture", "rotation_draws": 12},
+        {
+            "seed": 7,
+            "model": "fixture",
+            "rotation_draws": 12,
+            "head_matching": matching,
+        },
         None,
         "cpu",
     )
@@ -69,27 +76,39 @@ def test_independent_value_charts_and_whole_head_permutations(monkeypatch):
         a = rand(4, 3, 3) + torch.eye(3) * 3
         transformed.append(write((o @ a)[p], torch.linalg.solve(a, v)[p]))
         contrasts.append(torch.linalg.solve(a, z)[p].flatten(0, 1).T)
-    before = credits(monkeypatch, weights, native)
-    after = credits(monkeypatch, transformed, contrasts)
+    before = credits(monkeypatch, weights, native, matching="hungarian")
+    after = credits(monkeypatch, transformed, contrasts, matching="hungarian")
     for key, value in before["credits"].items():
         assert value[0] == pytest.approx(after["credits"][key][0], abs=1e-10), key
     torch.testing.assert_close(torch.tensor(before["rot"]), torch.tensor(after["rot"]))
-    extended = credits(monkeypatch, weights, native, extra=True)
+    extended = credits(monkeypatch, weights, native, extra=True, matching="hungarian")
     for k, v in before["credits"].items():
         assert extended["credits"][k][1] == v[0]
     assert [r[1::2] for r in extended["rot"]] == before["rot"]
 
 
-def test_gated_scale_drift_is_not_a_down_weight_change(monkeypatch):
+def test_gated_rescaling_preserves_credits_and_provenance(monkeypatch):
+    torch.manual_seed(7)
     w = torch.randn(8, 12)
     raw = torch.randn(2, 12)
-    row = credits(
-        monkeypatch,
-        [Write(w, torch.ones(12)), Write(w, torch.arange(1.0, 13.0))],
-        [raw, raw],
-        "down",
+    scale = torch.tensor([0.25, 0.5, 1.0, 2.0, 4.0] * 3)[:12]
+    old, equivalent = Write(w, torch.ones(12)), Write(w / scale, scale)
+    row = credits(monkeypatch, [old, equivalent], [raw, raw * scale], "down")
+    assert all(v == [[0.0]] for v in row["credits"].values())
+    other, new = (
+        Write(torch.randn_like(w), torch.ones(12)),
+        Write(torch.randn_like(w), torch.ones(12)),
     )
-    assert row["credits"]["weight"] == [[0.0]]
+
+    def report(end, contrast):
+        return trajectories.frozen_provenance(
+            [old, equivalent, end], old, new, contrast[:, None], ["math"], "1/down"
+        )["bands"]["math/full"]
+
+    assert report(other, raw[0]) == report(
+        Write(other.weight / scale, scale), raw[0] * scale
+    )
+    assert report(other, raw[0])["steps"][0]["denominator"] == 0
     row = credits(monkeypatch, [Write(w), Write(w)], [raw, raw * 0], "down")
     assert row["valid"] == [[True], [False]]
 
@@ -149,6 +168,7 @@ def test_no_zero_filled_concepts_or_positive_placebos():
         "built_data": True,
         "stage_training": {"coverage": "verified"},
         "calibration_gate": {
+            "passed": True,
             "step_zero_certified": True,
             "detection_limit": dict.fromkeys(CONTENT, 0.1),
         },
@@ -168,6 +188,12 @@ def test_no_zero_filled_concepts_or_positive_placebos():
         assert not trajectories.confirmatory(
             models, {**tests, key: {"holds_jointly": True}}, grid, False
         )
+    assert trajectories.statistical_test(models, tests, grid)
+    models[0]["step_zero_alignment_certified"] = None
+    assert trajectories.unmet_conditions(models, False) == [
+        "0/step_zero_alignment_certified"
+    ]
+    assert not trajectories.confirmatory(models, tests, grid, False)
     models[0]["coverage_verified"] = False
     assert not trajectories.confirmatory(models, tests, grid, False)
     assert (
@@ -557,6 +583,8 @@ def test_trajectory_staging_and_single_file_step(monkeypatch):
         for m in table["models"].values()
         for p in m["checkpoints"]
     )
+    pilot = pipeline.configure(Path("configs/pythia-70m-pilot.yaml"))
+    assert {s["revision"] for s in pipeline.pilot_specs(pilot).values()} <= weights
     assert any("Think" in s["repo"] and kw["tokenizer"] for s, kw in staged)
     assert table["models"]["smollm3-3b"]["post_training"]["stage"] == "mid_training"
     staged.clear()
@@ -582,7 +610,7 @@ def test_frozen_parent_metric_and_per_axis_provenance():
         )["bands"]["math/full"]
 
     expected = report(anchor, ["math"], raw[:, 1:])
-    actual = report(Write(anchor.weight, scale * 3), ["code", "math"], raw)
+    actual = report(Write(anchor.weight / 2, scale * 2), ["code", "math"], raw)
     assert expected == actual
     assert actual["steps"][0]["denominator"] == 0
     assert actual["steps"][1]["credit"] == pytest.approx(1.0)
@@ -808,14 +836,49 @@ def test_offline_builder_checks_all_six_tokenizers(tmp_path, monkeypatch):
     for module in (builder, scoring):
         monkeypatch.setattr(module, "xstest", lambda *a: risk)
     models = list(trace.schedule()["models"])
+    from weight_features.data import SPLITS, measured_prefix
+
+    monkeypatch.setattr(
+        builder,
+        "configure",
+        lambda *a: {**pipeline.configure(*a), "axes": list(CONTENT)},
+    )
+    catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
     for name in models:
         folder = tmp_path / name
         folder.mkdir()
-        for k in ("panel", "gate", "stage-training"):
-            (folder / f"{k}.jsonl").write_text("")
-    (tmp_path / models[-1] / "gate.jsonl").write_text(
-        json.dumps({"text": "forbidden\nAnswer: hello"})
-    )
+        panel = []
+        for split in SPLITS:
+            for axis in CONTENT:
+                panel.append(
+                    {
+                        "axis": axis,
+                        "split": split,
+                        "source": catalog[axis][0]["path"],
+                        "doc": str(len(panel)),
+                        "text": chr(0xE000 + len(panel)) * 20,
+                    }
+                )
+        if name == models[-1]:
+            first = panel[0]
+            first["text"] = "forbidden in a different document"
+            for doc in range(1000):
+                first["doc"] = f"math{doc}"
+                if (
+                    len(measured_prefix(first, tok.encode(first["text"]), tok, 7)[0])
+                    == 4
+                ):
+                    break
+            assert doc < 999
+        (folder / "panel.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in panel)
+        )
+        for k, text in (
+            ("gate", "Question\nAnswer:"),
+            ("stage-training", "training text"),
+            ("benchmarks", "Independent\nResponse:"),
+        ):
+            (folder / f"{k}.jsonl").write_text(json.dumps({"text": text}))
     output = tmp_path / "out"
     counts = builder.build(tmp_path, output, 1)
     assert counts == dict.fromkeys(rows, 1)
@@ -823,6 +886,7 @@ def test_offline_builder_checks_all_six_tokenizers(tmp_path, monkeypatch):
     assert [r["question"] for r in suite if r["benchmark"] == "mmlu"] == ["allowed"]
     manifest = json.loads((output / "likelihood-manifest.json").read_text())
     assert set(manifest["inputs"]) == set(models)
+    assert all(row["panels"] for row in manifest["inputs"].values())
     first = (output / "likelihood.jsonl").read_bytes()
     builder.build(tmp_path, output, 1)
     assert (output / "likelihood.jsonl").read_bytes() == first

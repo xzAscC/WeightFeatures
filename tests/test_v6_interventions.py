@@ -149,9 +149,9 @@ def test_pilot_likelihood_uses_common_coupling_rows(monkeypatch):
     report = module.pathway_gate(
         parent,
         child,
-        {},
+        fixture(pipeline.configure(TINY)),
         None,
-        {"gate": [], "benchmarks": [], "likelihood": [1]},
+        {"gate": [{"axis": a} for a in axes], "benchmarks": [], "likelihood": [1]},
         cfg,
         "cpu",
         lambda key, run: run(),

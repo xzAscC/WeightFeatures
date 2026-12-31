@@ -590,7 +590,12 @@ def stage_config(hub, args, extra=()):
         tokenizer = cfg["tokenizer"]
         models = model_specs(args, cfg)
         if args.only in ("models", "all", "track"):
-            models = distinct([*models, *extra])
+            pilot = (
+                pilot_specs(cfg).values()
+                if extra and args.only in ("models", "all")
+                else ()
+            )
+            models = distinct([*models, *extra, *pilot])
         think = [
             row["target"]
             for name, row in cfg.get("stages", {}).items()

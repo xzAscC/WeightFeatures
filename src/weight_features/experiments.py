@@ -37,7 +37,14 @@ from .selectivity import (
 )
 from .shift import norm_split, residual_input
 from .shift import split as split_write
-from .spectral import neuron_basis, overlap, stiefel, svd
+from .spectral import (
+    neuron_basis,
+    noise_floor,
+    ov_rounding_energy,
+    overlap,
+    stiefel,
+    svd,
+)
 from .subspaces import (
     ledger,
     paired_contrast,
@@ -1233,6 +1240,25 @@ def shapley(cross):
     return 0.5 * ((g11 - g01) + (g10 - g00)), 0.5 * ((g11 - g10) + (g01 - g00))
 
 
+def head_rounding(layer, index, head):
+    """Rounding energy of one released native OV, including output rescaling."""
+    from .models import stored_write
+
+    spec = getattr(layer.out, "_wf_checkpoint", None)
+    if spec is None:
+        o, v, _ = layer.factors(head)
+        return ov_rounding_energy(o, v[None])
+    h = layer.head_dim
+    o = stored_write(spec, index, "o_proj")[:, head * h : (head + 1) * h]
+    values = stored_write(spec, index, "value")
+    if hasattr(layer.attn, "query_key_value"):
+        v = values.reshape(layer.heads, 3, h, -1)[head, 2]
+    else:
+        groups = values.reshape(-1, h, values.size(1))
+        v = groups[head // (layer.heads // len(groups))]
+    return ov_rounding_energy(o, v[None]) * getattr(layer.out, "_wf_scale", 1.0) ** 2
+
+
 def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
     """Measure both checkpoints. With a device, only one of them occupies it."""
     old, new = layers(parent)[index], layers(current)[index]
@@ -1245,7 +1271,15 @@ def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
     before, after = write(old), write(new)
     prev = svd(before, head_dim=dim)
     curr = svd(after, head_dim=dim, nested=True)
-    delta = svd(after - before, head_dim=dim)
+    if head is None:
+        from .sites import sites, update_floor
+
+        floor = update_floor(sites(current)[index], sites(parent)[index])
+    else:
+        floor = noise_floor(
+            sum(head_rounding(layer, index, head) for layer in (old, new)), after.shape
+        )
+    delta = svd(after - before, head_dim=dim, quant_floor=floor)
     del before, after
     slot = Slot(device)
     slot.use(parent)
@@ -1299,7 +1333,12 @@ def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
         gains = (row["gain"], row["cross"][0][1])
         row["weight_gain_delta"] = gains[0] - gains[1] if None not in gains else None
         row["learned"] = row["weight_gain_delta"] if row["detection_resolved"] else None
-    return {"axes": b, "overlap": overlap(prev, curr)}
+    return {
+        "axes": b,
+        "overlap": overlap(prev, curr),
+        "quantization_floor": floor,
+        "update_rank": delta.rank,
+    }
 
 
 def replay(model, layer, ids, pos, mask, kind, h=None):

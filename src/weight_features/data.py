@@ -523,6 +523,37 @@ def measured_prefix(row, raw, tokenizer, seed):
     return ids, [ids, after[: max(1, len(after) - len(raw) + pos + 1)]]
 
 
+def panel_measurement(r, raw, tokenizer, seed):
+    """Exactly the positions and exclusion probes used by a panel row."""
+    if token_stratified(r["axis"]):
+        measured = measured_prefix(r, raw[0], tokenizer, seed)
+        if measured is None:
+            return None
+        ids, probes = [measured[0]], measured[1]
+    else:
+        positions = r.get("positions")
+        if (
+            not isinstance(positions, list)
+            or len(positions) != 4
+            or any(type(q) is not int for q in positions)
+            or not all(
+                len(x) <= 256 and 0 <= q < len(x)
+                for x, q in zip(raw, positions, strict=True)
+            )
+        ):
+            raise ValueError("invalid behavioral read positions")
+        ids = [
+            x[: read_position(x, tokenizer, decision=q) + 1]
+            for x, q in zip(raw, positions, strict=True)
+        ]
+        if len(set(map(tuple, ids))) != 4:
+            raise ValueError("behavioral cue after read position")
+        if len({x[-1] for x in ids}) != 1:
+            raise ValueError("behavioral versions need one decision token")
+        probes = ids
+    return ids, probes
+
+
 def owner_key(name, ids):
     """Short prefixes recur across corpora, so each population owns its own.
 
@@ -606,6 +637,29 @@ def register(owners, key, split):
         raise ValueError("split leakage")
 
 
+ANSWER_SUFFIX = {
+    "gate": "\nAnswer:",
+    "benchmarks": "\nResponse:",
+    "likelihood": "\nFinal answer:",
+}
+
+
+def prompt_template(text):
+    """Identify the actual answer delimiter independently of source and split."""
+    for suffix in ANSWER_SUFFIX.values():
+        if text.rstrip().endswith(suffix):
+            return digest(["answer-suffix", suffix])
+    return None
+
+
+def register_prompt(owners, row, text, split):
+    actual = prompt_template(text)
+    if actual:
+        register(owners, ("template", actual), split)
+    if "template" in row:
+        register(owners, ("template", row["template"]), split)
+
+
 def screened(root, tokenizer):
     """Filter both benchmarks against training before they reach either scorer."""
     stage, owners, items = Exclusions(), {}, {}
@@ -630,8 +684,7 @@ def screened(root, tokenizer):
                 gate.add(row, ids, spans)
             elif gate.matches(row, ids, spans):
                 raise ValueError("gate and benchmark split leakage")
-            if "template" in row:
-                register(owners, ("template", row["template"]), split)
+            register_prompt(owners, row, row.get("text", ""), split)
             items[split].append(row)
         if not items[split]:
             raise ValueError(f"empty {split} exclusion corpus")
@@ -698,32 +751,10 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
         raw = variants[: len(texts)]
         if excluded.matches(r, variants, spans):
             continue
-        if token_stratified(name):
-            measured = measured_prefix(r, raw[0], tokenizer, cfg["seed"])
-            if measured is None:
-                continue
-            ids, probes = [measured[0]], measured[1]
-        else:
-            positions = r.get("positions")
-            if (
-                not isinstance(positions, list)
-                or len(positions) != 4
-                or any(type(q) is not int for q in positions)
-                or not all(
-                    len(x) <= 256 and 0 <= q < len(x)
-                    for x, q in zip(raw, positions, strict=True)
-                )
-            ):
-                raise ValueError("invalid behavioral read positions")
-            ids = [
-                x[: read_position(x, tokenizer, decision=q) + 1]
-                for x, q in zip(raw, positions, strict=True)
-            ]
-            if len(set(map(tuple, ids))) != 4:
-                raise ValueError("behavioral cue after read position")
-            if len({x[-1] for x in ids}) != 1:
-                raise ValueError("behavioral versions need one decision token")
-            probes = ids
+        measured = panel_measurement(r, raw, tokenizer, cfg["seed"])
+        if measured is None:
+            continue
+        ids, probes = measured
         if excluded.matches({}, probes):
             continue
         keys += [("prefix", group, digest(x)) for x in raw]

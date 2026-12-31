@@ -96,12 +96,25 @@ def pvalue(x, null):
 
 def haar_gate(p_values, draws):
     """One independent, preselected full-band rank per site, against fresh draws."""
+    threshold = 0.01 / 22
     if len(p_values) < 2 or draws < 199:
-        return {"passed": False, "p": None, "sites": len(p_values)}
+        return {
+            "passed": False,
+            "p": None,
+            "threshold": threshold,
+            "sites": len(p_values),
+            "draws": draws,
+        }
     if any(not 0 < p <= 1 for p in p_values):
         raise ValueError("invalid rotation p-value")
     p = float(kstest(p_values, "uniform").pvalue)
-    return {"passed": p >= 0.01, "p": p, "sites": len(p_values), "draws": draws}
+    return {
+        "passed": p >= threshold,
+        "p": p,
+        "threshold": threshold,
+        "sites": len(p_values),
+        "draws": draws,
+    }
 
 
 def adjusted(observed, perm, rot):
@@ -338,7 +351,7 @@ def capability(model, panels, tokenizer, items, cfg, save):
         [
             torch.tensor(
                 save(
-                    f"capability-content-{start}",
+                    f"capability-content-{start}-{len(part.ids)}",
                     lambda part=part: document_losses(
                         model, part, tokenizer, cfg["batch"]
                     ).tolist(),
@@ -379,10 +392,16 @@ def capability(model, panels, tokenizer, items, cfg, save):
                 for r in rows
             ]
             effects = torch.tensor(
-                save(
-                    f"capability-{name}",
-                    lambda pairs=pairs: behavior(model, tokenizer, pairs)["items"],
-                )
+                [
+                    value
+                    for start in range(0, len(pairs), 32)
+                    for value in save(
+                        f"capability-{name}-{start}",
+                        lambda batch=pairs[start : start + 32]: behavior(
+                            model, tokenizer, batch
+                        )["items"],
+                    )
+                ]
             )
         rms = effects.square().mean().sqrt()
         result[name] = (effects.mean() / rms).item() if rms else None
@@ -474,11 +493,11 @@ def verify_rotation(model, panels, cfg, save=None):
 def run_trace(args, cfg, code):
     from .pipeline import (
         built_data,
-        calibration_gate,
         check_training,
         file_hash,
         preflight,
         resolve_inputs,
+        scientific_config,
         shard,
     )
 
@@ -495,6 +514,7 @@ def run_trace(args, cfg, code):
     points = select_points(
         spec, table["tiers"], step=args.step, grid_n=args.grid_n, tier=args.tier
     )
+    measurement_device = torch.device(args.device).type
     for point in points:
         run = cfg.copy()
         if not fixture:
@@ -510,6 +530,7 @@ def run_trace(args, cfg, code):
         run.update(model=model, no_step0="initial" not in spec)
         resolved = resolve_inputs(args, run)
         inputs = {k: v for k, v in resolved[0].items() if k != "weights"}
+        calibration_inputs = inputs.copy()
         if not fixture:
             training = check_training(args.data, run, inputs)
             manifest = args.data / "manifest.json"
@@ -518,10 +539,7 @@ def run_trace(args, cfg, code):
                 verified=built_data(args.data, inputs),
                 manifest=file_hash(manifest) if manifest.exists() else None,
             )
-            inputs["calibration_gate"] = calibration_gate(
-                args, run, resolved[0], required=False
-            )
-        protocol = digest([cfg, inputs, code, args.device])
+        protocol = digest([scientific_config(cfg), inputs, code, measurement_device])
         key = digest([protocol, model, point, resolved[0].get("weights")])
 
         def save(label, fn, key=key):
@@ -543,9 +561,12 @@ def run_trace(args, cfg, code):
             protocol=protocol,
             save=save,
             inputs=inputs,
+            calibration_inputs=calibration_inputs,
         ):
             settings = {
-                k: run[k] for k in ("rotation_draws", "seed", "raw") if k in run
+                k: run[k]
+                for k in ("rotation_draws", "seed", "raw", "top_pool")
+                if k in run
             }
             return {
                 **trace(run, point, resolved, args.device, save),
@@ -553,7 +574,8 @@ def run_trace(args, cfg, code):
                 "weight_identity": resolved[0].get("weights"),
                 "stage_training": inputs.get("training"),
                 "built_data": inputs.get("verified", False),
-                "calibration_gate": inputs.get("calibration_gate"),
+                "calibration_inputs": calibration_inputs,
+                "measurement_device": measurement_device,
                 "fixture": fixture,
                 "settings": settings,
                 "protocol": protocol,

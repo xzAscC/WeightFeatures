@@ -245,7 +245,7 @@ def site_inputs(model, selected, panel, batch, *, residuals=None):
 
 
 def windows(selected, cfg):
-    size = cfg.get("site_window", 4)
+    size = cfg.get("site_window", 16)
     for i in range(0, len(selected), size):
         yield selected[i : i + size]
 
@@ -256,6 +256,29 @@ def ranges(panel, cfg):
     size = cfg.get("capture_rows", 1024)
     for start in range(0, len(panel.ids), size):
         yield start, Panel(panel.ids[start : start + size])
+
+
+def projection_digest(plan):
+    """Bind projections to the actual spectrum, basis signs, gauge and random frames."""
+    import hashlib
+
+    from .data import digest
+    from .spectral import Spectrum
+
+    def identity(value):
+        if isinstance(value, torch.Tensor):
+            data = value.detach().cpu().contiguous().numpy()
+            return [str(data.dtype), data.shape, hashlib.sha256(data).hexdigest()]
+        if isinstance(value, Spectrum):
+            return identity(vars(value))
+        if isinstance(value, dict):
+            return {k: identity(v) for k, v in value.items()}
+        if isinstance(value, tuple):
+            return [identity(v) for v in value]
+        return value
+
+    # The first element is the live site. Its checkpoint is already in the run key.
+    return digest(identity(plan[1:] if plan is not None else None))
 
 
 def projected_sites(
@@ -272,10 +295,14 @@ def projected_sites(
     for window in windows(selected, cfg):
         pending = [s for s in window if not exists(label(s))]
         plans = {s.name: prepare(s) for s in pending}
+        tags = {name: projection_digest(plan) for name, plan in plans.items()}
         parts = {s.name: [[] for _ in samples] for s in pending}
         for i, sample in enumerate(samples):
             for start, batch in ranges(sample, cfg):
-                keys = {s.name: f"projection-{label(s)}-{i}-{start}" for s in pending}
+                keys = {
+                    s.name: f"projection-{label(s)}-{tags[s.name]}-{i}-{start}-{len(batch.ids)}"
+                    for s in pending
+                }
                 missing = [s for s in pending if not exists(keys[s.name])]
                 raw = (
                     site_inputs(model, missing, batch, cfg["batch"]) if missing else {}

@@ -6,7 +6,7 @@ from functools import partial
 
 import torch
 
-from .capture import ranges, site_inputs, windows
+from .capture import projection_digest, ranges, site_inputs, windows
 from .data import CONTENT, SPLITS, pack_tensor, population_name, unpack_tensor
 from .experiments import reuse_summary, shift_sums
 from .models import Slot, bias
@@ -300,46 +300,53 @@ def shift_layers(parent, current, chosen, panels, cfg, pathway, device, save):
         def spectrum(old):
             return site_spectrum(old, "full", device=device).to("cpu")
 
+        tags = {old.name: projection_digest((old, spectrum(old))) for old, _ in pending}
+        chunks = []
         for i, sample in enumerate(samples):
             for start, part in ranges(sample, cfg):
+                keys = {
+                    s.name: f"shift-{label(s)}-{tags[s.name]}-{i}-{start}-{len(part.ids)}"
+                    for s, _ in pending
+                }
+                needed = [pair for pair in pending if not exists(keys[pair[0].name])]
+                chunks.append((i, start, part, keys, needed, []))
 
-                def key(s, start=start, i=i):
-                    return f"shift-{label(s)}-{i}-{start}"
-
-                needed = [pair for pair in pending if not exists(key(pair[0]))]
-                captured = []
-                if needed:
-                    try:
-                        for model, wanted in zip(
-                            (parent, current), zip(*needed, strict=True), strict=True
-                        ):
-                            h = {} if i else None
-                            z = site_inputs(
-                                slot.use(model), wanted, part, cfg["batch"], residuals=h
-                            )
-                            captured.append((z, h))
-                    finally:
-                        slot.clear()
-                for old, new in pending:
-                    fn = partial(
-                        shift_part,
-                        old,
-                        new,
-                        sample,
-                        captured,
-                        names,
-                        domain,
-                        device,
-                        start,
-                        i,
-                        spectrum,
-                    )
-                    if hasattr(save, "exists"):
-                        if (old, new) in needed:
-                            save(key(old), fn)
-                        parts[old.name][i].append(key(old))
-                    else:
-                        parts[old.name][i].append(save(key(old), fn))
+        # Keep only this window's last-position tensors in host memory. Finish
+        # all ranges of one model before transferring the other to the GPU.
+        try:
+            for side, model in enumerate((parent, current)):
+                for i, _, part, _, needed, captured in chunks:
+                    if needed:
+                        h = {} if i else None
+                        wanted = [pair[side] for pair in needed]
+                        z = site_inputs(
+                            slot.use(model), wanted, part, cfg["batch"], residuals=h
+                        )
+                        captured.append((z, h))
+        finally:
+            slot.clear()
+        for i, start, _, keys, needed, captured in chunks:
+            for old, new in pending:
+                fn = partial(
+                    shift_part,
+                    old,
+                    new,
+                    samples[i],
+                    captured,
+                    names,
+                    domain,
+                    device,
+                    start,
+                    i,
+                    spectrum,
+                )
+                key = keys[old.name]
+                if hasattr(save, "exists"):
+                    if (old, new) in needed:
+                        save(key, fn)
+                    parts[old.name][i].append(key)
+                else:
+                    parts[old.name][i].append(save(key, fn))
         spectrum.cache_clear()
         for old, _ in window:
 

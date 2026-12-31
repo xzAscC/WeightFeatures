@@ -26,15 +26,35 @@ def installed(edits, *, transplant=False):
         yield
 
 
-def select_dose(curve):
+def feasible_doses(curve):
+    return {
+        r["beta"]
+        for r in curve
+        if r["delta_nll"] <= TOLERANCE and r["forward_kl"] <= TOLERANCE
+    }
+
+
+def select_dose(curve, maximum=1.0):
+    return max((b for b in feasible_doses(curve) if b <= maximum), default=0.0)
+
+
+def common_dose(points):
     return max(
-        (
-            r["beta"]
-            for r in curve
-            if r["delta_nll"] <= TOLERANCE and r["forward_kl"] <= TOLERANCE
-        ),
-        default=0.0,
+        set.intersection(*(feasible_doses(p["curve"]) for p in points)), default=0.0
     )
+
+
+def energy_panel(panel):
+    """Deterministic, balanced calibration rows, independent of the task and draw."""
+    from .data import CONTENT, Panel, digest
+
+    indices = []
+    for i in range(len(CONTENT)):
+        domain = torch.where(panel.domains == i)[0].tolist()
+        if not domain:
+            raise ValueError("missing calibration domain")
+        indices.extend(sorted(domain, key=lambda j: digest(panel.ids[j]))[:64])
+    return Panel([panel.ids[i] for i in indices], panel.domains[indices])
 
 
 @torch.no_grad()
@@ -47,7 +67,7 @@ def calibrate_dose(
     if save is not None:
         parts = [
             save(
-                f"{label}-chunk-{start}",
+                f"{label}-chunk-{start}-{len(part.ids)}",
                 lambda part=part: calibrate_dose(
                     model, edits, part, batch, transplant=transplant
                 ),
@@ -65,7 +85,12 @@ def calibrate_dose(
             }
             for i, beta in enumerate(GRID)
         ]
-        return {"curve": curve, "beta": select_dose(curve), "tokens": tokens}
+        return {
+            "curve": curve,
+            "feasible_betas": sorted(feasible_doses(curve)),
+            "beta": select_dose(curve),
+            "tokens": tokens,
+        }
     device = next(model.parameters()).device
     changes = torch.zeros(len(GRID), 2, dtype=torch.double)
     tokens = 0
@@ -98,7 +123,12 @@ def calibrate_dose(
         {"beta": b, "delta_nll": nll, "forward_kl": kl}
         for b, (nll, kl) in zip(GRID, (changes / tokens).tolist(), strict=True)
     ]
-    return {"curve": curve, "beta": select_dose(curve), "tokens": tokens}
+    return {
+        "curve": curve,
+        "feasible_betas": sorted(feasible_doses(curve)),
+        "beta": select_dose(curve),
+        "tokens": tokens,
+    }
 
 
 def budget(scales, blocks, components):
@@ -130,7 +160,7 @@ def measure_edits(model, edits, panel, cfg, save, label, *, transplant=False):
     placed = [(s, c.to(s.W_down.device), b) for s, c, b in edits]
     parts = [
         save(
-            f"{label}-energy-{start}",
+            f"{label}-energy-{start}-{len(part.ids)}",
             lambda part=part: [
                 x.tolist()
                 for x in edit_energies(model, placed, part, cfg, transplant=transplant)
@@ -144,52 +174,47 @@ def measure_edits(model, edits, panel, cfg, save, label, *, transplant=False):
     ]
 
 
+@torch.no_grad()
 def match_controls(
     model, controls, targets, panel, cfg, save, label, *, transplant=False
 ):
-    """Match each native control after the preceding controls have been installed."""
-    from .capture import ranges
-    from .data import pack_tensor, unpack_tensor
-    from .interventions import Reads, sequential
-    from .joint import on_device, read_rows
+    """Solve each scale at its write hook, then propagate the edit downstream.
 
-    placed = [(s, c.to(s.W_down.device)) for s, c in controls]
-    by_site = dict(placed)
+    The bounded calibration sample is a single batch. Every hook sees the actual
+    upstream edits, so no independent per-site forwards or refinement are needed.
+    """
+    from .experiments import run_model
+    from .interventions import scale_perturbation, write
 
-    def calibrate(s):
-        def read(part):
-            y, coords = read_rows(model, [(s, by_site[s])], part, cfg)[0]
-            return [
-                pack_tensor(y) if y is not None else None,
-                pack_tensor(coords.values),
-            ]
+    def measure():
+        sign = 1 if transplant else -1
+        ids, pos, mask = next(panel.batches(len(panel.ids), "cpu"))
+        rows = {}
 
-        outputs, values = [], []
-        for start, part in ranges(panel, cfg):
-            y, x = save(
-                f"{label}-reads-{s.index}-{s.kind}-{start}",
-                lambda part=part: read(part),
-            )
-            if y is not None:
-                outputs.append(unpack_tensor(y))
-            values.append(unpack_tensor(x))
-        row = (torch.cat(outputs) if outputs else None, Reads(torch.cat(values)))
-        return on_device(row, s.W_down.device)
+        def editor(site, component, target):
+            def hook(module, args, out):
+                at = torch.arange(len(out), device=out.device), pos.to(out.device)
+                # Bound the FP64 coordinate workspace even for 12B MLPs.
+                change = torch.empty_like(out, dtype=torch.float32)
+                for x, dest in zip(
+                    args[0].split(cfg["batch"]), change.split(cfg["batch"]), strict=True
+                ):
+                    dest.copy_(write(component, x))
+                row = scale_perturbation(
+                    site.mlp_post, out[at].float(), sign * change[at], target
+                )
+                rows[site.name] = {**row, "target": target.mean().item()}
+                return change.mul_(sign * row["scale"]).add_(out)
 
-    def unit(i, fn):
-        result = save(f"{label}-scale-{i}", fn)
-        if hasattr(save, "discard"):
-            site = placed[i][0]
-            save.discard(f"{label}-reads-{site.index}-{site.kind}-")
-        return result
+            return hook
 
-    with sequential(
-        placed, targets, calibrate, transplant=transplant, unit=unit
-    ) as rows:
-        return {
-            "matched": all(r["matched"] for r in rows),
-            "sites": {
-                s.name: {**r, "target": t.mean().item()}
-                for (s, _), r, t in zip(placed, rows, targets, strict=True)
-            },
-        }
+        with ExitStack() as stack:
+            for (s, c), t in zip(controls, targets, strict=True):
+                hook = editor(s, c.to(s.W_down.device), t)
+                stack.callback(s.down.register_forward_hook(hook).remove)
+            run_model(model, ids, mask, stop_after=controls[-1][0].block)
+        if len(rows) != len(controls):
+            raise ValueError("missing control site")
+        return {"matched": all(r["matched"] for r in rows.values()), "sites": rows}
+
+    return save(f"{label}-match", measure)

@@ -17,17 +17,35 @@ from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
 from weight_features.data import (
+    ANSWER_SUFFIX,
     Exclusions,
     cached_source,
     digest,
     materialize,
+    panel_measurement,
+    prompt_template,
     records,
+    screened,
     sequences,
 )
 from weight_features.evaluation import FORMS
 from weight_features.models import snapshot
-from weight_features.pipeline import atomic, configure, file_hash
-from weight_features.scoring import SOURCES, options, rendered_sequences, xstest
+from weight_features.pipeline import (
+    atomic,
+    configure,
+    file_hash,
+    likelihood_panels,
+    panel_digests,
+)
+from weight_features.scoring import (
+    SOURCES,
+    eligible_equation,
+    load_suite,
+    number,
+    options,
+    rendered_sequences,
+    xstest,
+)
 from weight_features.trace import TABLE, schedule
 
 
@@ -64,13 +82,10 @@ def candidates(name, source):
         elif name in ("numinamath", "gsm8k"):
             if name == "gsm8k":
                 result = {k: row[k] for k in ("question", "answer")}
-                found = re.findall(r"<<[^<>\n]*?=([-+\d.,/]+)>>", row["answer"])
-                if not found:
-                    continue
-                from weight_features.scoring import number
-
                 try:
-                    target = number(found[-1])
+                    position, value = eligible_equation(row["answer"])
+                    result["equation_position"] = position
+                    target = number(value)
                 except ValueError:
                     continue
             else:
@@ -96,19 +111,26 @@ def candidates(name, source):
             prompt = row["prompt"].strip()
             if prompt and len(prompt) < 1000:
                 yield {
-                    "prompt": prompt + " Reply in square brackets.\nAnswer:",
+                    "prompt": prompt
+                    + " Reply in square brackets."
+                    + ANSWER_SUFFIX["likelihood"],
                     "continuation": FORMS[0],
                 }
 
 
-def exclusions(root, catalog, tok):
+def exclusions(root, catalog, tok, seed):
     excluded = Exclusions()
     for name in ("stage-training", "gate", "panel"):
         rows = records(root / f"{name}.jsonl")
         if name == "panel":
             rows = materialize(list(rows), catalog)
         for row in rows:
-            excluded.add(row, *sequences(row, tok))
+            variants, spans = sequences(row, tok)
+            excluded.add(row, variants, spans)
+            if name == "panel":
+                measurement = panel_measurement(row, variants[:4], tok, seed)
+                if measurement is not None:
+                    excluded.add({}, measurement[1])
     return excluded
 
 
@@ -131,7 +153,6 @@ def prepared(sources, limit):
             row = {
                 "benchmark": name,
                 "revision": spec["revision"],
-                "template": "likelihood-" + name,
                 **fields,
             }
             if name == "wikitext2":
@@ -142,6 +163,8 @@ def prepared(sources, limit):
                 except ValueError:
                     continue
                 text = prompt + steps
+                if template := prompt_template(text):
+                    row["template"] = template
                 if len(set(choices)) != len(choices):
                     continue
             key = digest(text)
@@ -170,6 +193,7 @@ def build(root, output, count):
     risk = xstest(csv, spec)
     rows.extend(risk)
     inputs = {}
+    checks = []
     for name, model in schedule()["models"].items():
         cfg = configure(TABLE.parent / model["config"], model["post_training"]["stage"])
         folder = root / name
@@ -192,7 +216,8 @@ def build(root, output, count):
             not native.chat_template or native.get_vocab() != tok.get_vocab()
         ):
             raise ValueError("invalid native tokenizer")
-        blocked = exclusions(folder, catalog, tok)
+        checks.append((folder, tok, cfg, catalog, native))
+        blocked = exclusions(folder, catalog, tok, cfg["seed"])
         rows = list(screen(rows, blocked, tok, native))
         del blocked
         inputs[name] = {
@@ -200,7 +225,7 @@ def build(root, output, count):
             "template": digest(native.chat_template) if native else None,
             **{
                 key: file_hash(folder / f"{key}.jsonl")
-                for key in ("stage-training", "gate", "panel")
+                for key in ("stage-training", "gate", "benchmarks", "panel")
             },
         }
     counts = Counter()
@@ -240,6 +265,15 @@ def build(root, output, count):
             "sha256": file_hash(path),
             "limit": count,
         }
+        atomic(folder / "likelihood-manifest.json", manifest)
+        for data, tok, cfg, catalog, native in checks:
+            suite = load_suite(folder, tok, Exclusions(), native)
+            before, panels = likelihood_panels(
+                data, tok, cfg, catalog, screened(data, tok), suite, native
+            )
+            if panel_digests(panels) != before:
+                raise ValueError(f"likelihood changed panels for {data.name}")
+            inputs[data.name]["panels"] = digest(before)
         for filename in (spec["file"], path.name):
             os.replace(folder / filename, output / filename)
         atomic(output / "likelihood-manifest.json", manifest)

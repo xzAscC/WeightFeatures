@@ -4,9 +4,16 @@ from functools import partial
 
 import torch
 
-from .capture import projected_sites
+from .capture import projected_sites, ranges
 from .data import CONTENT, SPLITS, Panel, digest, pack_tensor, unpack_tensor
-from .dose import budget, calibrate_dose, installed, match_controls, measure_edits
+from .dose import (
+    budget,
+    calibrate_dose,
+    energy_panel,
+    installed,
+    match_controls,
+    measure_edits,
+)
 from .joint import pack_component, unpack_component
 from .models import layers, load_checkpoint
 from .sites import site_spectrum, sites
@@ -266,11 +273,22 @@ def ablate(cfg, panels, tokenizer, device, save):
     )
     comps, report = fit_sites(model, selected, panels, training, cfg, save)
 
-    def evaluate(edits):
-        with installed(edits):
-            return document_losses(model, evaluation, tokenizer, cfg["batch"]).tolist()
+    calibration = energy_panel(training)
 
-    baseline = save("baseline", partial(evaluate, []))
+    def evaluate(label, edits):
+        with installed(edits):
+            return [
+                row
+                for start, part in ranges(evaluation, cfg)
+                for row in save(
+                    f"{label}-losses-{start}-{len(part.ids)}",
+                    lambda part=part: document_losses(
+                        model, part, tokenizer, cfg["batch"]
+                    ).tolist(),
+                )
+            ]
+
+    baseline = save("baseline", partial(evaluate, "baseline", []))
     losses = [baseline]
     results = {}
     for name in CONTENT:
@@ -310,13 +328,13 @@ def ablate(cfg, panels, tokenizer, device, save):
                 continue
         row.update(beta=beta, budget_scale=scale, final_dose=beta * scale)
         edits = [(s, c[0], beta * scale) for s, c in kept]
-        targets = measure_edits(model, edits, training, cfg, save, name)
+        targets = measure_edits(model, edits, calibration, cfg, save, name)
         checks = [
             match_controls(
                 model,
                 [(s, c[i]) for s, c in kept],
                 targets,
-                training,
+                calibration,
                 cfg,
                 save,
                 f"{name}-{i}",
@@ -328,10 +346,10 @@ def ablate(cfg, panels, tokenizer, device, save):
         if not row["matched"]:
             row["status"] = "unresolved by this panel"
             continue
-        values = [save(f"{name}-0", partial(evaluate, edits))]
+        values = [save(f"{name}-0", partial(evaluate, f"{name}-0", edits))]
         for i, check in enumerate(checks, 1):
             edits = [(s, c[i], check["sites"][s.name]["scale"]) for s, c in kept]
-            values.append(save(f"{name}-{i}", partial(evaluate, edits)))
+            values.append(save(f"{name}-{i}", partial(evaluate, f"{name}-{i}", edits)))
         losses.extend(values)
         part = torch.tensor([baseline, *values], dtype=torch.double)
         bpb = torch.stack(
@@ -354,6 +372,7 @@ def ablate(cfg, panels, tokenizer, device, save):
         "rows": results,
         "matched": ready,
         "n_evaluation": len(evaluation.ids),
+        "energy_calibration_rows": len(calibration.ids),
         "log_bpb": matrix,
         "baseline": base_values,
         "draws": DRAWS,

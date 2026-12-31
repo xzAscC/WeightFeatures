@@ -413,6 +413,15 @@ def test_probe_dose_follows_the_edit_and_not_its_controls(monkeypatch):
         assert result["calibration"]["1"]["zero_energy"] == []
         return result["probe"]["code"]["shared_energy_matched"]
 
+    # The mocked dose is feasible but the measured post-scaling energies differ.
+    assert run(1.2) is False and targets == [(1.0, 1.2)]
+    monkeypatch.setattr(
+        joint,
+        "edit_energies",
+        lambda model, edits, panel, *args, **kw: [
+            torch.ones(len(panel.ids)) for _ in edits
+        ],
+    )
     assert run(1.2) is True and targets == [(1.0, 1.2)]
     assert run(0.6) is False and targets == [(0.6, 0.6)]
 

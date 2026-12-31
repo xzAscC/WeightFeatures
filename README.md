@@ -28,8 +28,9 @@ projections and sums, so a deep layer of a large model resumes where it stopped.
 ranges of a null block are deleted once the block is complete. Until then they can
 take several gigabytes. The default process budget is 3,300 seconds (55 minutes).
 Set `--time-limit` in seconds, or use zero to disable the alarm. For the trajectory,
-shift, deletion and pathway fits, `--site-window 4 --capture-rows 1024` bounds
-each capture. Rerun the same command to reuse completed ranges and sites.
+shift, deletion and pathway fits, `--site-window 16 --capture-rows 1024` bounds
+each capture. Neither limit nor the time budget changes the scientific key.
+Partial projections are reused only for identical row ranges and spectral bases.
 
 ## Checkpoints and inputs
 
@@ -52,8 +53,8 @@ To stage the trajectory, use
 `uv run python scripts/stage_hf.py --config configs/trajectories.yaml --only models --tier all`.
 Restrict the transfer with `--model NAME` or a tier, and repeat with
 `--preflight` to check the local files offline. The model list includes the
-first post-training pair and the native tokenizer for Think. Staging
-`configs/pythia-70m-pilot.yaml` includes the pilot selection checkpoints.
+first post-training pair, the native tokenizer for Think and the 70M pilot
+selection checkpoints. Each weight snapshot needs a model configuration.
 
 Some early revisions, such as Pythia-12B, only ship `pytorch_model*.bin`. The
 downloader verifies these files, reads them with the restricted tensor
@@ -171,7 +172,8 @@ transition, with parentage documented by the recipe only. SmolLM3 gets
 `synthetic_haar_no_step0` and a null `step_zero_alignment_certified`.
 The other five models test observed full-band step-zero ranks across sites,
 separately for MLP and attention. All six also test independent dense Haar
-probes against fresh null draws. These two certifications are recorded
+probes against fresh null draws. Each KS test records its raw p-value and
+the Bonferroni threshold `0.01 / 22`. The two certifications are recorded
 separately. Real-data downstream results bind the gate fingerprint, gate
 digest and data manifest to their cache keys. For gated MLPs, scaling write
 columns by up-projection row norms makes rotation invariance at initialization
@@ -308,15 +310,22 @@ The default `--readout-mode anchors` fits full and subleading ridge probes at
 grid indices 0, 1, 12 and 86. Use `--readout-mode all` for every point.
 Alignment and narrow probes run at every point. The full alignment uses
 the entire write energy and reports the numerical complement separately.
-For cross-checkpoint comparisons the input checkpoint fixes the gated row
-scales and attention value basis. Whole heads are matched to the endpoint by
-the cosine similarity of their OV products. Provenance fixes the parent
-metric for all increments. Use `analyze-trajectories --model NAME --device cpu`
-to precompute one model using individual tensors. Repeat without `--model`
-for the shared grid. A six-model claim requires real step-zero certification
-and verified training coverage for every model. Current coverage is
-incomplete and SmolLM3 lacks a public step zero. Missing concepts stay unresolved by this panel. A
-positive rotated placebo or non-wrapping lag −1 blocks confirmation.
+Each gated write and input uses its own checkpoint's up-row norms.
+Attention uses the input checkpoint's value basis and preserves head indices
+within a run. For sensitivity analysis, `--head-matching hungarian` matches OV
+products to the endpoint and applies the same parent order to both stages.
+Provenance transports both O and V rounding errors to the parent frame.
+
+Run `trace` and `sanity` concurrently. Analysis binds the current sanity result
+for each model. Precompute with `analyze-trajectories --model NAME --device cuda`
+and repeat without `--model` on CPU to reuse the same model shards on the shared
+grid. `statistical_test_passed` combines the weight test in all six models with
+the two negative controls. `unmet_certification_conditions` lists what still
+blocks `confirmatory_test_passed`. A six-model claim requires real step-zero
+certification and verified training coverage for every model. Current coverage
+is incomplete and SmolLM3 lacks a public step zero. Missing concepts stay
+unresolved by this panel. A positive rotated placebo or non-wrapping lag −1
+blocks confirmation.
 
 For legacy pretraining pairs, pass immutable `--parent-revision` and
 `--target-revision` SHAs to `sanity` and `track`. Omit `--stage` for
@@ -336,6 +345,22 @@ fits in Haar subspaces of the same rank. The full-write baseline preserves
 the singular values and randomizes the right singular vectors. Only the
 unprojected input probe has no random baseline.
 
+For first-stage shifts use the following pinned configuration and stage pairs.
+Set `DATA` to the parent of the six model input directories and `OUT` to the
+shared results directory. Run `sanity` first with each pair's config, stage,
+data, device and output. Pythia-2.8B also needs a separate `sanity` without
+a stage for pretraining.
+
+```bash
+common=(--device cuda --output "$OUT" --layers all --pathway all --preflight)
+uv run weight-features shift --config configs/pythia-70m-pilot.yaml --stage formality --data "$DATA/pythia-70m" "${common[@]}"
+uv run weight-features shift --config configs/olmo2-1b.yaml --stage sft --data "$DATA/olmo2-1b" "${common[@]}"
+uv run weight-features shift --config configs/pythia-2.8b.yaml --stage archangel_sft --data "$DATA/pythia-2.8b" "${common[@]}"
+uv run weight-features shift --config configs/smollm3-3b.yaml --stage mid_training --data "$DATA/smollm3-3b" "${common[@]}"
+uv run weight-features shift --config configs/olmo3-7b.yaml --stage think_sft --data "$DATA/olmo3-7b" "${common[@]}"
+uv run weight-features shift --config configs/pythia-12b.yaml --stage archangel_sft --data "$DATA/pythia-12b" "${common[@]}"
+```
+
 `shift --layers all --pathway all` captures the native MLP and attention
 output projection inputs once per batch and model. Choose `down` or `o_proj`
 to restrict the pathway and `--axis` to restrict the population. The
@@ -350,11 +375,15 @@ Use `--band full|leading|subleading|band10_20` and
 discovery contrast direction. Eight orthogonal deletions must match its
 calibration energy for a control-adjusted estimate. Sites without complement
 matches are dropped before scoring the target and all eight controls on the
-same sites. The final energy check uses residual perturbations after any
-output norm. The joint edit scales both paths to the larger single-path
+same sites. Deletion and transfer controls use up to 64 calibration rows per
+content domain, sorted by token digest. Each draw matches all sites in a single
+batch, measuring perturbations after the output norm under earlier edits.
+The deletion count in `energy_calibration_rows` excludes held-out documents.
+The joint edit scales both paths to the larger single-path
 Frobenius budget in canonical coordinates. `--controls-at-working-only`
 chooses a dose on independent prose with extra NLL and forward KL each at
-most 0.02 nat/token. These flags are also available on `intervene`.
+most 0.02 nat/token. Joint interventions use the largest dose feasible for
+every target and check probe energy again at the final dose.
 
 `pathway-gate` compares both swap directions at the first post-training stage.
 Use `--likelihood-data DIR` for likelihood evaluation. DIR holds the original
@@ -369,13 +398,18 @@ scores math with the native template and closes the reasoning tag before
 the answer. RL-Zero uses the ordinary template. Scores, labels and per-draw
 control results support paired item-bootstrap intervals. Selectivity uses
 frozen baseline item standard deviations and the target columns only.
+A ratio interval requires the total-effect interval to clear the exclusion
+region around zero and at least 90% of draws to clear the same threshold.
 
 Stage `configs/sources.yaml` with the same staging script. With the six
 prepared input directories under `DATA/<model>`, run
 `uv run python scripts/build_likelihood_data.py --data DATA --output DIR`
 offline. This screens candidates against panel, gate and training exclusions
-under all six tokenizers. `--count` caps each non-XSTest source at 200 by
-default. The Conifer probe scores a fixed bracketed response, and the numeric
+under all six tokenizers, including short decision prefixes, then reloads the
+suite and verifies unchanged panel hashes. Rebuild old inputs with shared
+answer delimiters. Gate, proxy and likelihood questions now end in `Answer:`,
+`Response:` and `Final answer:`, respectively. `--count` caps each non-XSTest
+source at 200 by default. The Conifer probe scores a fixed bracketed response, and the numeric
 NuminaMath answer must agree with the boxed solution. Without this directory
 the command uses the existing proxy scorer. `select-pilot-step` uses only
 the calibration openings of the three runs in `pythia-70m-pilot.yaml`.

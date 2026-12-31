@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
+import yaml
 
 from .data import CONTENT, digest, unpack_tensor
 from .models import snapshot, stored_write
@@ -19,7 +20,14 @@ from .panelstats import (
     shapley_credit,
 )
 from .sites import canonical, canonical_input, sites, value_gauge
-from .spectral import band_range, blockwise, fast_svd, quantization_floor, sqnr
+from .spectral import (
+    band_range,
+    blockwise,
+    fast_svd,
+    noise_floor,
+    ov_rounding_energy,
+    rounding_energy,
+)
 from .trace import TABLE, WRITE_BANDS, adjusted, model_at, schedule, seed
 
 
@@ -76,10 +84,10 @@ class Write:
     post: bool = False
 
     def matrix(self, ref):
-        """Express this write in the input checkpoint's metric, head by head."""
+        """Use own gated scales or transport OV to the input head frame."""
         if ref.values is None:
             w = self.weight.float()
-            return (w if ref.scale is None else w * ref.scale).double()
+            return (w if self.scale is None else w * self.scale).double()
         if self is ref:
             return canonical(self.weight, ref.gauge)
         # O_i (V_i V_j^T) L_j^-T, without materializing dense per-head OV.
@@ -89,11 +97,8 @@ class Write:
 
     def inputs(self, raw, origin=None):
         if self.values is None:
-            return (
-                raw.double()
-                if self.scale is None
-                else raw.double() / self.scale[:, None]
-            )
+            scale = (origin or self).scale
+            return raw.double() if scale is None else raw.double() / scale[:, None]
         if origin is not None and origin is not self:
             # Project the minimum-norm residual representative of the source
             # contrast into the frozen parent value rows.
@@ -177,7 +182,7 @@ def read_write(spec, key, device, *, raw=False):
         return Write(w, scale=scale, post=post)
     heads = config["num_attention_heads"]
     h = w.size(1) // heads
-    value = stored_write(spec, index, "value").to(device=device, dtype=torch.float32)
+    value = stored_write(spec, index, "value").to(device)
     if neox:
         values = value.reshape(heads, 3, h, -1)[:, 2]
     else:
@@ -205,7 +210,7 @@ def matrix_at(cfg, row, key, device):
 
 
 def frozen_provenance(anchors, old, new, directions, names, key):
-    """One parent metric for all increments, the update and the endpoint contrasts."""
+    """Freeze the parent OV frame. Each gated write and input uses its own scale."""
     directions = [
         old.inputs(c.contiguous(), anchors[-1]) for c in directions.split(1, 1)
     ]
@@ -221,21 +226,37 @@ def frozen_provenance(anchors, old, new, directions, names, key):
         multiplier = (parent.norm() / child.norm()).item()
         child = child * multiplier
     delta = child - parent
-    scale = old.scale
     if old.gauge is not None:
-        scale = old.gauge.norm(dim=2).flatten()
-    floor = quantization_floor(new.weight, old.weight, scale) * max(1.0, multiplier)
-    ratio = sqnr(new.weight, old.weight)
+        frame = torch.linalg.solve_triangular(
+            old.gauge, old.values.double(), upper=False
+        )
+
+        def noise(w):
+            return ov_rounding_energy(w.weight, w.values, frame)
+    else:
+
+        def noise(w):
+            return rounding_energy(w.weight, w.scale)
+
+    energy = noise(old) + multiplier**2 * noise(new)
+    floor = noise_floor(energy, delta.shape)
+    signal = delta.square().sum().item()
+    ratio = signal / energy
     _, s, v = fast_svd(delta, quant_floor=floor)
     bases = {}
     for band in WRITE_BANDS:
         lo, hi = band_range(len(s), min(delta.shape), band)
-        q = v[:, lo:hi]
+        q = v[:, lo:hi] if ratio >= 10 else v[:, :0]
         for i, name in enumerate(names):
             r = q @ (q.T @ directions[i])
             bases[f"{name}/{band}"] = r / r.norm() if r.norm() > 1e-12 else r[:, :0]
     return {
         "sqnr": ratio,
+        "signal_energy": signal,
+        "rounding_energy": energy,
+        "status": "unresolved by this panel"
+        if ratio < 10 or not len(s)
+        else "resolved",
         "sqnr_undecided": ratio < 10,
         "quantization_floor": floor,
         "rank": len(s),
@@ -284,8 +305,14 @@ def site_credits(rows, grid, key, cfg, pair, device):
         for cell in cells
     ]
     rotations = None
+    hungarian = cfg.get("head_matching", "identity") == "hungarian"
     if weights[0].values is not None:
-        orders = [head_order(w, weights[-1]) for w in weights]
+        orders = [
+            head_order(w, weights[-1])
+            if hungarian
+            else torch.arange(len(w.values), device=w.weight.device)
+            for w in weights
+        ]
         weights = [ordered(w, p) for w, p in zip(weights, orders, strict=True)]
         raw = [
             x.reshape(2, len(p), -1, len(names))[:, p].flatten(1, 2)
@@ -396,8 +423,9 @@ def site_credits(rows, grid, key, cfg, pair, device):
             ]
         else:
             pair = [read_write(s, key, device, raw=cfg["raw"]) for s in pair]
-        if rotations:
-            pair = [ordered(w, head_order(w, weights[-1])) for w in pair]
+        if rotations and hungarian:
+            order = head_order(pair[0], weights[-1])
+            pair = [ordered(w, order) for w in pair]
         prov = frozen_provenance(
             [weights[grid.index(n)] for n in (1, 12, 86)],
             *pair,
@@ -437,12 +465,14 @@ def verify_stored_parent(cfg):
     return True
 
 
-def analyze_model(rows, grid, model, spec, path, fixture, device, save):
+def analyze_model(
+    rows, grid, model, spec, path, fixture, device, save, head_matching, gate
+):
     from .pipeline import configure, parent_verification
 
     post = spec["post_training"]
     cfg = configure(path, None if fixture else post["stage"])
-    cfg.update(rows[grid[0]]["settings"], model=model)
+    cfg.update(rows[grid[0]]["settings"], model=model, head_matching=head_matching)
     pair = None
     if post["same_run"]:
         if "step0" in cfg:
@@ -515,7 +545,8 @@ def analyze_model(rows, grid, model, spec, path, fixture, device, save):
         else None,
         "synthetic_haar_certified": first.get("synthetic_haar_certified", False),
         "certification_tier": first.get("certification_tier", "missing_initial"),
-        "calibration_gate": first.get("calibration_gate"),
+        "calibration_gate": gate,
+        "head_matching": head_matching,
         "stage_training": first.get("stage_training"),
         "built_data": first.get("built_data", False),
         "step_zero_alignment": {
@@ -578,27 +609,11 @@ def panel_tests(models, families, grid):
     return tests
 
 
-def confirmatory(models, tests, grid, fixture):
+def statistical_test(models, tests, grid):
     weight = tests.get("weight", {})
-
-    def certified(row):
-        gate = row.get("calibration_gate") or {}
-        return bool(
-            row["coverage_verified"]
-            and row["synthetic_haar_certified"]
-            and row["step_zero_alignment_certified"]
-            and row["built_data"]
-            and row["stage_training"]["coverage"] == "verified"
-            and gate.get("step_zero_certified")
-            and gate.get("detection_limit")
-            and all(gate["detection_limit"].get(n) is not None for n in CONTENT)
-        )
-
     return bool(
-        not fixture
-        and len(grid) >= 9
+        len(grid) >= 9
         and len(models) == 6
-        and all(certified(r) for r in models.values())
         and weight.get("holds_jointly")
         and weight.get("holds_in_each_model")
         and weight["intersection_union_p"] <= 0.05
@@ -609,9 +624,58 @@ def confirmatory(models, tests, grid, fixture):
     )
 
 
+def unmet_conditions(models, fixture):
+    missing = ["fixture"] if fixture else []
+    for model, row in models.items():
+        gate = row.get("calibration_gate") or {}
+        conditions = {
+            "coverage_verified": row["coverage_verified"],
+            "synthetic_haar_certified": row["synthetic_haar_certified"],
+            "step_zero_alignment_certified": row["step_zero_alignment_certified"],
+            "built_data": row["built_data"],
+            "verified_training": (row.get("stage_training") or {}).get("coverage")
+            == "verified",
+            "sanity_passed": gate.get("passed"),
+            "step_zero_certified": gate.get("step_zero_certified"),
+            "detection_limit": all(
+                (gate.get("detection_limit") or {}).get(n) is not None for n in CONTENT
+            ),
+            "identity_head_matching": row.get("head_matching", "identity")
+            == "identity",
+        }
+        missing.extend(f"{model}/{k}" for k, passed in conditions.items() if not passed)
+    return missing
+
+
+def confirmatory(models, tests, grid, fixture):
+    return statistical_test(models, tests, grid) and not unmet_conditions(
+        models, fixture
+    )
+
+
+def current_gate(output, config, trace):
+    """Rebind the measured data to the current initial weights and sanity result."""
+    from types import SimpleNamespace
+
+    from .pipeline import calibration_gate, configure
+
+    cfg = configure(config)
+    cfg.update(trace["settings"])
+    if not cfg.get("fixture"):
+        cfg["catalog"] = yaml.safe_load((config.parent / cfg["datasets"]).read_text())
+    run = SimpleNamespace(output=output, device=trace["measurement_device"], head=None)
+    return calibration_gate(run, cfg, trace["calibration_inputs"], required=False)
+
+
 @torch.no_grad()
 def analyze(args, code, fixture):
-    from .pipeline import code_hash, configure, file_hash, shard, weight_identity
+    from .pipeline import (
+        code_hash,
+        configure,
+        scientific_config,
+        shard,
+        weight_identity,
+    )
 
     path = TABLE if fixture else args.config
     table = schedule(path)
@@ -620,9 +684,11 @@ def analyze(args, code, fixture):
     grid, rows = load_traces(args.output, table, fixture, code_hash("trace"))
     keys = {}
     configs = {}
+    gates = {}
     for m, spec in table["models"].items():
         config = args.config if fixture else path.parent / spec["config"]
         configs[m] = config
+        gates[m] = current_gate(args.output, config, rows[m][grid[0]])
         inputs = [digest(rows[m][n]) for n in [0, *grid] if n in rows[m]]
         post = {}
         if spec["post_training"]["same_run"] and not fixture:
@@ -633,7 +699,17 @@ def analyze(args, code, fixture):
                 if k in cfg
             }
         keys[m] = digest(
-            [code, m, spec, grid, file_hash(config), inputs, post, args.device]
+            [
+                code,
+                m,
+                spec,
+                grid,
+                scientific_config(yaml.safe_load(config.read_text())),
+                inputs,
+                post,
+                args.head_matching,
+                gates[m],
+            ]
         )
 
     def model_part(m):
@@ -654,6 +730,8 @@ def analyze(args, code, fixture):
                 fixture,
                 args.device,
                 save,
+                args.head_matching,
+                gates[m],
             ),
         )
 
@@ -681,6 +759,9 @@ def analyze(args, code, fixture):
             "joint_provenance_models": [
                 m for m, r in models.items() if not r["lineage_mismatch_pre_vs_post"]
             ],
+            "head_matching": args.head_matching,
+            "statistical_test_passed": statistical_test(models, tests, grid),
+            "unmet_certification_conditions": unmet_conditions(models, fixture),
             "confirmatory_test_passed": confirmatory(models, tests, grid, fixture),
             "claim": "none",
         }

@@ -566,6 +566,14 @@ def verify_tokenizers(cfg):
         )
 
 
+def checkpoint_config(root):
+    path = root / "config.json"
+    config = json.loads(path.read_text())
+    if not config.get("model_type") or not config.get("num_attention_heads"):
+        raise ValueError(f"missing checkpoint architecture in {path}")
+    return path
+
+
 def preflight(args, cfg):
     if cfg.get("fixture"):
         return
@@ -576,7 +584,7 @@ def preflight(args, cfg):
         raise RuntimeError("GPU unavailable")
     for name, spec in specs.items():
         root = snapshot(**spec)
-        for path in [root / "config.json", *intact_files(root, spec["repo"])]:
+        for path in [checkpoint_config(root), *intact_files(root, spec["repo"])]:
             if not path.is_file():
                 raise FileNotFoundError(path)
         if cuda and name in loaded:
@@ -610,11 +618,7 @@ def weight_identity(spec):
     files = intact_files(root, spec["repo"])
     return {
         "files": {p.name: p.stat().st_size for p in files},
-        "sha256": {
-            p.name: content_hash(p)
-            for p in [*files, root / "config.json"]
-            if p.is_file()
-        },
+        "sha256": {p.name: content_hash(p) for p in [*files, checkpoint_config(root)]},
         "conversion": file_hash(record) if record.is_file() else None,
     }
 
@@ -758,6 +762,25 @@ def trajectory(root, cfg):
     )
 
 
+def panel_digests(panels):
+    return {
+        "/".join(k): {"rows": len(v.ids), "sha256": digest(v.ids)}
+        for k, v in panels.items()
+    }
+
+
+def likelihood_panels(root, tokenizer, cfg, catalog, screening, suite, native):
+    """Keep calibration independent of evaluation, including mutable ownership."""
+    from .scoring import add_suite
+
+    excluded, owners, items = screening
+    before = panel_digests(
+        build(root, tokenizer, cfg, catalog, screening=(excluded, owners.copy(), items))
+    )
+    add_suite(screening, suite, tokenizer, native)
+    return before, build(root, tokenizer, cfg, catalog, screening=screening)
+
+
 def resolve_inputs(args, cfg):
     if args.command == "select-pilot-step":
         from .pilot import pilot_inputs
@@ -823,36 +846,21 @@ def resolve_inputs(args, cfg):
                     raise ValueError("Think tokenizer vocabulary mismatch")
                 screening[2]["native_tokenizer"] = native
                 inputs["native_template"] = digest(native.chat_template)
-            from .data import register
-            from .scoring import rendered_sequences
-
             suite = load_suite(args.likelihood_data, tokenizer, excluded, native)
             inputs["likelihood"] = digest(suite)
             inputs["sources"] = file_hash(SOURCES)
-            screening[2]["likelihood"] = suite
-            for row in suite:
-                screening[0].add(row, *rendered_sequences(row, tokenizer, native))
-                register(
-                    screening[1],
-                    ("template", row.get("template", "likelihood-" + row["benchmark"])),
-                    "benchmarks",
-                )
-                if native is not None and row["benchmark"] in ("gsm8k", "numinamath"):
-                    register(
-                        screening[1],
-                        ("template", inputs["native_template"]),
-                        "benchmarks",
-                    )
-        panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
+            inputs["calibration_panels"], panels = likelihood_panels(
+                args.data, tokenizer, cfg, catalog, screening, suite, native
+            )
+        else:
+            panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
         items = screening[2]
         inputs["weights"] = {
             key: weight_identity(spec)
             for key, spec in accessed_specs(args.command, cfg).items()
         }
-    inputs["panels"] = {
-        "/".join(k): {"rows": len(v.ids), "sha256": digest(v.ids)}
-        for k, v in panels.items()
-    }
+    inputs["panels"] = panel_digests(panels)
+    inputs.setdefault("calibration_panels", inputs["panels"])
     return inputs, panels, tokenizer, items
 
 
@@ -1096,8 +1104,16 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
     raise ValueError(cmd)
 
 
+def scientific_config(cfg):
+    return {
+        k: v
+        for k, v in cfg.items()
+        if k not in ("site_window", "capture_rows", "time_limit")
+    }
+
+
 def fingerprint(args, cfg, inputs, code, kind, mode, *, sanity=False):
-    config, sources = cfg.copy(), inputs
+    config, sources = scientific_config(cfg), inputs
     if sanity:
         # Sanity never scores text, so one gate serves every classifier.
         sources = {
@@ -1105,6 +1121,8 @@ def fingerprint(args, cfg, inputs, code, kind, mode, *, sanity=False):
             for k, v in inputs.items()
             if k not in ("classifiers", "likelihood", "sources", "native_template")
         }
+        if "calibration_panels" in sources:
+            sources["panels"] = sources.pop("calibration_panels")
         if "weights" in inputs:
             # Nor does it read the pair that a later command compares.
             sources["weights"] = {
@@ -1158,7 +1176,7 @@ def fingerprint(args, cfg, inputs, code, kind, mode, *, sanity=False):
 
 
 def calibration_gate(args, cfg, inputs, *, required=True):
-    if not required:
+    if not required and not cfg.get("fixture"):
         inputs = {**inputs, "weights": {"initial": weight_identity(cfg["initial"])}}
     gate_key = fingerprint(args, cfg, inputs, None, "mlp", "ablate", sanity=True)
     path = args.output / gate_key / "sanity.json"
@@ -1201,7 +1219,10 @@ def main(argv=None):
     parser.add_argument(
         "--time-limit", type=int, default=3300, help="seconds, 0 disables the alarm"
     )
-    parser.add_argument("--site-window", type=int, default=4)
+    parser.add_argument(
+        "--head-matching", choices=("identity", "hungarian"), default="identity"
+    )
+    parser.add_argument("--site-window", type=int, default=16)
     parser.add_argument("--capture-rows", type=int, default=1024)
     parser.add_argument("--likelihood-data", type=Path)
     parser.add_argument(
@@ -1271,6 +1292,8 @@ def main(argv=None):
         if args.model not in models:
             parser.error("select --model when passing trajectories.yaml to trace")
         args.config = args.config.parent / models[args.model]["config"]
+    if args.head_matching != "identity" and args.command != "analyze-trajectories":
+        parser.error("--head-matching is for analyze-trajectories")
     if args.likelihood_data and args.command != "pathway-gate":
         parser.error("--likelihood-data is for pathway-gate")
     if args.command in ("ablate-bands", "pathway-gate"):

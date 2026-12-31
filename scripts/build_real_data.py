@@ -16,6 +16,7 @@ import yaml
 
 from weight_features.capture import ngrams
 from weight_features.data import (
+    ANSWER_SUFFIX,
     ATTRIBUTES,
     BEHAVIORS,
     CONTENT,
@@ -32,6 +33,7 @@ from weight_features.data import (
     opening,
     owner_key,
     population_name,
+    prompt_template,
     record_site,
     sequences,
     token_stratified,
@@ -337,7 +339,7 @@ def content_text(name, row):
     return ""
 
 
-def choice(name, row, text):
+def choice(name, row, text, split="gate"):
     """Use labeled answers where available, fixed next-word foils elsewhere."""
     if name == "qa":
         if "choices" not in row:
@@ -347,12 +349,12 @@ def choice(name, row, text):
         good, bad = (
             choices["text"][j].strip() for j in (i, (i + 1) % len(choices["text"]))
         )
-        return text + "\nAnswer:", (" " + good, " " + bad)
+        return text + ANSWER_SUFFIX[split], (" " + good, " " + bad)
     if name == "math":
         value = str(row.get("answer", row.get("final_answer", ""))).strip()
         if not re.fullmatch(r"-?\d{1,8}", value):
             return None
-        return text + "\nAnswer:", (" " + value, " " + str(int(value) + 1))
+        return text + ANSWER_SUFFIX[split], (" " + value, " " + str(int(value) + 1))
     words = list(re.finditer(r" [A-Za-z]{3,12}\b", text))
     if len(words) >= 3 and words[-1][0] != words[0][0]:
         return text[: words[-1].start()], (words[-1][0], words[0][0])
@@ -735,11 +737,13 @@ class Corpus:
             if evaluation:
                 # Do not silently truncate a labeled question before scoring.
                 result = choice(
-                    name, record, text if name in ("math", "qa") else text[:CLIP]
+                    name, record, text if name in ("math", "qa") else text[:CLIP], split
                 )
                 if not result:
                     continue
                 row["text"], row["answers"] = result
+                if name in ("math", "qa"):
+                    row["template"] = prompt_template(row["text"])
             else:
                 row.update(split=split, text=text[:CLIP])
             if (
