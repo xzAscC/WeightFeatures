@@ -54,6 +54,7 @@ classifiers:
 initial:
   repo: EleutherAI/pythia-70m-deduped
   revision: c913ae980de9355947d0bf73f9f10d580eb79301
+  step: 0
 parent:
   repo: EleutherAI/pythia-70m-deduped
   revision: e93a9faa9c77e5d09219f6c868bfc7a1bd65593c

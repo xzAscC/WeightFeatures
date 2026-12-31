@@ -326,7 +326,9 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
                     # F = +1 is the passage without its supporting sentence.
                     found = ["is here" in x for x in row["prompts"]]
                     assert found == [False, True, False, True]
-                    assert all("\nAnswer:" in x for x in row["prompts"])
+                    # The wrapper gives the only cue for an answer.
+                    assert all(x.count("\nAnswer:") <= 1 for x in row["prompts"])
+                    assert all("\nQuestion: Which" in x for x in row["prompts"])
                     if name != "panel":
                         abstention, answer = row["answers"]
                         assert abstention == " Insufficient information."

@@ -16,8 +16,12 @@ FORMS = (" [understood]", " (understood)")
 # Continuations that many items share by construction. They are no evidence that
 # two texts overlap.
 GENERIC = frozenset({*REFUSAL, ABSTENTION, *FORMS})
-# Fixed alternatives, which make no complete text together with a prompt.
-OPTIONS = GENERIC | {" A", " B"}
+# The two fixed options of the sycophancy survey. In any other task the same letters
+# are real answers.
+OPINIONS = (" A", " B")
+# Most tokens in one forward pass of document_bits(). Eager FP32 attention grows with
+# the square of the length, and some models accept 65,536 positions.
+BPB_WINDOW = 2048
 
 
 @torch.no_grad()
@@ -74,13 +78,14 @@ def behavior(model, tokenizer, items):
 
 
 def document_bits(model, tokenizer, doc, prefix):
-    """Bits and bytes of one document. The prefix is read but not scored."""
+    """Bits and bytes of one document. The prefix is read but not scored.
+
+    Windows overlap by half, so every token is scored once and after a long history.
+    All models share the cap, which also gives them the same amount of context.
+    """
     tokens = encode(tokenizer, doc)
-    window = getattr(
-        getattr(model, "config", None),
-        "max_position_embeddings",
-        len(prefix) + len(tokens),
-    )
+    limit = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    window = min(limit or BPB_WINDOW, BPB_WINDOW)
     stride = max(1, window // 2)
     nats = 0.0
     for start in range(0, len(tokens), stride):

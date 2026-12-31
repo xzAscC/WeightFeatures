@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -203,14 +204,20 @@ def merge_training(claims):
 
 
 def initial_step(cfg):
-    """The training step of the initial checkpoint, from either field."""
+    """The training step of the initial checkpoint, from either field.
+
+    None means that nobody stated it. Such a run can be calibrated, but it cannot
+    certify step zero. The checkpoints of a fixture start from their own weights.
+    """
     stated = [cfg.get("initial_step"), cfg.get("initial", {}).get("step")]
     stated = [step for step in stated if step is not None]
     if any(type(step) is not int or step < 0 for step in stated):
         raise ValueError("the initial step must be a nonnegative integer")
     if len(set(stated)) > 1:
         raise ValueError(f"initial_step and initial.step contradict: {stated}")
-    return stated[0] if stated else 0
+    if not stated:
+        return 0 if cfg.get("fixture") else None
+    return stated[0]
 
 
 def pinned_steps(cfg):
@@ -233,6 +240,32 @@ def pinned_steps(cfg):
     if "initial_step" in cfg and {"repo", "revision"} <= set(cfg.get("initial", {})):
         record(cfg["initial"], cfg["initial_step"])
     return found
+
+
+def with_steps(node, steps):
+    """Copy a configuration and state every step known from another section."""
+    if not isinstance(node, dict):
+        return node
+    found = {
+        # A classifier has no step, even in a repository with checkpoints.
+        key: value if key == "classifiers" else with_steps(value, steps)
+        for key, value in node.items()
+    }
+    if {"repo", "revision"} <= set(node) and node.get("step") is None:
+        step = steps.get((node["repo"], node["revision"]))
+        if step is not None:
+            found["step"] = step
+    return found
+
+
+def built_data(root, inputs):
+    """Whether one builder run wrote every input file, as its manifest records."""
+    path = root / "manifest.json"
+    files = json.loads(path.read_text()).get("files", {}) if path.is_file() else {}
+    names = ("panel", "gate", "benchmarks", "stage-training")
+    return all(
+        name in inputs and files.get(f"{name}.jsonl") == inputs[name] for name in names
+    )
 
 
 def check_training(root, cfg, inputs):
@@ -326,6 +359,7 @@ def configure(
     if shared and (pair or stage is not None):
         raise ValueError("a shared transplant fixes its own stages and revisions")
     steps = pinned_steps(cfg)
+    cfg = with_steps(cfg, steps)
     if "parent" in cfg:
         cfg.setdefault("tokenizer", cfg["parent"].copy())
     staged = shared or stage is not None or ("default_stage" in cfg and not pair)
@@ -362,7 +396,7 @@ def configure(
             spec["step"] = step
         cfg[key] = spec
     # Two overrides can name one new revision, which has only one step.
-    pinned_steps(cfg)
+    cfg = with_steps(cfg, {**steps, **pinned_steps(cfg)})
     validate_fixture(cfg)
     validate_classifiers(cfg)
     step = initial_step(cfg)
@@ -648,8 +682,11 @@ def resolve_inputs(args, cfg):
 
 
 @torch.no_grad()
-def execute(args, cfg, out, key, resolved, *, certified=False):
-    """certified tells whether calibration passed at the real step zero."""
+def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
+    """certified tells whether calibration passed at the real step zero.
+
+    verified tells whether the manifest proves the exclusion of all training text.
+    """
     inputs, panels, tokenizer, items = resolved
     cmd = args.command
     if cmd == "associate":
@@ -660,6 +697,12 @@ def execute(args, cfg, out, key, resolved, *, certified=False):
 
     def save(name, fn):
         return shard(out / "parts" / cmd / (name + ".json"), name, key, fn)
+
+    def remove(prefix):
+        for path in (out / "parts" / cmd).glob(glob.escape(prefix) + "*.json"):
+            path.unlink()
+
+    save.discard = remove
 
     if cmd == "sanity":
         initial = (
@@ -790,14 +833,18 @@ def execute(args, cfg, out, key, resolved, *, certified=False):
                 items["benchmarks"], tokenizer, [*names, *guards], classifiers
             )
             tier = evaluation_tier(
-                items["benchmarks"], cfg["triad"], classifiers, guards
+                items["benchmarks"], items["gate"], cfg["triad"], classifiers, guards
             )
             gate_score = scorer(items["gate"], tokenizer, names, classifiers)
             row_gates = {
                 name: scorer(items["gate"], tokenizer, [name], classifiers)
                 for name in dict.fromkeys(names)
             }
-        provenance = {"evaluation_tier": tier, "step_zero_certified": certified}
+        provenance = {
+            "evaluation_tier": tier,
+            "step_zero_certified": certified,
+            "data_verified": verified,
+        }
         if joint:
             chosen = cfg.get("layers", [cfg.get("layer")])
             if chosen == "all":
@@ -958,11 +1005,14 @@ def main(argv=None):
         code["uv.lock"] = file_hash(Path(__file__).resolve().parents[2] / "uv.lock")
         resolved = resolve_inputs(args, cfg)
         inputs = resolved[0]
-        training = None
+        training, verified = None, False
         if args.command not in ("sanity", "associate") and not cfg.get("fixture"):
             # The checked label is part of the fingerprint of every result.
             training = check_training(args.data, cfg, inputs)
             cfg["stage_training_coverage"] = training["coverage"]
+            verified = training["coverage"] == "verified" and built_data(
+                args.data, inputs
+            )
 
         def fingerprint(kind, mode, *, sanity=False):
             config, sources = cfg.copy(), inputs
@@ -1015,7 +1065,15 @@ def main(argv=None):
 
         def compute():
             certified = gate is not None and gate["step_zero_certified"]
-            result = execute(args, cfg, folder, key, resolved, certified=certified)
+            result = execute(
+                args,
+                cfg,
+                folder,
+                key,
+                resolved,
+                certified=certified,
+                verified=verified,
+            )
             if training is not None:
                 result["stage_training"] = training
             if gate is not None:

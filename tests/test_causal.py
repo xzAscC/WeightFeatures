@@ -796,10 +796,11 @@ def test_shared_endings_are_no_leak_but_boundary_training_text_is(
         )
         for axis in ("faithfulness", "sycophancy", "if", "math", "qa", "fluency")
     }
-    # The splits do share such endings. Behavioral wrappers differ by split.
+    # The splits do share such endings. Behavioral wrappers differ by split, and a
+    # passage only gets a common ending from its wrapper.
     behavioral = {"faithfulness", "sycophancy", "if"}
     assert {k for k, v in shared.items() if v} >= set(shared) - (
-        behavioral if wrapped else set()
+        behavioral if wrapped else {"faithfulness"}
     )
 
     text = f"We drove for hours to get there. {leak}"
@@ -1049,9 +1050,9 @@ def test_parent_null_is_fitted_on_the_current_model(monkeypatch):
     calls = []
     draw_blocks = causal.draw_blocks
 
-    def spy(model, layer, given, *rest):
+    def spy(model, layer, given, *rest, **options):
         calls.append((model, len(given)))
-        return draw_blocks(model, layer, given, *rest)
+        return draw_blocks(model, layer, given, *rest, **options)
 
     monkeypatch.setattr(causal, "draw_blocks", spy)
     with monkeypatch.context() as patch:

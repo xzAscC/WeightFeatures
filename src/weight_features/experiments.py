@@ -50,7 +50,7 @@ STRENGTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
 # FP32 entries of the projections, and of the bases, that are alive at once.
 PROJECTION_ENTRIES = 176 << 20
 BASIS_ENTRIES = 256 << 20
-# Rows of an observed pass that are stored as one unit. A whole pass over a deep
+# Rows of a forward pass that are stored as one unit. A whole pass over a deep
 # layer of a 12B model can take longer than the process limit.
 OBSERVED_ROWS = 2048
 # Host memory for the hidden states that shift() carries from one model to another.
@@ -129,6 +129,18 @@ def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
     ], moments
 
 
+def range_rows(cfg):
+    """Rows per stored range, which always ends between two batches."""
+    return max(1, OBSERVED_ROWS // cfg["batch"]) * cfg["batch"]
+
+
+def discard(save, prefix):
+    """Delete stored units that a finished one replaces, if save() keeps any."""
+    remove = getattr(save, "discard", None)
+    if remove is not None:
+        remove(prefix)
+
+
 def basis_tag(basis):
     """Name a basis by its values. A repeated SVD may return other signs."""
     data = basis.detach().cpu().contiguous().numpy().tobytes()
@@ -157,7 +169,7 @@ def observe(
     sizes = [m.size(1) for m in matrices]
     basis = torch.cat(matrices, 1)
     tag = basis_tag(basis)
-    step = max(1, OBSERVED_ROWS // cfg["batch"]) * cfg["batch"]
+    step = range_rows(cfg)
     halves = []
     for half, (split, panel) in enumerate(zip(splits, samples, strict=False)):
         streamed = moments if half == 0 else None
@@ -194,11 +206,16 @@ def observe(
     ]
 
 
-def draw_blocks(model, layer, samples, matrices, cfg, head):
+def draw_blocks(
+    model, layer, samples, matrices, cfg, head, *, save=None, label="", splits=SPLITS
+):
     """Keep at most 704 MiB per half or one indivisible rotation at a time.
 
     matrices may be a generator. Each block of bases is then drawn only when its
-    forward pass is due, in the order of the generator.
+    forward pass is due, in the order of the generator. With save, a pass over more
+    than one range of rows is stored in ranges, so that it can be resumed. The
+    projections are large. The caller removes them with discard_draws() once the
+    scores of the whole block are stored.
     """
     matrices = iter(matrices)
     first = next(matrices, None)
@@ -212,13 +229,27 @@ def draw_blocks(model, layer, samples, matrices, cfg, head):
             BASIS_ENTRIES // first.numel(),
         ),
     )
+    ranged = save is not None and rows > range_rows(cfg)
+    count = 0
     while first is not None:
         block = [first, *islice(matrices, chunk - 1)]
         first = None
-        draws = coordinates(model, layer, samples, block, cfg, head)[0]
+        if ranged:
+            name = f"{label}-draws{count}"
+            draws = observe(
+                model, layer, samples, block, cfg, head, save, name, splits=splits
+            )
+        else:
+            draws = coordinates(model, layer, samples, block, cfg, head)[0]
         del block
+        count += 1
         yield from draws
         first = next(matrices, None)
+
+
+def discard_draws(save, label):
+    """Remove what draw_blocks() stored for a block that is complete."""
+    discard(save, f"observed-{label}-draws")
 
 
 def spectrum(layer, head, *, nested=False):
@@ -465,8 +496,10 @@ def measure(
         seed = int(digest([cfg["seed"], index, head, population])[:15], 16)
         total = cfg["ref"] + cfg["eval"]
         for start in range(0, total, cfg["pool_block"]):
+            key = f"{label}-{index}-{population}-{start}"
 
             def block(
+                key=key,
                 start=start,
                 seed=seed,
                 total=total,
@@ -481,7 +514,9 @@ def measure(
                     stiefel(len(spec.v), width, rng)
                     for _ in range(min(cfg["pool_block"], total - start))
                 )
-                draws = draw_blocks(model, layer, samples, matrices, cfg, head)
+                draws = draw_blocks(
+                    model, layer, samples, matrices, cfg, head, save=unit, label=key
+                )
                 packed = []
                 for i, draw in enumerate(draws, start):
                     scores = {
@@ -510,8 +545,9 @@ def measure(
                     packed.append((scores, rot, stats))
                 return packed
 
-            key = f"{label}-{index}-{population}-{start}"
-            for scores, rot, stats in unit(key, block):
+            stored_block = unit(key, block)
+            discard_draws(unit, key)
+            for scores, rot, stats in stored_block:
                 for name in names:
                     pools[name].append(unpack(scores[name]))
                     if not sanity:

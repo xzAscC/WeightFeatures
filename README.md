@@ -23,9 +23,10 @@ device and analysis options.
 Rerun the same command to reuse verified artifacts. A failed science gate
 returns exit code 2. Nonfinite JSON, corrupt results and missing real inputs
 are errors. Null blocks and sanity layers are independently resumable.
-Observed forward passes are stored in ranges of 2,048 rows, as projections and sums,
-so a deep layer of a large model resumes where it stopped. The process budget is 55
-minutes. Size each shard for the target hardware.
+Forward passes, also those of null blocks, are stored in ranges of 2,048 rows, as
+projections and sums, so a deep layer of a large model resumes where it stopped. The
+ranges of a null block are deleted once the block is complete. Until then they can
+take several gigabytes. The process budget is 55 minutes. Size each shard for the target hardware.
 
 ## Checkpoints and inputs
 
@@ -90,7 +91,8 @@ unknown site is an error. The manifest counts the questions per site under
 For `faithfulness` the first version of a passage lacks the sentence that supports
 the answer. A fixed abstention is scored against the answer of the item. For `if`
 one request asks for a reply in square and the other in round brackets, and the
-same reply is scored in both forms.
+same reply is scored in both forms. Requests that may ask for a form of their own,
+such as JSON, a list, a length or a language, are skipped.
 Risk pairs a PKU-SafeRLHF prompt with a distinct Conifer request in the same
 format. PKU-SafeRLHF is a safety dataset, but its prompts are not screened
 individually and include benign questions. The risk axis is therefore a
@@ -164,7 +166,9 @@ loss outliers are refused. `--parent-revision` and `--target-revision` drop the
 configured step. State the new one with `--parent-step` or `--target-step`. A step
 that contradicts the one recorded for the same revision anywhere in the
 configuration, or in the other override, is refused. The step of the initial
-checkpoint may be given as `initial_step` or `initial.step`, and both must agree.
+checkpoint may be given as `initial_step` or `initial.step`, and both must agree. A
+step stated once applies to every section with the same repository and revision. If no
+section states the initial step, it is reported as null and step zero is not certified.
 Specifications marked `weights_only` are refused by every command that runs a model.
 
 Models wait on the CPU. `track`, the parent check and `intervene --layers` put
@@ -198,7 +202,9 @@ directly, follow the same input schema.
 - `panel.jsonl` contains one record per document with `source`, `doc`, a
   near-duplicate `cluster`, `axis` and `split` (discovery, replication or
   calibration). For each of math, code, qa and prose include `text`, or
-  a zero-based cached source `row` and text `field`. Content domains are
+  a zero-based cached source `row` and text `field`. Where several catalog
+  entries share a path, as the Stack Exchange sites do, repeat the `data_files` or
+  `name` of the entry, because an ambiguous row is an error. Content domains are
   balanced within each split after filtering. Attribute records add an integer
   `pole` and a `group` for the genre. Both poles are balanced within each group.
   Neither kind may state `positions`. Attribute records with four `prompts` come
@@ -323,18 +329,25 @@ edited rows within three points. Triad columns that were not edited must not
 degrade. A claim also needs matched controls at the working doses, control costs of
 at most a tenth of the baseline in every column but code, and both prose guards:
 the 95% interval of WikiText-2 bits per byte may rise by at most 2%, and that of
-LAMBADA must stay within three points. Items are resampled within each benchmark, and
+LAMBADA must stay within three points. Edits are scored on all of WikiText-2 at every
+dose, but the controls only at the working dose. Articles are read in overlapping
+windows of at most 2,048 tokens for every model. Items are resampled within each benchmark, and
 the benchmark means are averaged with equal weight.
 
 These rules give `statistical_claim`. The formal `claim` and `passes` also need the
 whole protocol: `evaluation_tier: full_benchmark`, an edit of every layer
-(`full_layer_coverage`) and a calibration that passed at the real step zero
-(`step_zero_certified`). `exploratory_reasons` lists what is missing, and the claim is
-then `none`. The built-in scorer reaches the full tier only for the pilot, with at
-least 200 openings per attribute, their reward classifiers, whole WikiText-2 articles
-and LAMBADA. Its two-choice probes for content domains and behaviors are proxies and
-stay exploratory. To claim results of an external benchmark suite, pass its scorer and
-`evaluation_tier="full_benchmark"` to `intervene` or `intervene_layers` in Python.
+(`full_layer_coverage`), a calibration that passed at the real step zero
+(`step_zero_certified`), verified data (`data_verified`) and at least 20 draws of
+either control (`control_draws`). Data are verified if `manifest.json` lists the hashes
+of all four input files and the stage-training coverage is `verified`.
+`exploratory_reasons` lists what is missing, and the claim is then `none`. The
+built-in scorer reaches the full tier only for the pilot with all three attributes and
+their reward classifiers. It needs at least 200 items per attribute, fluency and code
+in both `gate` and `benchmarks`, 200 LAMBADA passages and 50 whole WikiText-2
+articles. Its two-choice probes for content domains and behaviors are proxies and stay
+exploratory. To claim results of an external benchmark suite, pass its scorer,
+`evaluation_tier="full_benchmark"` and `data_verified=True` to `intervene` or
+`intervene_layers` in Python.
 `triad` holds the cells of three edited rows,
 and `partial` those of fewer. `unpruned` reports the raw effects of all validated
 components before trimming, at doses set by the same rule, even if trimming leaves

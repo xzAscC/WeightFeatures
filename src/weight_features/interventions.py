@@ -19,6 +19,8 @@ MATCH = 1e-4
 EDGE = 1e-12
 # Built-in choices between two answers stand in for the benchmarks of a claim.
 TIERS = ("full_benchmark", "proxy")
+# Draws of either kind of control in the protocol.
+REQUIRED_CONTROLS = 20
 CLAIMS = {
     1: "selective_effect",
     2: "double_dissociation",
@@ -564,12 +566,16 @@ def certify(
     evaluation_tier="proxy",
     full_layer_coverage=False,
     step_zero_certified=False,
+    data_verified=False,
+    control_draws=0,
 ):
     """Let a statistical claim stand only if the whole protocol supports it.
 
     The matrix and its statistical claim are always kept. A formal claim needs the
-    benchmarks of the concepts, an edit of every layer and a calibration at the
-    real step zero. exploratory_reasons names what is missing.
+    benchmarks of the concepts, an edit of every layer, a calibration at the real
+    step zero, data whose manifest proves the exclusion of all training text, and
+    REQUIRED_CONTROLS draws of either control. exploratory_reasons names what is
+    missing.
     """
     if evaluation_tier not in TIERS:
         raise ValueError(f"unknown evaluation tier: {evaluation_tier}")
@@ -577,6 +583,8 @@ def certify(
         "proxy_evaluation": evaluation_tier == "full_benchmark",
         "partial_layer_coverage": bool(full_layer_coverage),
         "step_zero_not_certified": bool(step_zero_certified),
+        "data_not_verified": bool(data_verified),
+        "too_few_controls": control_draws >= REQUIRED_CONTROLS,
     }
     reasons = [name for name, met in conditions.items() if not met]
     return {
@@ -588,5 +596,7 @@ def certify(
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": bool(full_layer_coverage),
         "step_zero_certified": bool(step_zero_certified),
+        "data_verified": bool(data_verified),
+        "control_draws": control_draws,
         "exploratory_reasons": reasons,
     }

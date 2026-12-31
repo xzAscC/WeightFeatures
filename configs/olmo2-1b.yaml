@@ -25,6 +25,7 @@ stage_training_coverage: unverified_pretraining
 initial:
   repo: allenai/OLMo-2-0425-1B
   revision: dd91cb507d2b36a0fd265d89a488be8c9b36f3a6
+  step: 0
 parent:
   repo: allenai/OLMo-2-0425-1B
   revision: dd91cb507d2b36a0fd265d89a488be8c9b36f3a6

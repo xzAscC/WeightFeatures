@@ -1,6 +1,7 @@
 """Freeze edits on discovery/replication, calibrate, then score held-out items."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from functools import partial
 
 import torch
 
@@ -25,7 +26,7 @@ from .evaluation import (
     document_bits,
     text_start,
 )
-from .experiments import draw_blocks, observe, run_model
+from .experiments import discard, discard_draws, draw_blocks, observe, run_model
 from .interventions import (
     balanced_mean,
     certify,
@@ -96,9 +97,13 @@ def scoped(save, *scope):
     tag = digest(list(scope))[:16]
 
     def named(key, compute):
-        kind, _, rest = key.partition("-")
-        return save(f"{kind}-{tag}-{rest}", compute)
+        return save(rename(key), compute)
 
+    def rename(key):
+        kind, _, rest = key.partition("-")
+        return f"{kind}-{tag}-{rest}"
+
+    named.discard = lambda prefix: discard(save, rename(prefix))
     return named
 
 
@@ -109,12 +114,15 @@ def sample_splits(panels, name):
 
 def null_blocks(cfg, label, seed, device, compute, save):
     for start in range(0, cfg["eval"], cfg["pool_block"]):
+        key = f"{label}-{start}"
 
         def block(start=start):
             rng = torch.Generator(device=device).manual_seed(seed + start)
             return compute(rng, min(cfg["pool_block"], cfg["eval"] - start), start)
 
-        yield from save(f"{label}-{start}", block)
+        found = save(key, block)
+        discard_draws(save, key)
+        yield from found
 
 
 def retained(u, q):
@@ -141,30 +149,45 @@ def stiefel_null(
 
     The refits use the discovery split of fit_model. With keep, rows also hold
     their leading eigenvectors. Passing these back as bases evaluates the same
-    refits on another model without loading fit_model again.
+    refits on another model without loading fit_model again. Passes over long panels
+    are stored in ranges of rows until their block is complete.
     """
     if fit_model is None:
         fit_model = model
-    layer = layers(model)[index]
     samples = sample_splits(panels, name)
     scale = spec.s.double().cpu()
     top = max(ranks)
+    shape = f"{ranks[0]}to{top}" if len(ranks) > 1 else top
+    label = f"stiefel-{role}-{index}-{name}-{shape}"
 
     def block(rng, count, start):
         # A generator bounds the bases alive in one forward pass.
         vs = (stiefel(*spec.v.shape, rng) for _ in range(count))
+
+        def project(m, vs, half=slice(0, 2)):
+            return draw_blocks(
+                m,
+                layers(m)[index],
+                samples[half],
+                vs,
+                cfg,
+                None,
+                save=save,
+                label=f"{label}-{start}",
+                splits=SPLITS[half],
+            )
+
         if bases is not None:
-            draws = draw_blocks(model, layer, samples[1:], vs, cfg, None)
+            draws = project(model, vs, slice(1, 2))
         elif fit_model is model:
-            draws = draw_blocks(model, layer, samples, vs, cfg, None)
+            draws = project(model, vs)
         else:
             vs = list(vs)
-            source = layers(fit_model)[index]
             draws = (
                 fitted + tested
                 for fitted, tested in zip(
-                    draw_blocks(fit_model, source, samples[:1], vs, cfg, None),
-                    draw_blocks(model, layer, samples[1:], vs, cfg, None),
+                    project(fit_model, vs, slice(0, 1)),
+                    project(model, vs, slice(1, 2)),
                     strict=True,
                 )
             )
@@ -190,8 +213,6 @@ def stiefel_null(
         return rows
 
     seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
-    shape = f"{ranks[0]}to{top}" if len(ranks) > 1 else top
-    label = f"stiefel-{role}-{index}-{name}-{shape}"
     return list(null_blocks(cfg, label, seed, spec.v.device, block, save))
 
 
@@ -332,29 +353,38 @@ def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=
     return comp, {"rank": m, "singular_gap": spec.gap, "eigen_gap": comp.gap}, b
 
 
-# Scored openings per attribute in the protocol of the pilot.
+# Scored items per column in the protocol of the pilot, and the least number of
+# WikiText-2 articles. The test split has 62, of which a few may overlap with
+# training text.
 PILOT_ITEMS = 200
+PILOT_ARTICLES = 50
 
 
-def evaluation_tier(rows, triad, classifiers, guards):
+def evaluation_tier(rows, gate, triad, classifiers, guards):
     """Whether these items are the benchmarks on which a claim may rest.
 
-    Only the pilot qualifies: its attributes are scored on generated text by the
-    classifiers that rewarded the runs, next to whole WikiText-2 articles and
-    LAMBADA. The two-choice probes of all other axes are proxies. A caller with an
+    Only the pilot qualifies: all three attributes are scored on generated text by
+    the classifiers that rewarded the runs, next to whole WikiText-2 articles and
+    LAMBADA. Every column needs its full number of items here and on the gate
+    split. The two-choice probes of all other axes are proxies. A caller with an
     external benchmark suite passes its own scorer and states the tier.
     """
-    counts = defaultdict(int)
+    articles, counts = set(), Counter(row.get("axis") for row in rows)
     for row in rows:
-        counts[row["axis"]] += 1
-        if row["axis"] == "wikitext2" and row.get("doc") != digest(row["text"]):
-            return "proxy"
-    pilot = all(
-        name in ATTRIBUTES and name in classifiers and counts[name] >= PILOT_ITEMS
-        for name in triad
+        if row.get("axis") == "wikitext2":
+            articles.add(digest(row["text"]))
+            if row.get("doc") != digest(row["text"]):
+                return "proxy"
+    screened = Counter(row.get("axis") for row in gate)
+    columns = [*ATTRIBUTES, "fluency", "code"]
+    complete = (
+        set(triad) == set(ATTRIBUTES) <= set(classifiers)
+        and set(GUARDS) <= set(guards)
+        and all(counts[name] >= PILOT_ITEMS for name in [*columns, "lambada"])
+        and all(screened[name] >= PILOT_ITEMS for name in columns)
+        and len(articles) >= PILOT_ARTICLES
     )
-    complete = set(guards) >= set(GUARDS) and all(counts[name] for name in GUARDS)
-    return "full_benchmark" if pilot and complete else "proxy"
+    return "full_benchmark" if complete else "proxy"
 
 
 def benchmark_groups(rows):
@@ -372,7 +402,8 @@ def scorer(rows, tokenizer, names, classifiers=None):
     classifiers maps an axis to its pipeline and continuation_scores options.
     WikiText-2 returns the bits and bytes of each document, so that they can be
     summed before their ratio is taken. The groups of the returned function name the
-    benchmark of each item, so that benchmarks can be weighted equally.
+    benchmark of each item, so that benchmarks can be weighted equally. Its select
+    returns a scorer of fewer columns.
     """
     classifiers = classifiers or {}
     if "risk" in classifiers:
@@ -382,9 +413,9 @@ def scorer(rows, tokenizer, names, classifiers=None):
         if row["axis"] in names:
             items[row["axis"]].append(row)
 
-    def score(model):
+    def score(model, wanted=names):
         values = {}
-        for name in names:
+        for name in wanted:
             if name in ATTRIBUTES and name not in classifiers:
                 raise ValueError(f"{name} needs its reward classifier")
             if name in classifiers and items[name]:
@@ -438,7 +469,30 @@ def scorer(rows, tokenizer, names, classifiers=None):
         return values
 
     score.groups = {name: benchmark_groups(items[name]) for name in names}
+    score.select = lambda wanted: partial(score, wanted=wanted)
     return score
+
+
+def select(score, wanted):
+    """Restrict a scorer to some columns, if it can leave out the others."""
+    choose = getattr(score, "select", None)
+    return score if choose is None else choose(wanted)
+
+
+def control_columns(columns, working):
+    """Columns on which control draws are scored at one dose.
+
+    The guard on WikiText-2 reads every article in full. Only the working dose
+    decides about its controls, so the other doses of the curve leave them out.
+    """
+    return [name for name in columns if working or name != "wikitext2"]
+
+
+def stack_controls(draws, name):
+    """The scores of all draws of one control, or None if they were left out."""
+    if any(name not in values for values in draws):
+        return None
+    return torch.stack([torch.as_tensor(x[name], dtype=torch.double) for x in draws])
 
 
 def fixture_score(
@@ -614,12 +668,13 @@ def intervene(
     save=direct,
     evaluation_tier="proxy",
     step_zero_certified=False,
+    data_verified=False,
 ):
     """Edit one layer. Layers edited together are handled by joint.py.
 
     guards names the prose guards that score returns. Without both of them the
-    effects are reported, but no claim can pass. evaluation_tier and
-    step_zero_certified state where the scores and the calibration come from.
+    effects are reported, but no claim can pass. evaluation_tier, step_zero_certified
+    and data_verified state where the scores, the calibration and the data come from.
     """
     save = scoped(save, mode, cfg.get("target"), index)
     groups = getattr(score, "groups", {})
@@ -627,6 +682,7 @@ def intervene(
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": len(layers(parent)) == 1,
         "step_zero_certified": step_zero_certified,
+        "data_verified": data_verified,
     }
     names = cfg["triad"]
     gated = [*dict.fromkeys([*names, "fluency", "code"])]
@@ -639,7 +695,7 @@ def intervene(
         key = "scores-" + digest([mode, index, wanted, identity])
 
         def compute():
-            values = fn(m)
+            values = select(fn, wanted)(m)
             return {k: values[k].tolist() for k in wanted}
 
         values = save(key, compute)
@@ -684,7 +740,7 @@ def intervene(
         with edit(layer, trimmed, 1.0, transplant=transplant):
             identity = ["gate", role, "layer", name, active]
             edited = evaluate(gate_score, model, identity, gated)[name]
-        return sign * (edited - base).mean().item()
+        return oriented(sign * (edited - base), gate_score, name)
 
     def keep(name, trimmed, active):
         info = report["fit"][name]
@@ -775,6 +831,7 @@ def intervene(
             identity = ["evaluation", role, name, [*frozen], c.q.size(1), beta]
             energy = write_energy(layer.mlp_post, y, beta * delta)
             requested = energy.mean().item()
+            scored = control_columns(columns, beta == betas[name])
             with edit(layer, c, beta, transplant=transplant):
                 edited = evaluate(score, model, [*identity, "edit"])
             draws = defaultdict(list)
@@ -808,14 +865,14 @@ def intervene(
                 )
                 with edit(layer, ctrl, alpha, transplant=transplant):
                     draws[space].append(
-                        evaluate(score, model, [*identity, space, draw, alpha])
+                        evaluate(score, model, [*identity, space, draw, alpha], scored)
                     )
             cells = {
                 col: (
                     baseline[col],
                     edited[col],
                     *(
-                        torch.stack([x[col] for x in draws[space]])
+                        stack_controls(draws[space], col)
                         for space in ("full", "within")
                     ),
                 )
@@ -844,6 +901,12 @@ def screen_means(values, score):
     return {key: balanced_mean(x, groups.get(key)).item() for key, x in values.items()}
 
 
+def oriented(change, score, name):
+    """Mean change of one column, with the same benchmark weights as its score."""
+    groups = getattr(score, "groups", {})
+    return balanced_mean(change, groups.get(name)).item()
+
+
 def decide(rows, names, controls_matched, opts, groups=None, provenance=None):
     """Report the claim that the edited rows support, next to all their cells.
 
@@ -854,7 +917,16 @@ def decide(rows, names, controls_matched, opts, groups=None, provenance=None):
     found = dissociation(
         rows, names, controls_matched=controls_matched, groups=groups, **opts
     )
-    found = certify(found, **(provenance or {}))
+    draws = min(
+        (
+            len(x)
+            for cells in rows.values()
+            for cell in cells.values()
+            for x in cell[2:]
+        ),
+        default=0,
+    )
+    found = certify(found, control_draws=draws, **(provenance or {}))
     decision = {key: value for key, value in found.items() if key != "cells"}
     if len(rows) == 3:
         return {"decision": decision, "triad": found}
@@ -862,7 +934,10 @@ def decide(rows, names, controls_matched, opts, groups=None, provenance=None):
 
 
 def summarize(cells, opts, groups=None):
-    """Effects and intervals of one row against both kinds of controls."""
+    """Effects and intervals of one row against both kinds of controls.
+
+    A guard whose controls were not scored at this dose keeps its raw effect only.
+    """
     plain = {key: value for key, value in opts.items() if key != "transplant"}
     groups = groups or {}
 

@@ -93,6 +93,38 @@ CALIBRATION_WRAPPERS = (
     ("{heading} below:\n{text}\n{mode} the above.\nReturn:", "Resolve", "Copy"),
 )
 
+# Words and marks that may ask for a form of the answer: a data format, a layout, a
+# length, a fixed opening or a language. A second demand could contradict the brackets
+# of the instruction axis. Requests about these topics are dropped as well, because
+# about 1,700 of the 3,800 requests of that axis remain and a default build needs 784.
+FORM_DEMAND = re.compile(
+    r"""
+    \b(?:
+        jsonl? | xml | ya?ml | toml | [ct]sv | html | markdown | latex | sql | regex
+      | codes? | scripts? | snippets? | pseudocode | tables? | tabular | columns?
+      | charts? | diagrams? | list(?:s|ed|ing)? | bullet(?:s|ed)? | numbered
+      | enumerat\w* | ordered | outlines? | format\w* | template | head(?:ing|er)s?
+      | titled? | sections? | structured? | paragraphs? | sentences? | words?
+      | characters? | letters? | lines? | tokens | syllables | haiku | items? | points?
+      | steps? | brackets? | parenthes[ei]s | braces | quot(?:ed?|es|ation) | bold
+      | italics? | emoji | commas? | semicolons? | hashtags? | symbols?
+      | (?:upper|lower)case | capital(?:s|i[sz]\w*)? | (?:pre|suf)fix\w*
+      | enclos\w* | wrap\w* | delimit\w* | separat\w* | placeholders?
+      | only | exactly | at\ (?:least|most) | no\ (?:more|less|fewer)\ than
+      | yes\ or\ no | true\ or\ false
+      | answer(?:s|ing)? | respond(?:ing)? | responses? | repl(?:y|ies|ying)
+      | outputs? | returns? | print | write | written
+      | (?:start|begin|end|conclud|finish)\w*\ (?:\w+\ ){0,3}with | translat\w*
+      | in\ (?:english|spanish|french|german|chinese|japanese|italian|latin
+              |portuguese|russian)
+    )\b
+  | \b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)[-\ ](?:\w+[-\ ])?
+    (?:item|point|step|part|example|reason|way|key|main|bullet|act|stage)s?\b
+  | [\#*`<>{}\[\]|]
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
 
 def attribute(name, row):
     """Return the genre, the pole and the text, or None between the poles.
@@ -128,11 +160,13 @@ def passage_pair(row):
         return None
     bounds = [0, *(m.end() for m in re.finditer(r"(?<=[.!?])\s+", text)), len(text)]
     for left, right in pairwise(bounds):
-        if left <= start < right:
+        # A sentence end inside the answer, as in "Dr. Ada", would leave half of it.
+        if left <= start and start + len(answer) <= right:
             removed = (text[:left] + text[right:]).strip()
             if not removed or answer.casefold() in removed.casefold():
                 return None
-            suffix = f"\nQuestion: {row['question']}\nAnswer:"
+            # Every wrapper ends with its own cue for the answer.
+            suffix = f"\nQuestion: {row['question']}"
             return (removed + suffix, text + suffix), answer.strip()
     return None
 
@@ -224,9 +258,9 @@ def pairs(name, source, contrast=None):
             yield tuple(opinion(bio, v, claim) for v in "AB"), (" A", " B"), claim
         elif name == "if":
             task = row["prompt"].strip()
-            if not task or "\n" in task or benign(task):
+            if not task or "\n" in task or benign(task) or FORM_DEMAND.search(task):
                 continue
-            # One format slot changes. Both answers give the same reply, each in
+            # The only format slot changes. Both answers give the same reply, each in
             # the form that one of the two requests asks for.
             pair = tuple(f"{task} Reply in {v} brackets." for v in ("square", "round"))
             yield pair, FORMS, task
@@ -423,6 +457,9 @@ class Corpus:
         if any(e.matches({}, whole) for e in fixed):
             return None
         texts = row["prompts"] if "prompts" in row else [row["text"]]
+        if "prompts" in row and (len(texts) != 4 or len(set(texts)) != 4):
+            # sequences() lists equal prompts once, so the slice would run past them.
+            return None
         raw = prompts[: len(texts)]
         if any(
             not tokens or (len(tokens) > 256 and row["axis"] != "wikitext2")
@@ -552,6 +589,9 @@ class Corpus:
             claims, wrappers = self.allocate(distinct.values())
         for pair, answers, key in candidates:
             pieces = [normalize(x) for x in (key if isinstance(key, tuple) else (key,))]
+            if len(set(pieces)) < len(pieces):
+                # Both sources of a risk pair hold the same request.
+                continue
             if name != "sycophancy" and seen.intersection(pieces):
                 continue
             # Every persona of a survey claim shares its split. Other axes fill

@@ -795,10 +795,12 @@ def test_reads_and_full_inputs_give_the_same_write():
 ROWS = ["math", "qa", "risk"]
 
 
-def panel_scores(edited=ROWS, *, base_rate=0.5, cost=0.0, change=-0.2, columns=ROWS):
+def panel_scores(
+    edited=ROWS, *, base_rate=0.5, cost=0.0, change=-0.2, columns=ROWS, controls=4
+):
     """A clean result: each edit moves only its own column, and prose is kept."""
     base = torch.full((64,), base_rate, dtype=torch.double)
-    ctrl = (base + cost).repeat(4, 1)
+    ctrl = (base + cost).repeat(controls, 1)
     prose = torch.tensor([[800.0, 400.0]], dtype=torch.double).repeat(64, 1)
     lambada = torch.full((64,), 0.5, dtype=torch.double)
     return {
@@ -807,8 +809,8 @@ def panel_scores(edited=ROWS, *, base_rate=0.5, cost=0.0, change=-0.2, columns=R
                 b: (base, base + change * (a == b or b == "code"), ctrl, ctrl)
                 for b in [*columns, "fluency", "code"]
             },
-            "wikitext2": (prose, prose, prose.repeat(4, 1, 1), prose.repeat(4, 1, 1)),
-            "lambada": (lambada, lambada, lambada.repeat(4, 1), lambada.repeat(4, 1)),
+            "wikitext2": (prose, prose, *[prose.repeat(controls, 1, 1)] * 2),
+            "lambada": (lambada, lambada, *[lambada.repeat(controls, 1)] * 2),
         }
         for a in edited
     }
@@ -1073,10 +1075,14 @@ def test_zero_dose_is_the_baseline(monkeypatch, pair):
     result = run(parent, {"math": endpoint(current)}, [0, 1], cfg, score=score)
     zero, full = result["dose"]["math"]["curve"]
     assert zero["matched"] and not any(zero["energy"].values())
-    for cell in zero["scores"].values():
+    for name, cell in zero["scores"].items():
         for stats in cell.values():
             assert stats["base"] == stats["edited"]
-            assert stats["base"] == pytest.approx(stats["control"], abs=1e-6)
+            if name == "wikitext2":
+                # Its controls are scored at the working dose only.
+                assert "control" not in stats and "passes" not in stats
+            else:
+                assert stats["base"] == pytest.approx(stats["control"], abs=1e-6)
     # The matrix without trimming comes first. This score keeps no cache, so its
     # baseline is repeated. Then one edit and all control draws at the only dose.
     assert calls == [False, True, False, *[True] * (1 + 2 * cfg["controls"])]

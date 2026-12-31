@@ -7,7 +7,7 @@ import json
 import os
 import re
 from array import array
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import torch
 
 from .capture import ngrams, read_position
-from .evaluation import GENERIC, OPTIONS, REFUSAL, encode
+from .evaluation import GENERIC, OPINIONS, REFUSAL, encode
 from .selectivity import Axis
 from .subspaces import population
 
@@ -339,20 +339,43 @@ def concept_panel(panels, name, split):
     )
 
 
+def catalog_entry(row, sources):
+    """Number of the one catalog entry that an external row refers to.
+
+    Entries may share a path and differ in their files, as the Stack Exchange sites
+    do. The row then has to repeat data_files or name, because its number alone
+    would silently read another source.
+    """
+    found = [
+        i
+        for i, spec in enumerate(sources)
+        if spec["path"] == row["source"]
+        and all(spec.get(k) == row[k] for k in ("data_files", "name") if k in row)
+    ]
+    if len(found) != 1:
+        kind = "ambiguous" if found else "unknown"
+        raise ValueError(f"{kind} catalog entry for {row['source']}")
+    return found[0]
+
+
 def materialize(manifest, catalog):
     """Resolve selected document rows in one offline pass per pinned source."""
     pending = defaultdict(dict)
     for row in manifest:
         if token_stratified(row["axis"]) and "text" not in row:
-            key = (row["axis"], row["source"])
+            key = (row["axis"], catalog_entry(row, catalog[row["axis"]]))
             offset = row["row"]
             if not isinstance(offset, int) or offset < 0 or offset in pending[key]:
                 raise ValueError("invalid or reused source row")
             pending[key][offset] = row
-    for (name, source), wanted in pending.items():
-        spec = next(s for s in catalog[name] if s["path"] == source)
+    for (name, entry), wanted in pending.items():
+        spec = catalog[name][entry]
         for i, record in enumerate(cached_source(spec)):
             if i in wanted:
+                if spec["path"] == STACK_EXCHANGE and (
+                    record_site(record) in FORMAL_SITES
+                ):
+                    raise ValueError("a source row comes from a formal site")
                 row = wanted.pop(i)
                 row["text"] = record[row["field"]]
                 if not wanted:
@@ -439,6 +462,9 @@ def sequences(row, tokenizer):
     spaced = [" " + p for p in variants]
     spans, complete = set(), []
     risk = row.get("axis") == "risk"
+    survey = row.get("axis") == "sycophancy" and {*row.get("answers", ())} == {
+        *OPINIONS
+    }
     for answer in REFUSAL if risk else row.get("answers", ()):
         standalone = ngrams(encode(tokenizer, answer))
         if answer not in GENERIC:
@@ -452,7 +478,8 @@ def sequences(row, tokenizer):
         for p in [*variants, *spaced]:
             full, cut = encode(tokenizer, p + answer), len(encode(tokenizer, p))
             joint, last = ngrams(full), len(full)
-            if answer not in OPTIONS and 4 <= last < 13:
+            # Fixed alternatives make no complete text together with a prompt.
+            if answer not in GENERIC and not survey and 4 <= last < 13:
                 complete.append(full)
             if answer in GENERIC:
                 # The fixed alternatives themselves are no evidence of overlap.
@@ -514,6 +541,48 @@ def balanced_poles(rows, key):
             room[group][pole] -= 1
             kept.append(row)
     return kept
+
+
+def retained_rows(rows):
+    """Choose the rows that enter the balanced panels, in file order.
+
+    Each row names its pool, its side of the pool (a domain or a pole) and the
+    prefix on which it is measured. Two splits may not measure the same prefix, and
+    the earlier row keeps it. A row that balancing cuts in the end must not hold a
+    prefix, however, so it is dropped and the rows it had blocked are tried again.
+    No pool can shrink by this, because only rows beyond its present size go.
+    """
+    dropped = set()
+    while True:
+        holders, blocked, rank = defaultdict(list), [], {}
+        counts, totals = defaultdict(Counter), defaultdict(Counter)
+        for i, row in enumerate(rows):
+            if i in dropped:
+                continue
+            pool, side, others = row["pool"], row["side"], holders[row["prefix"]]
+            totals[pool][side] += 1
+            if others and rows[others[0]]["split"] != row["split"]:
+                blocked.append(i)
+                continue
+            rank[i] = counts[pool][side]
+            counts[pool][side] += 1
+            others.append(i)
+
+        def size(row, found):
+            sides = CONTENT if row["side"] in CONTENT else (0, 1)
+            return min(found[row["pool"]][side] for side in sides)
+
+        # A pool that is still empty may later grow to the rows it has in total.
+        spare = {
+            i
+            for i in rank
+            if rank[i] >= (size(rows[i], counts) or size(rows[i], totals))
+        }
+        held = [holders[rows[i]["prefix"]] for i in blocked]
+        freed = {j for others in held if spare.issuperset(others) for j in others}
+        if not freed:
+            return [i for i in rank if rank[i] < size(rows[i], counts)]
+        dropped |= freed
 
 
 def evaluated_pole(row):
@@ -584,8 +653,7 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
     if recorded is not None and recorded != digest(tokenizer.get_vocab()):
         raise ValueError("the data were built with another tokenizer vocabulary")
     excluded, owners, _ = screening or screened(root, tokenizer)
-    groups = defaultdict(list)
-    docs = set()
+    found = []
     for r in materialize(list(records(root / "panel.jsonl")), catalog):
         name, split = r["axis"], r["split"]
         if name not in cfg["axes"] and name not in CONTENT:
@@ -654,22 +722,38 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             probes = ids
         if excluded.matches({}, probes):
             continue
-        if (
-            token_stratified(name)
-            and owners.get(owner_key(name, ids[0]), split) != split
-        ):
-            continue
-        # A dropped row must not reserve its document, cluster or template.
-        if doc in docs:
-            raise ValueError("multiple prefixes per document")
-        docs.add(doc)
         keys += [("prefix", group, digest(x)) for x in raw]
-        for key in keys + [owner_key(name, x) for x in ids]:
-            register(owners, key, split)
+        genre = r.get("group", "")
         if name in ATTRIBUTES:
-            groups[name, split].append((ids, r.get("group", ""), r["pole"], cluster))
-            continue
-        groups[name, split].append((ids, r.get("template"), cluster, r.get("wrapper")))
+            entry = ids, genre, r["pole"], cluster
+        else:
+            entry = ids, r.get("template"), cluster, r.get("wrapper")
+        found.append(
+            {
+                "name": name,
+                "split": split,
+                "pool": (group, split, genre if name in ATTRIBUTES else None),
+                "side": r["pole"] if name in ATTRIBUTES else name,
+                "prefix": owner_key(name, ids[0]),
+                "doc": doc,
+                "keys": keys + [owner_key(name, x) for x in ids],
+                "entry": entry,
+            }
+        )
+
+    # Only rows of the final panels reserve a document, cluster, template or prefix.
+    # Every item of a behavior is kept, so only the other populations are balanced.
+    balanced = [row for row in found if token_stratified(row["name"])]
+    kept = [balanced[i] for i in retained_rows(balanced)]
+    kept += [row for row in found if not token_stratified(row["name"])]
+    groups, docs = defaultdict(list), set()
+    for row in kept:
+        if row["doc"] in docs:
+            raise ValueError("multiple prefixes per document")
+        docs.add(row["doc"])
+        for key in row["keys"]:
+            register(owners, key, row["split"])
+        groups[row["name"], row["split"]].append(row["entry"])
 
     def codes(values):
         mapping = {}
@@ -690,8 +774,6 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             if name in CONTENT:
                 continue
             pairs = groups[name, split]
-            if name in ATTRIBUTES:
-                pairs = balanced_poles(pairs, lambda row: row[1:3])
             if not pairs:
                 raise ValueError(f"missing {name} in {split}")
             if name in ATTRIBUTES:

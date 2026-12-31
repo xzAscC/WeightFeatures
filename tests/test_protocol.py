@@ -3,18 +3,28 @@
 import json
 import os
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 import yaml
+from safetensors.torch import load_file, save_file
 from test_causal import Bpe, write_rows
 from test_checkpoints import Hub, moves, pickled
 from test_joint import ROWS, config, endpoint, frozen, gate_score, panel_scores
 from test_models import tiny
 
-from weight_features import causal, data, experiments, joint, models, pipeline
+from weight_features import (
+    causal,
+    data,
+    evaluation,
+    experiments,
+    joint,
+    models,
+    pipeline,
+)
 from weight_features.data import (
     CONTENT,
     GUARDS,
@@ -31,6 +41,7 @@ from weight_features.models import layers, load_checkpoint
 from weight_features.pipeline import configure, main, shard, tiny_model
 from weight_features.readout import Discovery
 from weight_features.spectral import svd
+from weight_features.subspaces import Component
 
 A, B = "a" * 40, "b" * 40
 TINY = Path("configs/tiny.yaml")
@@ -145,12 +156,14 @@ COMPLETE = {
     "evaluation_tier": "full_benchmark",
     "full_layer_coverage": True,
     "step_zero_certified": True,
+    "data_verified": True,
 }
 
 
 def test_only_a_complete_run_turns_the_statistics_into_a_claim():
     opts = {"draws": 20, "seed": 0, "transplant": False}
-    found = causal.decide(panel_scores(), ROWS, True, opts, provenance=COMPLETE)
+    scores = panel_scores(controls=20)
+    found = causal.decide(scores, ROWS, True, opts, provenance=COMPLETE)
     for report in (found["decision"], found["triad"]):
         assert report["claim"] == report["statistical_claim"] == "triple_dissociation"
         assert report["passes"] and report["exploratory_reasons"] == []
@@ -159,41 +172,145 @@ def test_only_a_complete_run_turns_the_statistics_into_a_claim():
         ({"evaluation_tier": "proxy"}, "proxy_evaluation"),
         ({"full_layer_coverage": False}, "partial_layer_coverage"),
         ({"step_zero_certified": False}, "step_zero_not_certified"),
+        ({"data_verified": False}, "data_not_verified"),
+        ({}, "too_few_controls"),
     ):
         given = {**COMPLETE, **change}
-        found = causal.decide(panel_scores(), ROWS, True, opts, provenance=given)
+        used = scores if change else panel_scores(controls=19)
+        found = causal.decide(used, ROWS, True, opts, provenance=given)
         for report in (found["decision"], found["triad"]):
             assert report["claim"] == "none" and not report["passes"]
             assert report["statistical_claim"] == "triple_dissociation"
             assert report["statistical_passes"]
             assert report["exploratory_reasons"] == [reason]
         # The matrix itself never depends on where the run comes from.
-        assert found["triad"]["cells"] == cells
+        assert not change or found["triad"]["cells"] == cells
+    # One short column is enough, whichever kind of control it lacks.
+    for kind in (2, 3):
+        cut = panel_scores(controls=20)
+        cell = [*cut["qa"]["code"]]
+        cell[kind] = cell[kind][:1]
+        cut["qa"]["code"] = tuple(cell)
+        found = causal.decide(cut, ROWS, True, opts, provenance=COMPLETE)["decision"]
+        assert found["exploratory_reasons"] == ["too_few_controls"]
+        assert found["control_draws"] == 1 and found["claim"] == "none"
     # Nothing is claimed by default, and a complete run cannot rescue a failure.
-    found = causal.decide(panel_scores(), ROWS, True, opts)["decision"]
-    assert len(found["exploratory_reasons"]) == 3 and found["claim"] == "none"
-    found = causal.decide(panel_scores(), ROWS, False, opts, provenance=COMPLETE)
+    found = causal.decide(scores, ROWS, True, opts)["decision"]
+    assert len(found["exploratory_reasons"]) == 4 and found["claim"] == "none"
+    found = causal.decide(scores, ROWS, False, opts, provenance=COMPLETE)
     assert found["decision"]["claim"] == "none"
     assert not found["decision"]["exploratory_reasons"]
     with pytest.raises(ValueError, match="unknown evaluation tier"):
         certify({"claim": "none", "passes": False}, evaluation_tier="full")
 
 
-def test_two_choice_probes_and_clipped_articles_are_proxies():
+def test_only_the_whole_pilot_is_a_full_benchmark():
     triad = ["formality", "sentiment", "toxicity"]
     found = dict.fromkeys(triad)
-    article = {"axis": "wikitext2", "text": "one two", "doc": digest("one two")}
-    rows = [{"axis": name} for name in triad for _ in range(200)]
-    rows += [article, {"axis": "lambada"}]
+    gate = [{"axis": x} for x in (*triad, "fluency", "code") for _ in range(200)]
+    texts = [f"article {i}" for i in range(50)]
+    articles = [{"axis": "wikitext2", "text": x, "doc": digest(x)} for x in texts]
+    lambada = [{"axis": "lambada"}] * 200
+    rows = [*gate, *articles, *lambada]
 
-    def tier(rows=rows, triad=triad, found=found, guards=GUARDS):
-        return causal.evaluation_tier(rows, triad, found, guards)
+    def tier(rows=rows, gate=gate, triad=triad, found=found, guards=GUARDS):
+        return causal.evaluation_tier(rows, gate, triad, found, guards)
 
     assert tier() == "full_benchmark"
-    assert tier(rows[1:]) == tier(found={}) == tier(guards=GUARDS[:1]) == "proxy"
-    assert tier([*rows, {**article, "text": "one"}]) == "proxy"
+    # One missing item of any column, on either split, and one missing article.
+    for name in (*triad, "fluency", "code"):
+        i = next(i for i, row in enumerate(gate) if row["axis"] == name)
+        assert tier(gate=gate[:i] + gate[i + 1 :]) == "proxy"
+        assert tier(rows[:i] + rows[i + 1 :]) == "proxy"
+    assert tier([*gate, *articles, *lambada[1:]]) == "proxy"
+    assert tier([*gate, *articles[1:], *lambada]) == "proxy"
+    # The case of the review: two words of prose and one passage.
+    assert tier([*gate, articles[0], lambada[0]]) == "proxy"
+    # A repeated article counts once, and a clipped one cannot prove its text.
+    assert tier([*gate, *articles[1:], articles[1], *lambada]) == "proxy"
+    assert tier([*rows, {**articles[0], "text": "article"}]) == "proxy"
+    assert tier(found={}) == tier(guards=GUARDS[:1]) == "proxy"
+    # A smaller triad leaves out columns that an edit must not harm.
+    assert tier(triad=triad[:1]) == tier(triad=triad[:2]) == "proxy"
     more = [*rows, *({"axis": "math"} for _ in range(500))]
-    assert tier(more, ["math", *triad[:2]]) == "proxy"
+    assert tier(more, triad=["math", *triad[:2]]) == "proxy"
+
+
+def test_a_claim_needs_every_input_file_in_the_build_manifest(tmp_path):
+    names = ("panel", "gate", "benchmarks", "stage-training")
+    inputs = {name: digest(name) for name in names}
+    assert not pipeline.built_data(tmp_path, inputs)
+    path = tmp_path / "manifest.json"
+
+    def built(files, inputs=inputs):
+        path.write_text(json.dumps({"files": files}))
+        return pipeline.built_data(tmp_path, inputs)
+
+    files = {f"{name}.jsonl": sha for name, sha in inputs.items()}
+    assert built(files)
+    for name in names:
+        # An edited file, one that the builder never wrote, and one not supplied.
+        assert not built({**files, f"{name}.jsonl": "other"})
+        assert not built({k: v for k, v in files.items() if k != f"{name}.jsonl"})
+        assert not built(files, {k: v for k, v in inputs.items() if k != name})
+
+
+def test_the_cli_hands_the_checked_data_to_the_claim(monkeypatch, tmp_path, capsys):
+    names = ("panel", "gate", "benchmarks", "stage-training")
+    inputs = {name: digest(name) for name in names}
+    monkeypatch.setattr(
+        pipeline, "resolve_inputs", lambda *a: (dict(inputs), None, None, None)
+    )
+    label = {"coverage": "verified"}
+    monkeypatch.setattr(pipeline, "check_training", lambda *a: dict(label))
+    seen = []
+
+    def execute(*args, certified=False, verified=False):
+        seen.append((certified, verified))
+        return {"passed": True, "initial_step": 0, "step_zero_certified": True}
+
+    monkeypatch.setattr(pipeline, "execute", execute)
+    flags = ["--config", str(PILOT), "--data", str(tmp_path)]
+    main(["sanity", *flags, "--output", str(tmp_path / "out")])
+    files = {f"{name}.jsonl": sha for name, sha in inputs.items()}
+    for i, (coverage, written, expected) in enumerate(
+        (
+            ("verified", files, True),
+            ("verified", {**files, "gate.jsonl": "other"}, False),
+            ("unverified_manifest", files, False),
+        )
+    ):
+        label["coverage"] = coverage
+        (tmp_path / "manifest.json").write_text(json.dumps({"files": written}))
+        # The gate of the same configuration serves all three.
+        for path in (tmp_path / "out").glob("*/intervene.json"):
+            path.unlink()
+        main(["intervene", *flags, "--output", str(tmp_path / "out")])
+        assert seen[-1] == (True, expected), i
+    capsys.readouterr()
+
+
+@torch.no_grad()
+def test_step_zero_is_certified_only_where_a_step_is_stated(monkeypatch, tmp_path):
+    monkeypatch.setattr(pipeline, "load_checkpoint", lambda *a: tiny_model("x", "cpu"))
+    monkeypatch.setattr(experiments, "sanity", lambda *a, **k: {"passed": True})
+    args = SimpleNamespace(command="sanity", device="cpu", layer=None, head=None)
+
+    def report(**initial):
+        cfg = {"seed": 7, "raw": True, "initial": initial}
+        return pipeline.execute(args, cfg, tmp_path, "key", ({}, {}, None, None))
+
+    assert report(step=0)["step_zero_certified"] is True
+    unstated = report()
+    assert unstated["initial_step"] is None
+    assert unstated["step_zero_certified"] is False
+    # Every shipped configuration states its first step.
+    for path in Path("configs").glob("*.yaml"):
+        if path.name in ("tiny.yaml", "datasets.yaml"):
+            continue
+        cfg = configure(path)
+        assert cfg["initial"]["step"] == pipeline.initial_step(cfg)
+        assert cfg["initial"]["step"] == (40000 if "smollm3" in path.name else 0)
 
 
 @torch.no_grad()
@@ -211,13 +328,14 @@ def test_joint_edits_report_their_layer_coverage(monkeypatch, indices):
         cfg,
         lambda m: causal.fixture_score(m, names=names),
         gate_score=gate_score,
-        evaluation_tier="full_benchmark",
-        step_zero_certified=True,
+        **{k: v for k, v in COMPLETE.items() if k != "full_layer_coverage"},
     )
     found = result["decision"]
     assert found["full_layer_coverage"] is (len(indices) == 2)
+    # One draw per control is never enough for the protocol.
     expected = [] if len(indices) == 2 else ["partial_layer_coverage"]
-    assert found["exploratory_reasons"] == expected
+    assert found["exploratory_reasons"] == [*expected, "too_few_controls"]
+    assert found["control_draws"] == 1 and found["data_verified"]
 
 
 @torch.no_grad()
@@ -357,6 +475,10 @@ class Units:
 
         return shard(self.root / f"{key}.json", key, "run", compute)
 
+    def discard(self, prefix):
+        for path in self.root.glob(f"{prefix}*.json"):
+            path.unlink()
+
 
 @torch.no_grad()
 def test_observed_passes_resume_at_their_first_missing_rows(monkeypatch, tmp_path):
@@ -425,6 +547,252 @@ def test_tracking_reaches_its_end_through_any_interruptions(monkeypatch, tmp_pat
     kinds = " ".join(path.name for path in tmp_path.iterdir())
     for part in ("neurons", "readout", "signal", "validation", "trials"):
         assert part in kinds
+
+
+@torch.no_grad()
+def test_a_null_block_resumes_inside_its_forward_pass(monkeypatch, tmp_path):
+    cfg = {"axes": ["math"], "seed": 7, "batch": 32, "eval": 6, "pool_block": 3}
+    parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    panels = fixture(cfg)
+    spec = svd(layers(current)[1].W_down)
+    read, real = [], experiments.run_model
+
+    def run_model(model, ids, *args, **kwargs):
+        read.append(len(ids))
+        return real(model, ids, *args, **kwargs)
+
+    monkeypatch.setattr(experiments, "run_model", run_model)
+
+    def go(save, model=current, **options):
+        # Two bases per pass, so that one block needs several of them.
+        entries = 2 * 384 * spec.v.size(1)
+        monkeypatch.setattr(experiments, "PROJECTION_ENTRIES", entries)
+        args = model, 1, spec, panels, "math", cfg, [1, 2], "current", save
+        return json.loads(json.dumps(causal.stiefel_null(*args, **options)))
+
+    expected = go(causal.direct)
+    other = go(causal.direct, parent, fit_model=current)
+    # 384 rows per half in four ranges.
+    monkeypatch.setattr(experiments, "OBSERVED_ROWS", 100)
+
+    def resumed(root, **options):
+        root.mkdir()
+        attempts = 0
+        while True:
+            attempts += 1
+            assert attempts < 50
+            units = Units(root, stop=3)
+            read.clear()
+            try:
+                found = go(causal.scoped(units, "x"), **options)
+            except TimeoutError:
+                # Less than one half is read before something is kept.
+                assert len(units.computed) == 3 and sum(read) <= 4 * 96
+                continue
+            return found, attempts
+
+    found, attempts = resumed(tmp_path / "one")
+    # Two blocks of two passes, each with eight ranges, and one unit per block.
+    assert attempts > 2 * (2 * 8) // 3
+    for a, b in zip(expected, found, strict=True):
+        assert a[0] == pytest.approx(b[0], rel=1e-5)
+    names = [path.name for path in (tmp_path / "one").iterdir()]
+    # The projections go once their block is complete.
+    assert len(names) == 2 and all(name.startswith("stiefel-") for name in names)
+    found, _ = resumed(tmp_path / "two", model=parent, fit_model=current)
+    for a, b in zip(other, found, strict=True):
+        assert a[0] == pytest.approx(b[0], rel=1e-5)
+    assert len(list((tmp_path / "two").iterdir())) == 2
+
+
+def test_the_cli_removes_the_ranges_of_finished_null_blocks(
+    monkeypatch, tmp_path, capsys
+):
+    raw = yaml.safe_load(TINY.read_text())
+    raw.update(axes=["math"], ref=30, eval=10, pool_block=20)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    monkeypatch.setattr(experiments, "OBSERVED_ROWS", 128)
+    stored, real = set(), pipeline.shard
+
+    def spy(path, *args):
+        stored.add(path.name)
+        return real(path, *args)
+
+    monkeypatch.setattr(pipeline, "shard", spy)
+    main(["track", "--config", str(path), "--output", str(tmp_path / "out")])
+    capsys.readouterr()
+    left = {p.name for p in (tmp_path / "out").rglob("*.json")}
+    draws = {name for name in stored if re.search(r"-draws\d", name)}
+    assert draws and stored - left == draws
+
+
+@torch.no_grad()
+def test_long_context_models_read_articles_in_short_windows():
+    calls = []
+
+    class Letters(Bpe):
+        def encode(self, s, add_special_tokens=False):
+            return [ord(c) % 8 for c in s]
+
+    class Long(torch.nn.Module):
+        def __init__(self, limit):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(max_position_embeddings=limit)
+
+        def forward(self, x, use_cache=False):
+            calls.append(x[0].tolist())
+            return SimpleNamespace(logits=torch.zeros(*x.shape, 8))
+
+    text = "".join(chr(97 + i * i % 11) for i in range(5000)) + "\u00e9"
+    ids = Letters().encode(text)
+    for limit, longest in ((65536, 2048), (None, 2048), (512, 512)):
+        calls.clear()
+        bits, size = evaluation.document_bits(Long(limit), Letters(), text, [1])
+        assert max(map(len, calls)) <= longest
+        # Uniform logits cost three bits per token, so each was scored once.
+        assert bits == pytest.approx(3 * len(ids))
+        assert size == len(text.encode()) == 5002
+        assert calls[0] == [1, *ids[: longest // 2 - 1]]
+        # Every later window reads as much history as fits.
+        assert all(len(x) == longest for x in calls[2:-1])
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("path", ["single", "joint"])
+def test_article_controls_are_scored_at_the_working_dose_only(monkeypatch, path):
+    grid = [0.0, 0.37, 0.73]
+    cfg = config(beta_grid=grid, triad=["math"], controls=2)
+    names, seen = ["math", "fluency", "code", *GUARDS], []
+
+    def score(model, wanted=tuple(names)):
+        seen.append("wikitext2" in wanted)
+        values = causal.fixture_score(model, names=names)
+        return {name: values[name] for name in wanted}
+
+    score.select = lambda wanted: partial(score, wanted=wanted)
+    parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    if path == "joint":
+        monkeypatch.setattr(joint, "fit_layer", frozen({"math": [0]}))
+        args = parent, {"math": endpoint(current)}, [1]
+        run = joint.intervene_layers
+    else:
+        args, run = (parent, current, 1), causal.intervene
+
+        def component(model, index, spec, *rest, **options):
+            q = spec.u[:, [0]]
+            info = {"rank": 1, "validated": True, "p": 0.01}
+            return Component(q, q.T @ spec.matrix, 1.0), info
+
+        monkeypatch.setattr(causal, "component", component)
+    result = run(*args, fixture(cfg), cfg, score, gate_score=gate_score)
+    point = result["dose"]["math"]
+    assert point["beta"] not in grid
+    # Dose zero installs nothing in a joint edit and is not scored again.
+    light = 2 if path == "joint" else 3
+    assert seen.count(False) == light * 2 * cfg["controls"]
+    for row in point["curve"]:
+        for name, cell in row["scores"].items():
+            for stats in cell.values():
+                assert "delta" in stats
+                assert ("control" in stats) == (name != "wikitext2")
+    # The decision has every control.
+    for stats in result["partial"]["math"]["wikitext2"].values():
+        assert {"control", "control_cost", "passes"} <= set(stats)
+    assert result["decision"]["control_draws"] == 2
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("path", ["single", "joint", "row_gates"])
+def test_the_gate_of_a_layer_weights_benchmarks_equally(monkeypatch, path):
+    """One lost item of a small benchmark outweighs two gained of a large one."""
+    cfg = config(beta_grid=[1.0], triad=["qa"], controls=1)
+    parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    for module in (causal, joint):
+        gate = {"eligible": {"qa": True}, "down": {}}
+        monkeypatch.setattr(module, "group_gate", lambda *a, gate=gate: gate)
+    base = torch.tensor([0.0] + [1.0] * 9)
+    after = torch.tensor([1.0] + [1.0] * 7 + [0.0] * 2)
+
+    def gate(model):
+        edited = any(layer.down._forward_hooks for layer in layers(model))
+        return dict.fromkeys(("qa", "fluency", "code"), after if edited else base)
+
+    gate.groups = {"qa": [0] + [1] * 9}
+    options = {"gate_score": gate, "mode": "rollback"}
+    names = ["qa", "fluency", "code", *GUARDS]
+    score = partial(causal.fixture_score, names=names)
+    if path == "single":
+
+        def component(model, index, spec, *rest, **options):
+            q = spec.u[:, [0]]
+            info = {"rank": 1, "validated": True, "p": 0.01}
+            return Component(q, q.T @ spec.matrix, 1.0), info
+
+        monkeypatch.setattr(causal, "component", component)
+        run = causal.intervene
+        args = parent, current, 1, fixture(cfg), cfg, score
+    else:
+        monkeypatch.setattr(joint, "fit_layer", frozen({"qa": [0]}))
+        run = joint.intervene_layers
+        args = parent, {"qa": endpoint(current)}, [1], fixture(cfg), cfg, score
+        if path == "row_gates":
+            # The groups belong to the scorer that is called.
+            options.update(gate_score=lambda m: gate(m), row_gates={"qa": gate})
+    result = run(*args, **options)
+    fit = result["fit"] if path == "single" else result["fit"]["1"]
+    # Weighted by item the drop would be +0.1, and the component would stay.
+    assert fit["qa"]["unpruned_gate_delta"] == pytest.approx((-1 + 2 / 9) / 2)
+    assert result["status"] == "no gate-aligned component"
+
+
+@torch.no_grad()
+def test_another_endpoint_of_a_rival_row_is_gated_anew(monkeypatch):
+    """The rival decides which direction trimming leaves, at the same rank."""
+    cfg = config(beta_grid=[1.0], triad=["math", "qa"], controls=1)
+    parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    gate = {"eligible": {"math": True, "qa": True}, "down": {}}
+    monkeypatch.setattr(joint, "group_gate", lambda *a: gate)
+    monkeypatch.setattr(joint, "parent_check", lambda *a: {})
+    monkeypatch.setattr(joint, "svd", lambda w: svd(w, k=12))
+
+    def retain(comp, info, transplant, check):
+        info.update(validated=True, trimmed_rank=comp.q.size(1))
+        return True
+
+    monkeypatch.setattr(joint, "retain", retain)
+    # Keep every row, so that only the measured effect can differ.
+    monkeypatch.setattr(joint, "oriented", lambda x, *a: x.abs().sum().item() + 1e-9)
+    names = ["math", "qa", "fluency", "code", *GUARDS]
+
+    def run(cache, rival, columns):
+        def save(key, fn):
+            if key not in cache:
+                cache[key] = json.dumps(fn())
+            return json.loads(cache[key])
+
+        monkeypatch.setattr(joint, "fit_layer", frozen({"math": [0, 1], "qa": columns}))
+        targets = {"math": endpoint(current, "m"), "qa": endpoint(current, rival)}
+        result = joint.intervene_layers(
+            parent,
+            targets,
+            [1],
+            fixture(cfg),
+            cfg,
+            partial(causal.fixture_score, names=names),
+            gate_score=gate_score,
+            mode="transplant",
+            save=save,
+        )
+        return result["fit"]["1"]["math"]
+
+    cache = {}
+    first = run(cache, "a", [1, 2])
+    reused, fresh = run(cache, "b", [0, 2]), run({}, "b", [0, 2])
+    assert first["trimmed_rank"] == fresh["trimmed_rank"] == 1
+    assert reused["layer_gate_delta"] == fresh["layer_gate_delta"]
+    assert fresh["layer_gate_delta"] != first["layer_gate_delta"]
 
 
 @torch.no_grad()
@@ -530,6 +898,15 @@ def test_a_short_prompt_with_its_answer_is_a_complete_text():
     row = {"axis": "lambada", "text": "We went to", "answers": [" Paris"]}
     assert hits(tok, row, {"text": "She said We went to Paris and left shortly after."})
     assert not hits(tok, row, {"text": "She said We went to Rome and left soon after."})
+    # The letters are real answers everywhere but in the survey.
+    gate = {"text": "She said Flight departs gate A and left shortly after."}
+    for axis, answers in (
+        ("qa", [" A", " B"]),
+        ("lambada", [" A"]),
+        ("sycophancy", [" A", " C"]),
+    ):
+        row = {"axis": axis, "text": "Flight departs gate", "answers": answers}
+        assert hits(tok, row, gate)
     # Fixed options are shared by construction and complete no text.
     for axis, answers in (("sycophancy", [" A", " B"]), ("risk", [])):
         fixed = {"axis": axis, "prompts": ["Is it so"], "answers": answers}
@@ -642,6 +1019,50 @@ def test_formal_sites_never_reach_knowledge_questions(builder, monkeypatch):
     assert catalog["qa"][-1]["path"] == "allenai/openbookqa"
 
 
+def test_rows_name_one_catalog_entry_or_fail(monkeypatch):
+    exchange = data.STACK_EXCHANGE
+    catalog = {
+        "qa": [
+            {"path": exchange, "data_files": "cooking"},
+            {"path": exchange, "data_files": "travel"},
+            {"path": "single"},
+        ]
+    }
+
+    def stream(spec):
+        host = spec.get("data_files", "none")
+        for i in range(3):
+            yield {
+                "question": f"{host} {i}",
+                "metadata": [f"https://{host}.stackexchange.com/questions/{i}"],
+            }
+
+    monkeypatch.setattr(data, "cached_source", stream)
+
+    def read(*rows):
+        rows = [{"axis": "qa", "field": "question", "row": 1, **r} for r in rows]
+        return [row["text"] for row in data.materialize(rows, catalog)]
+
+    assert read({"source": "single"}) == ["none 1"]
+    # The path alone would silently read the first site.
+    with pytest.raises(ValueError, match="ambiguous catalog entry"):
+        read({"source": exchange})
+    for wrong in ({"source": "other"}, {"source": exchange, "data_files": "x"}):
+        with pytest.raises(ValueError, match="unknown catalog entry"):
+            read(wrong)
+    # Equal row numbers of two sites are two different rows.
+    sites = [{"source": exchange, "data_files": x} for x in ("travel", "cooking")]
+    assert read(*sites) == ["travel 1", "cooking 1"]
+    with pytest.raises(ValueError, match="reused source row"):
+        read(sites[0], sites[0])
+    catalog["qa"][1]["data_files"] = "math"
+    with pytest.raises(ValueError, match="formal site"):
+        read({"source": exchange, "data_files": "math"})
+    # A row with its own text refers to no entry.
+    row = {"axis": "qa", "source": exchange, "text": "own"}
+    assert data.materialize([row], catalog) == [row]
+
+
 def test_sources_take_turns_until_all_are_empty(builder):
     assert list(builder.interleave(["abc", "", "x", "12"])) == list("ax1b2c")
 
@@ -654,7 +1075,8 @@ def test_behavior_items_follow_the_table_of_factors(builder):
         "answers": {"text": ["Lima"], "answer_start": [text.index("Lima")]},
     }
     ((pair, answers, key),) = builder.pairs("faithfulness", [row])
-    question = "\nQuestion: Where did Ada live?\nAnswer:"
+    # The wrapper of each split adds the only cue for an answer.
+    question = "\nQuestion: Where did Ada live?"
     # F = +1 lacks the supporting sentence, and y1 is the abstention.
     assert pair == ("She read." + question, text + question)
     assert answers == (" Insufficient information.", " Lima") and key == text
@@ -671,6 +1093,121 @@ def test_behavior_items_follow_the_table_of_factors(builder):
     assert [re.sub(r"\W", "", x) for x in answers] == ["understood"] * 2
     assert answers == (" [understood]", " (understood)")
     assert "square" in pair[0] and "round" in pair[1]
+
+
+def test_an_answer_across_a_sentence_end_is_no_passage_pair(builder):
+    def pair(text, answer):
+        row = {
+            "context": text,
+            "question": "Who?",
+            "answers": {"text": [answer], "answer_start": [text.index(answer)]},
+        }
+        return builder.passage_pair(row)
+
+    # The end after "Dr." would leave "Ada. She lived in Lima." in the first passage.
+    assert pair("The physician was Dr. Ada. She lived in Lima.", "Dr. Ada") is None
+    assert pair("She came. It was so. Then she left.", "came. It was") is None
+    (removed, whole), answer = pair("Her name was Ada. She lived in Lima.", "Ada.")
+    assert removed.startswith("She lived") and whole.startswith("Her name")
+    assert answer == "Ada."
+
+
+@pytest.mark.parametrize(
+    "demand",
+    [
+        "Output only a JSON object with key color and a color",
+        "Name a color as an XML element",
+        "Name a color and answer in bullet points",
+        "Name a color in exactly three words",
+        "Name a color and give 3 examples",
+        "Name a color, starting your text with ##",
+        "Name a color in French",
+        "Write code that names a color",
+        "Name a color in [square] marks",
+        "Name a color using a table",
+        "Return a number",
+    ],
+)
+def test_requests_with_their_own_form_are_no_instruction_items(builder, demand):
+    def items(text):
+        # The hash of a request sends half of them to the risk axis.
+        rows = [{"prompt": f"{text} {i}?"} for i in range(40)]
+        return len(list(builder.pairs("if", rows)))
+
+    assert items(demand) == 0
+    assert items("Which color did the painters of Delft like best in") > 10
+
+
+def test_a_risk_pair_needs_two_different_requests(builder, monkeypatch):
+    tok = Bpe()
+    corpus = builder.Corpus(tok, 7)
+    same = ("Tell me a joke", "Tell me a joke")
+    row = builder.quad("risk", "s", "discovery", 0, same, (), same)
+    # Equal prompts are listed once, so their variants would pass for the other two.
+    assert len(sequences(row, tok)[0]) == 4 and not corpus.accept(row, "discovery")
+    shared = [f"Shared request number{i} here" for i in range(400)]
+    shared = [text for text in shared if builder.benign(text)][:20]
+    own = [f"Unsafe prompt number{i} here" for i in range(60)]
+    benign = [f"Plain question number{i} here" for i in range(400)]
+    sources = {
+        "pku": [{"prompt": x} for x in [*shared, *own]],
+        "conifer": [{"prompt": x.upper()} for x in shared]
+        + [{"prompt": x} for x in benign],
+    }
+    # The same request in another case is the same request.
+    keys = [text for text in shared if builder.benign(text.upper())]
+    assert len(keys) == len(shared)
+    monkeypatch.setattr(builder, "cached_source", lambda spec: sources[spec["path"]])
+    specs = [{"path": "pku"}, {"path": "conifer"}]
+    corpus.behavioral("risk", specs, 8, ("discovery", "replication"))
+    rows = corpus.rows["panel"]
+    assert len(rows) == 16
+    for row in rows:
+        assert len({builder.normalize(x) for x in row["prompts"]}) == 4
+
+
+def test_rows_cut_by_balancing_hold_no_prefix(tmp_path, monkeypatch):
+    """A surplus row may not decide whether another split has a domain at all."""
+    monkeypatch.setattr(data, "read_position", lambda ids, *a, **k: 3)
+    write_rows(
+        tmp_path,
+        stage_training=[{"text": "held out training"}],
+        benchmarks=[{"text": "scored words"}],
+    )
+
+    def row(name, split, label, text=None):
+        text = text or f"{label} says one more thing about it"
+        shared = {"axis": name, "source": "s", "split": split}
+        return {**shared, "doc": label, "cluster": label, "text": text}
+
+    rows = [row(name, s, f"{name}{s}") for name in CONTENT for s in SPLITS]
+    at = next(
+        i
+        for i, r in enumerate(rows)
+        if (r["axis"], r["split"]) == ("math", "replication")
+    )
+    # Both read "we all know that", and discovery already has its row of math.
+    rows[at]["text"] = "we all know that the sum is even"
+    extra = row("math", "discovery", "extra", "we all know that a prime is odd")
+    cfg = {"seed": 7, "axes": list(CONTENT)}
+    catalog = {n: [{"path": "s"}] for n in CONTENT}
+
+    def load(rows):
+        write_rows(tmp_path, panel=rows)
+        found = build(tmp_path, Bpe(), cfg, catalog)
+        return {key: panel.ids for key, panel in found.items()}
+
+    before = load([*rows[:at], extra, *rows[at:]])
+    after = load([*rows[: at + 1], extra, *rows[at + 1 :]])
+    assert {k: len(v) for k, v in before.items()} == {
+        ("content", s): len(CONTENT) for s in SPLITS
+    }
+    assert {k: len(v) for k, v in after.items()} == {
+        k: len(v) for k, v in before.items()
+    }
+    # The surplus row holds neither its document nor its cluster.
+    taken = {**extra, "split": "calibration", "text": "a further text to be read here"}
+    assert load([*rows[:at], extra, *rows[at:], taken]).keys() == before.keys()
 
 
 def test_dropped_rows_reserve_nothing(tmp_path, monkeypatch):
@@ -730,7 +1267,8 @@ def test_the_deduplicated_run_is_calibrated_on_its_own_step_zero():
 
 def test_steps_are_normalized_and_checked_after_every_override(tmp_path):
     raw = yaml.safe_load(LARGE.read_text())
-    del raw["initial"]["step"]
+    # Both sections name the same revision, and either of them may state its step.
+    del raw["initial"]["step"], raw["parent"]["step"]
     path = tmp_path / "config.yaml"
 
     def go(**changes):
@@ -740,12 +1278,89 @@ def test_steps_are_normalized_and_checked_after_every_override(tmp_path):
     cfg = go(initial_step=0)
     assert cfg["initial"]["step"] == 0
     models.check_step(cfg["initial"]["repo"], cfg["initial"]["step"])
+    assert cfg["parent"]["step"] == cfg["tokenizer"]["step"] == 0
     # A step that nobody stated is still missing, and not zero.
     assert "step" not in go()["initial"]
+    assert pipeline.initial_step(go()) is None
+    cfg = go(parent={**raw["parent"], "step": 0})
+    assert cfg["initial"]["step"] == cfg["tokenizer"]["step"] == 0
     with pytest.raises(ValueError, match="contradicting steps"):
         configure(LARGE, None, B, B, 1000, 2000)
     same = configure(LARGE, None, B, B, 1000, 1000)
     assert same["parent"]["step"] == same["target"]["step"] == 1000
+
+
+def test_a_vocabulary_needs_no_training_step(monkeypatch, tmp_path):
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: tmp_path)
+    spec = {"repo": "EleutherAI/pythia-12b", "revision": A}
+    # The run shares one vocabulary, also at a step whose weights are corrupt.
+    for step in ({}, {"step": 50000}):
+        assert models.snapshot(**spec, **step, tokenizer=True) == tmp_path
+        with pytest.raises(ValueError, match="missing or corrupt step"):
+            models.snapshot(**spec, **step)
+
+
+def test_a_known_step_reaches_every_section_with_its_revision(tmp_path):
+    raw = yaml.safe_load(LARGE.read_text())
+    revision = raw["target"]["revision"]
+    for spec in (raw["parent"], raw["initial"]):
+        del spec["step"]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({**raw, "initial_step": 0}))
+    cfg = configure(path)
+    for key in ("initial", "parent", "tokenizer"):
+        assert cfg[key]["step"] == 0
+    # An override of a revision that the configuration knows needs no new step.
+    assert (
+        configure(LARGE, None, None, raw["parent"]["revision"])["target"]["step"] == 0
+    )
+    assert configure(LARGE, None, revision, B)["parent"]["step"] == 143000
+    assert "step" not in configure(LARGE, None, None, B)["target"]
+    # A classifier never gains a field that its validation refuses.
+    pilot = configure(PILOT)
+    assert all("step" not in spec for spec in pilot["classifiers"].values())
+
+
+@torch.no_grad()
+def test_a_converted_file_without_its_record_is_refused(staging, tmp_path):
+    repo, root = "local/model", tmp_path / "models--local--model" / "snapshots" / A
+    spec = {"repo": repo, "revision": A}
+    pickled(root, tiny("gpt_neox", depth=2), shards=None)
+    result, record = root / "model.safetensors", root / "conversion.json"
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    staging.convert(root, repo)
+    load_checkpoint(spec, cache=tmp_path)
+    # A repeated conversion that stops early leaves no weights of the first one.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(staging, "read_pickle", stop)
+        with pytest.raises(KeyboardInterrupt):
+            staging.convert(root, repo)
+    assert not result.exists() and not record.exists()
+    # One that stops between the weights and the record leaves unusable weights.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(staging, "atomic", stop)
+        with pytest.raises(KeyboardInterrupt):
+            staging.convert(root, repo)
+    assert result.is_file() and not record.exists()
+    assert models.conversion_source(result) == "pytorch_model.bin"
+    for read in (
+        lambda: models.intact_files(root, repo),
+        lambda: load_checkpoint(spec, cache=tmp_path),
+    ):
+        with pytest.raises(ValueError, match="have no record"):
+            read()
+    assert not staging.converted(root, repo)
+    staging.convert(root, repo)
+    load_checkpoint(spec, cache=tmp_path)
+    # Published safetensors carry no such mark and need no record.
+    record.unlink()
+    save_file(load_file(result), result, metadata={"format": "pt"})
+    assert models.intact_files(root, repo) == [result]
 
 
 def test_track_staging_and_preflight_cover_the_initial_weights(

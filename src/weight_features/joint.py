@@ -14,8 +14,10 @@ from torch import nn
 from .causal import (
     adjust_triad,
     calibration_panel,
+    control_columns,
     decide,
     direct,
+    oriented,
     pack_spectrum,
     propose,
     prune,
@@ -23,6 +25,8 @@ from .causal import (
     retain,
     scoped,
     screen_means,
+    select,
+    stack_controls,
     stiefel_null,
     summarize,
     unpack_spectrum,
@@ -374,6 +378,7 @@ def intervene_layers(
     device=None,
     evaluation_tier="proxy",
     step_zero_certified=False,
+    data_verified=False,
 ):
     """Fit, trim, dose and score every row on all layers where it survives.
 
@@ -382,8 +387,9 @@ def intervene_layers(
     A code target outside the triad is a transfer probe. It is neither trimmed
     nor allowed to change the shared energy or the decision. guards names the
     prose guards that score returns. No claim can pass without both of them. A
-    formal one also needs every layer, evaluation_tier "full_benchmark" and
-    step_zero_certified, which state where the scores and the calibration come from.
+    formal one also needs every layer, evaluation_tier "full_benchmark",
+    step_zero_certified and data_verified, which state where the scores, the
+    calibration and the data come from, and enough control draws.
     """
     names = list(cfg["triad"])
     probes = [name for name in targets if name not in names]
@@ -407,6 +413,7 @@ def intervene_layers(
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": list(indices) == list(range(len(layers(parent)))),
         "step_zero_certified": step_zero_certified,
+        "data_verified": data_verified,
     }
     groups = getattr(score, "groups", {})
     slot = Slot(device)
@@ -436,7 +443,7 @@ def intervene_layers(
                     stack.enter_context(
                         edit(blocks[ell], comp, alpha, transplant=transplant)
                     )
-                values = fn(m)
+                values = select(fn, wanted)(m)
             return {k: values[k].tolist() for k in wanted}
 
         values = save("scores-" + digest([mode, wanted, identity]), compute)
@@ -570,9 +577,11 @@ def intervene_layers(
         if name not in base:
             identity = ["gate", role, origin, name, "baseline"]
             base[name] = evaluate(fn, identity, edited, [name])
-        identity = ["gate", role, targets[name].key, ell, name, active, comp.q.size(1)]
+        # The other targets fix what is trimmed here, and not only the rank left.
+        rivals = [[a, targets[a].key] for a in active]
+        identity = ["gate", role, targets[name].key, ell, name, rivals, comp.q.size(1)]
         change = evaluate(fn, identity, edited, [name], [(ell, comp, 1.0)])
-        return sign * (change[name] - base[name][name]).mean().item()
+        return oriented(sign * (change[name] - base[name][name]), fn, name)
 
     retained = {name: {} for name in rows}
     whole = {name: {} for name in rows}
@@ -709,6 +718,7 @@ def intervene_layers(
                 # Nothing is installed at dose zero, neither edit nor control.
                 requested = [torch.zeros(1)] * len(chosen)
                 after = baseline
+                scored = control_columns(columns, dose == working)
                 draws = [
                     {
                         "layers": [
@@ -720,7 +730,7 @@ def intervene_layers(
                             }
                         ]
                         * len(chosen),
-                        "scores": baseline,
+                        "scores": {k: baseline[k] for k in scored},
                     }
                 ] * (2 * cfg["controls"])
             else:
@@ -740,6 +750,7 @@ def intervene_layers(
                 requested = [torch.tensor(x, dtype=torch.double) for x in stored]
                 after = evaluate(score, [*identity, "edit"], edited, edits=edits)
                 first = partial(working_point.reads, name)
+                scored = control_columns(columns, dose == working)
                 draws = [
                     score_control(
                         edited(),
@@ -749,11 +760,11 @@ def intervene_layers(
                         requested,
                         panels_of[name],
                         cfg,
-                        score,
-                        columns,
+                        select(score, scored),
+                        scored,
                         transplant=transplant,
                         save=save,
-                        identity=[mode, columns, identity, space, draw],
+                        identity=[mode, scored, identity, space, draw],
                     )
                     for i, (space, draw, _) in enumerate(controls[name, chosen[0]])
                 ]
@@ -783,12 +794,7 @@ def intervene_layers(
                     baseline[col],
                     after[col],
                     *(
-                        torch.stack(
-                            [
-                                torch.as_tensor(x[col], dtype=torch.double)
-                                for x in spaces[space]
-                            ]
-                        )
+                        stack_controls(spaces[space], col)
                         for space in ("full", "within")
                     ),
                 )

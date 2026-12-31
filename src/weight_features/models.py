@@ -96,7 +96,9 @@ def snapshot(
     """Offline by construction. Never silently accept a moving ref."""
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("require an immutable revision")
-    check_step(repo, step, weights_only=weights_only)
+    if not tokenizer:
+        # A corrupt upload of weights leaves the vocabulary of its run intact.
+        check_step(repo, step, weights_only=weights_only)
     from huggingface_hub import snapshot_download
 
     return Path(
@@ -141,6 +143,24 @@ def content_hash(path):
     return _HASHED[key]
 
 
+# Header field in which a converted file names the pickled one that it was made from.
+CONVERTED = "converted_from"
+
+
+def conversion_source(path):
+    """The pickled file behind a converted one, or None if it was published."""
+    from safetensors import SafetensorError, safe_open
+
+    if not path.is_file():
+        return None
+    try:
+        with safe_open(path, framework="pt") as stored:
+            return (stored.metadata() or {}).get(CONVERTED)
+    except SafetensorError:
+        # An unreadable file names no source. Whoever loads it reports the damage.
+        return None
+
+
 def intact_files(root, repo):
     """weight_files(), after a check of converted ones against their record.
 
@@ -151,6 +171,10 @@ def intact_files(root, repo):
     files = weight_files(root, repo)
     path = root / "conversion.json"
     if not path.is_file():
+        if any(conversion_source(p) for p in files if p.suffix == ".safetensors"):
+            raise ValueError(
+                f"converted weights of {repo} have no record. Stage this revision again."
+            )
         return files
     try:
         rows = json.loads(path.read_text()).values()

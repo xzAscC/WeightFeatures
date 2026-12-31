@@ -31,6 +31,7 @@ from weight_features.data import (
     validate_revision,
 )
 from weight_features.models import (
+    CONVERTED,
     PICKLED_FILES,
     SHARDED,
     TOKENIZER_FILES,
@@ -44,7 +45,9 @@ from weight_features.pipeline import (
     checkpoint_keys,
     configure,
     file_hash,
+    pinned_steps,
     training_specs,
+    with_steps,
 )
 
 HUB = "https://huggingface.co/"
@@ -216,13 +219,17 @@ def convert(root, repo):
 
     The restricted unpickler builds tensors only and runs no code. The index is
     written last, so an interrupted conversion is never mistaken for a complete
-    one. conversion.json records the sizes and hashes of sources and results.
+    one. conversion.json records the sizes and hashes of sources and results. Each
+    result also names its source in its header, so that the loader refuses it if
+    this record is missing.
     """
     from safetensors.torch import save_file
 
     chart, names = shard_names(root, repo)
-    # A stale index would mark a repeated conversion as complete too early.
-    for stale in ("model.safetensors.index.json", "conversion.json"):
+    # A stale index or single file would mark a repeated conversion as complete too
+    # early. The loader accepts model.safetensors without an index.
+    result = ("model.safetensors",) if chart is None else ()
+    for stale in (*result, "model.safetensors.index.json", "conversion.json"):
         (root / stale).unlink(missing_ok=True)
     written, total, record = {}, 0, {}
     for source in names:
@@ -248,7 +255,7 @@ def convert(root, repo):
         ) as output:
             tmp = Path(output.name)
         try:
-            save_file(state, tmp, metadata={"format": "pt"})
+            save_file(state, tmp, metadata={"format": "pt", CONVERTED: source})
             check = {k: (v.dtype, v.shape) for k, v in state.items()}
             del state
             verify_file(tmp, root / source, check)
@@ -420,6 +427,7 @@ def model_specs(args, cfg):
     ]
     if args.only in ("models", "all") and not restricted(args):
         raw = yaml.safe_load(args.config.read_text())
+        raw = with_steps(raw, pinned_steps(raw))
         specs += [
             row[key]
             for row in stage_rows(raw)
