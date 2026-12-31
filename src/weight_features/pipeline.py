@@ -16,18 +16,33 @@ import yaml
 
 from . import experiments
 from .causal import fixture_score, intervene, scorer
-from .data import build, digest, fixture, records, screened, validate_revision
+from .data import (
+    ATTRIBUTES,
+    build,
+    digest,
+    fixture,
+    records,
+    screened,
+    validate_revision,
+)
 from .evaluation import associate
+from .joint import Endpoint, intervene_layers
 from .models import (
+    LARGE_MODEL,
+    balanced,
+    check_layers,
     classifier_files,
     layers,
     load_checkpoint,
     load_classifier,
+    parameter_count,
+    place,
     snapshot,
+    stored_write,
     verify_parent,
     weight_files,
 )
-from .spectral import svd
+from .spectral import sqnr, svd
 
 COMMANDS = ("sanity", "prepare-data", "track", "shift", "associate", "intervene")
 # Whether the exclusion corpus holds all training text between parent and target.
@@ -110,6 +125,7 @@ def validate_fixture(cfg):
                 "step0",
                 "stages",
                 "classifiers",
+                "shared_targets",
             )
         )
     ):
@@ -119,6 +135,9 @@ def validate_fixture(cfg):
 def validate_classifiers(cfg):
     """Pin each reward classifier, its label and its orientation explicitly."""
     fields = {"repo", "revision", "positive_label", "negative_reward", "tokens"}
+    if any("classifier" in row for row in cfg.get("stages", {}).values()):
+        # Nothing reads a copy per stage, so it could contradict the scorer.
+        raise ValueError("configure classifiers once, outside the stages")
     for name, spec in cfg.get("classifiers", {}).items():
         if name == "risk":
             raise ValueError("risk must use generation-free refusal probes")
@@ -180,35 +199,121 @@ def check_training(root, cfg, inputs):
     return training
 
 
-def configure(path, stage=None, parent_revision=None, target_revision=None):
+def resolve_shared(cfg):
+    """Resolve each row of a shared-base transplant to its own target and step0.
+
+    The rows become the triad. A code row is a transfer probe outside it. All
+    stages must start from the same parent.
+    """
+    rows = cfg.get("shared_targets")
+    if not isinstance(rows, dict) or not rows:
+        raise ValueError("a shared transplant needs shared_targets in the config")
+    parents, resolved = [], {}
+    for name, stage in rows.items():
+        spec = cfg.get("stages", {}).get(stage) if isinstance(stage, str) else stage
+        if not isinstance(spec, dict) or "target" not in spec:
+            raise ValueError(f"unknown shared target for {name}")
+        if name not in cfg["axes"]:
+            raise ValueError(f"shared target for an axis that is not measured: {name}")
+        resolved[name] = {k: spec[k] for k in ("target", "step0") if k in spec}
+        for checkpoint in resolved[name].values():
+            validate_revision(checkpoint)
+        parents.append(spec.get("parent", cfg["parent"]))
+    if any(parent != parents[0] for parent in parents):
+        raise ValueError("shared targets must have the same parent")
+    cfg = {k: v for k, v in cfg.items() if k not in ("target", "step0")}
+    triad = [name for name in resolved if name != "code"]
+    if not triad:
+        raise ValueError("a shared transplant needs a row besides the code probe")
+    return {**cfg, "parent": parents[0], "triad": triad, "shared_targets": resolved}
+
+
+def configure(
+    path,
+    stage=None,
+    parent_revision=None,
+    target_revision=None,
+    parent_step=None,
+    target_step=None,
+    *,
+    shared=False,
+):
     cfg = yaml.safe_load(path.read_text())
     validate_fixture(cfg)
-    pair = parent_revision is not None or target_revision is not None
+    overrides = {
+        "parent": (parent_revision, parent_step),
+        "target": (target_revision, target_step),
+    }
+    pair = any(rev is not None for rev, _ in overrides.values())
     if pair and cfg.get("fixture"):
         raise ValueError("revision overrides require real checkpoints")
+    if any(step is not None and rev is None for rev, step in overrides.values()):
+        raise ValueError("a step override describes a revision override")
+    if shared and (pair or stage is not None):
+        raise ValueError("a shared transplant fixes its own stages and revisions")
     if "parent" in cfg:
         cfg.setdefault("tokenizer", cfg["parent"].copy())
-    staged = stage is not None or ("stages" in cfg and not pair)
-    if staged:
-        cfg.update(cfg["stages"][stage or cfg["default_stage"]])
-    elif "stages" in cfg:
+    staged = shared or stage is not None or ("default_stage" in cfg and not pair)
+    follows_parent = False
+    if shared:
+        cfg = resolve_shared(cfg)
+    else:
+        # The map must not enter the key of a run that does not use it.
+        cfg.pop("shared_targets", None)
+    stated = False
+    if not shared and staged:
+        row = cfg["stages"][stage or cfg["default_stage"]]
+        stated = "stage_training_coverage" in row
+        cfg.update(row)
+    elif not shared and "stages" in cfg and "target" not in cfg:
         # An unqualified pair on the pilot follows the base pretraining repo.
         if not target_revision:
             raise ValueError("pretraining pairs require --target-revision")
         cfg["target"] = cfg["parent"].copy()
-    for key, rev in (("parent", parent_revision), ("target", target_revision)):
-        if rev is not None:
-            validate_revision({"revision": rev})
-            cfg[key] = {**cfg[key], "revision": rev}
+        follows_parent = True
+    for key, (rev, step) in overrides.items():
+        if rev is None:
+            continue
+        validate_revision({"revision": rev})
+        spec = {**cfg[key], "revision": rev}
+        # An inherited step would describe another revision and hide a bad one.
+        if rev != cfg[key]["revision"]:
+            spec.pop("step", None)
+        if step is not None:
+            spec["step"] = step
+        cfg[key] = spec
     validate_fixture(cfg)
     validate_classifiers(cfg)
     coverage = stage_training(cfg)["coverage"]
-    if pair and "stages" in cfg and "step0" not in cfg:
+    if follows_parent:
         # The staged GRPO prompts say nothing about a pretraining pair.
         cfg["stage_training_coverage"] = "unverified_pretraining"
-    elif staged and coverage != "verified":
+    elif staged and not stated and coverage != "verified":
         cfg["stage_training_coverage"] = "unverified_external_posttraining"
     return cfg
+
+
+def parse_layers(text):
+    """Accept all or distinct nonnegative layer numbers, in any order."""
+    if text == "all":
+        return "all"
+    parts = text.split(",")
+    if not all(part.isascii() and part.isdigit() for part in parts):
+        raise argparse.ArgumentTypeError("use all or numbers such as 1,3,4")
+    found = sorted(map(int, parts))
+    if len(set(found)) != len(found):
+        raise argparse.ArgumentTypeError("layers must be distinct")
+    return found
+
+
+def checkpoint_specs(command, cfg):
+    """Name every configured checkpoint that a command loads."""
+    keys = checkpoint_keys(command, cfg)
+    specs = {key: cfg[key] for key in keys if key in cfg}
+    if command == "intervene" and "shared_targets" in cfg:
+        for name, row in cfg["shared_targets"].items():
+            specs.update({f"{name}/{key}": spec for key, spec in row.items()})
+    return specs
 
 
 def checkpoint_keys(command, cfg):
@@ -216,42 +321,136 @@ def checkpoint_keys(command, cfg):
         return ()
     if command == "sanity":
         return ("initial",)
+    if command == "intervene" and "shared_targets" in cfg:
+        return ("parent",)
     return ("parent", "step0", "target") if "step0" in cfg else ("parent", "target")
+
+
+def reject_weights_only(command, cfg):
+    """Loss outliers may be compared as weights but never run on inputs."""
+    if cfg.get("fixture"):
+        return
+    for name, spec in checkpoint_specs(command, cfg).items():
+        if spec.get("weights_only"):
+            raise ValueError(f"{command} needs activations of weights-only {name}")
 
 
 def preflight(args, cfg):
     if cfg.get("fixture"):
         return
-    keys = checkpoint_keys(args.command, cfg)
-    if keys and args.device.startswith("cuda") and not torch.cuda.is_available():
+    specs = checkpoint_specs(args.command, cfg)
+    cuda = args.device.startswith("cuda")
+    if specs and cuda and not torch.cuda.is_available():
         raise RuntimeError("GPU unavailable")
-    for key in keys:
-        spec = cfg[key]
+    for spec in specs.values():
         root = snapshot(**spec)
         for path in [root / "config.json", *weight_files(root, spec["repo"])]:
             if not path.is_file():
                 raise FileNotFoundError(path)
+        if cuda:
+            # Fail before minutes of loading if the weights cannot fit.
+            balanced(parameter_count(root, spec["repo"]), args.device)
     if args.command == "intervene":
         for spec in active_classifiers(cfg).values():
             classifier_files(spec)
 
 
 def checkpoints(cfg, device):
+    """Load a canonical pair on the CPU. Only the parent probe uses the device."""
     validate_fixture(cfg)
 
     def load(key):
         if cfg.get("fixture"):
-            return tiny_model(key, device)
-        return load_checkpoint(cfg[key], device)
+            return tiny_model(key, "cpu")
+        return load_checkpoint(cfg[key])
 
     parent = load("parent")
     if "step0" in cfg or cfg.get("fixture"):
-        verify_parent(parent, load("step0"))
+        verify_parent(parent, load("step0"), device)
     current = load("target")
     for old, new in zip(layers(parent), layers(current), strict=True):
         old.canonicalize(raw=cfg["raw"])
         new.canonicalize(old, raw=cfg["raw"])
     return parent, current
+
+
+def released_sqnr(parent, target, index):
+    """SQNR of one released update, in the dtypes that were published."""
+    return sqnr(stored_write(target, index), stored_write(parent, index))
+
+
+def precision(cfg, parent, current, index):
+    """Report whether rounding of the releases could hide this update."""
+    if cfg.get("fixture"):
+        value = sqnr(layers(current)[index].W_down, layers(parent)[index].W_down)
+    else:
+        value = released_sqnr(cfg["parent"], cfg["target"], index)
+    return {"sqnr": value, "sqnr_undecided": value < 10.0}
+
+
+def hold_pair(parent, current, device):
+    """Place both models of a command that alternates between them."""
+    size = sum(p.numel() for p in parent.parameters())
+    if torch.device(device).type == "cuda" and size > LARGE_MODEL:
+        raise RuntimeError(
+            "this command keeps two models on the GPU. Use intervene --layers, "
+            "which loads one at a time, for more than 8B parameters."
+        )
+    return place(parent, device), place(current, device)
+
+
+def shared_endpoints(cfg, device, save):
+    """Verify every step0 against the released parent, then defer the targets."""
+    parent = load_checkpoint(cfg["parent"])
+    verified = {}
+    for row in cfg["shared_targets"].values():
+        key = digest(row)[:16]
+        if key in verified:
+            continue
+
+        def verify(row=row):
+            verify_parent(parent, load_checkpoint(row["step0"]), device)
+            return "verified_step0"
+
+        # Without a public step0 the parent rests on the model card alone.
+        verified[key] = (
+            save(f"verify-{key}", verify) if "step0" in row else "documented_only"
+        )
+    for layer in layers(parent):
+        layer.canonicalize(raw=cfg["raw"])
+
+    def load(row):
+        model = load_checkpoint(row["target"])
+        for old, new in zip(layers(parent), layers(model), strict=True):
+            new.canonicalize(old, raw=cfg["raw"])
+        return model
+
+    found = {}
+    for row in cfg["shared_targets"].values():
+        key = digest(row)[:16]
+        if key not in found:
+            found[key] = Endpoint(
+                row,
+                partial(load, row),
+                verification=verified[key],
+                noise=partial(released_sqnr, cfg["parent"], row["target"]),
+            )
+    return parent, {
+        name: found[digest(row)[:16]] for name, row in cfg["shared_targets"].items()
+    }
+
+
+def pair_endpoints(cfg, device):
+    """The same interface for one target, which stays loaded."""
+    parent, current = checkpoints(cfg, device)
+    checked = "step0" in cfg or cfg.get("fixture")
+    endpoint = Endpoint(
+        cfg.get("target", "fixture"),
+        lambda: current,
+        verification="verified_step0" if checked else "documented_only",
+        noise=lambda index: precision(cfg, parent, current, index)["sqnr"],
+    )
+    return parent, dict.fromkeys(cfg["triad"], endpoint)
 
 
 def trajectory(root, cfg):
@@ -332,8 +531,8 @@ def execute(args, cfg, out, key, resolved):
         )
         initial_step = cfg.get("initial_step", 0)
         blocks = layers(initial)
-        if args.layer is not None and not 0 <= args.layer < len(blocks):
-            raise ValueError("sanity layer out of range")
+        if args.layer is not None:
+            check_layers(initial, [args.layer])
         for layer in blocks:
             layer.canonicalize(raw=cfg["raw"])
 
@@ -364,21 +563,42 @@ def execute(args, cfg, out, key, resolved):
             initial_step=initial_step,
         )
         return report
-    parent, current = checkpoints(cfg, device)
-    index = cfg["layer"]
     if cmd == "track":
+        parent, current = checkpoints(cfg, device)
+        index = cfg["layer"]
+        check_layers(parent, [index])
         result = experiments.track(
-            parent, current, index, panels, cfg, args.head, save=save
+            parent, current, index, panels, cfg, args.head, save=save, device=device
         )
+        if args.head is None:
+            result.update(precision(cfg, parent, current, index))
         if not cfg.get("fixture"):
             result["checkpoints"] = {key: cfg[key] for key in ("parent", "target")}
         return result
     if cmd == "shift":
-        return experiments.shift(
-            parent, current, index, panels["content", "replication"], cfg, args.kind
+        parent, current = checkpoints(cfg, device)
+        index = cfg["layer"]
+        check_layers(parent, [index])
+        axis = cfg.get("axis", "content")
+        parent, current = hold_pair(parent, current, device)
+        result = experiments.shift(
+            parent, current, index, panels[axis, "replication"], cfg, args.kind
         )
+        return result if axis == "content" else {**result, "axis": axis}
     if cmd == "intervene":
         names = [*cfg["triad"], "fluency", "code"]
+        shared = "shared_targets" in cfg
+        joint = shared or "layers" in cfg
+        if not joint:
+            parent, current = checkpoints(cfg, device)
+            index = cfg["layer"]
+            check_layers(parent, [index])
+            parent, current = hold_pair(parent, current, device)
+        elif shared:
+            parent, targets = shared_endpoints(cfg, device, save)
+        else:
+            parent, targets = pair_endpoints(cfg, device)
+        row_gates = None
         if cfg.get("fixture"):
             score = partial(fixture_score, names=names)
             gate_score = partial(score, gate=True)
@@ -397,7 +617,28 @@ def execute(args, cfg, out, key, resolved):
             }
             score = scorer(items["benchmarks"], tokenizer, names, classifiers)
             gate_score = scorer(items["gate"], tokenizer, names, classifiers)
-        return intervene(
+            row_gates = {
+                name: scorer(items["gate"], tokenizer, [name], classifiers)
+                for name in dict.fromkeys(names)
+            }
+        if joint:
+            chosen = cfg.get("layers", [cfg.get("layer")])
+            if chosen == "all":
+                chosen = range(len(layers(parent)))
+            return intervene_layers(
+                parent,
+                targets,
+                list(chosen),
+                panels,
+                cfg,
+                score,
+                gate_score=gate_score,
+                row_gates=row_gates,
+                mode=args.mode,
+                save=save,
+                device=device,
+            )
+        result = intervene(
             parent,
             current,
             index,
@@ -408,6 +649,9 @@ def execute(args, cfg, out, key, resolved):
             mode=args.mode,
             save=save,
         )
+        if not cfg.get("fixture"):
+            result.update(precision(cfg, parent, current, index))
+        return result
     raise ValueError(cmd)
 
 
@@ -421,12 +665,28 @@ def main(argv=None):
     parser.add_argument("--stage")
     parser.add_argument("--parent-revision")
     parser.add_argument("--target-revision")
+    parser.add_argument("--parent-step", type=int, help="step of --parent-revision")
+    parser.add_argument("--target-step", type=int, help="step of --target-revision")
     parser.add_argument(
         "--preflight",
         action="store_true",
         help="check staged weights before resolving inputs",
     )
-    parser.add_argument("--layer", type=int)
+    chosen = parser.add_mutually_exclusive_group()
+    chosen.add_argument("--layer", type=int)
+    chosen.add_argument(
+        "--layers",
+        type=parse_layers,
+        help="edit several layers together: all, or numbers such as 1,3,4",
+    )
+    parser.add_argument(
+        "--shared-transplant",
+        action="store_true",
+        help="give each row of shared_targets its own target of one parent",
+    )
+    parser.add_argument(
+        "--axis", default="content", help="shift population: content or an attribute"
+    )
     parser.add_argument(
         "--head", type=int, help="measure a specific OV head instead of the MLP"
     )
@@ -440,13 +700,39 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
-    cfg = configure(args.config, args.stage, args.parent_revision, args.target_revision)
+    if args.layers is not None and args.command != "intervene":
+        parser.error("--layers is only valid for intervene")
+    if args.shared_transplant and (args.command, args.mode) != (
+        "intervene",
+        "transplant",
+    ):
+        parser.error("--shared-transplant needs intervene --mode transplant")
+    cfg = configure(
+        args.config,
+        args.stage,
+        args.parent_revision,
+        args.target_revision,
+        args.parent_step,
+        args.target_step,
+        shared=args.shared_transplant,
+    )
+    if args.axis != "content":
+        if args.command != "shift":
+            parser.error("--axis is only valid for shift")
+        if args.axis not in ATTRIBUTES or args.axis not in cfg["axes"]:
+            parser.error("--axis must be content or a configured attribute")
+        cfg["axis"] = args.axis
     # The plant layer override is for direct sanity calls only.
     cfg.pop("plant_layer", None)
+    reject_weights_only(args.command, cfg)
     if args.preflight:
         preflight(args, cfg)
     if args.layer is not None:
         cfg["layer"] = args.layer
+    if args.layers is not None:
+        # The default layer would otherwise enter the key of a joint edit.
+        cfg.pop("layer", None)
+        cfg["layers"] = args.layers
     cfg["raw"] = args.raw
     if args.command not in ("track", "sanity") and args.head is not None:
         parser.error("--head is only valid for track and sanity")
@@ -491,6 +777,13 @@ def main(argv=None):
                 sources = {k: v for k, v in inputs.items() if k != "classifiers"}
                 for field in (
                     "layer",
+                    "layers",
+                    "axis",
+                    "triad",
+                    "controls",
+                    "bootstraps",
+                    "beta_grid",
+                    "shared_targets",
                     "plant_layer",
                     "target",
                     "parent",

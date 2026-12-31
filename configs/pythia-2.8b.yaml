@@ -25,9 +25,19 @@ stage_training_coverage: unverified_pretraining
 initial:
   repo: EleutherAI/pythia-2.8b-deduped
   revision: 9ee9951e8c2abed12d3036c2334f46574668ca41
+  step: 0
 parent:
   repo: EleutherAI/pythia-2.8b-deduped
   revision: 9ee9951e8c2abed12d3036c2334f46574668ca41
+  step: 0
+# The main revision. Its weights are those of the step143000 branch, which only
+# ships them pickled. A single file is the complete upload here.
+#
+# No post-training stage is listed. The public SFT models of this size start from
+# the run without deduplication (ContextualAI/archangel_sft_pythia2-8b) or do not
+# name their parent, and the final weights of that other run have no shard index,
+# which the loader requires because its single files were overwritten elsewhere.
 target:
   repo: EleutherAI/pythia-2.8b-deduped
   revision: 7d977fed8c4ce9649816af8cd5fe36a639cbe5b2
+  step: 143000

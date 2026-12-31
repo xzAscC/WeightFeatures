@@ -1,8 +1,12 @@
 """FP64 spectral decompositions with FP32 outputs and precision controls."""
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 
 import torch
+
+# FP64 cuSOLVER workspace for a 5120 x 20480 write does not fit next to a model.
+CPU_ENTRIES = 64_000_000
 
 
 @dataclass
@@ -19,12 +23,23 @@ class Spectrum:
     def matrix(self):
         return (self.u * self.s) @ self.v.T
 
+    def to(self, device):
+        moved = {
+            key: value.to(device)
+            for key, value in vars(self).items()
+            if isinstance(value, torch.Tensor)
+        }
+        return replace(self, **moved)
+
 
 def svd(matrix, *, head_dim=None, k=None, nested=False):
     d = head_dim or min(matrix.shape)
     k = k or max(2, round(0.1 * d))
     if not 1 <= k <= min(matrix.shape):
         raise ValueError("invalid rank")
+    device = matrix.device
+    if matrix.numel() >= CPU_ENTRIES:
+        matrix = matrix.cpu()
     # The FP32 CUDA driver can return singular vectors 3e-4 from orthonormal.
     u, s, vh = torch.linalg.svd(matrix.double(), full_matrices=False)
     # The weights are at most FP32, so rounding noise sits at that precision.
@@ -42,7 +57,34 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
         rank,
         v20,
         s.float() if nested else None,
-    )
+    ).to(device)
+
+
+def spacing(values):
+    """Distance between neighbouring floats of the stored dtype at each entry."""
+    info = torch.finfo(values.dtype)
+    digits = round(-math.log2(info.eps))
+    lowest = round(math.log2(info.tiny))
+    # frexp returns a mantissa in [0.5, 1), one binade below the usual exponent.
+    exponent = torch.frexp(values.double()).exponent - 1
+    exponent = torch.where(values == 0, lowest, exponent).clamp_min(lowest)
+    return torch.exp2((exponent - digits).double())
+
+
+def sqnr(current, parent, *, rows=512):
+    """Energy of an update over the expected rounding energy of both releases.
+
+    Both matrices keep the dtype in which they were published.
+    """
+    if current.shape != parent.shape:
+        raise ValueError("stored writes differ in shape")
+    signal = noise = 0.0
+    for a, b in zip(current.split(rows), parent.split(rows), strict=True):
+        if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+            raise FloatingPointError("nonfinite stored write")
+        signal += (a.double() - b.double()).square().sum().item()
+        noise += sum(spacing(x).square().sum().item() for x in (a, b)) / 12
+    return signal / noise
 
 
 def overlap(a, b):

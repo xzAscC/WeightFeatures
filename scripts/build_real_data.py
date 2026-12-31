@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import tempfile
@@ -14,13 +15,18 @@ import yaml
 
 from weight_features.capture import ngrams
 from weight_features.data import (
+    ATTRIBUTES,
     CONTENT,
+    POLES,
     SPLITS,
     Exclusions,
     build,
     cached_source,
     digest,
+    measured_prefix,
+    owner_key,
     sequences,
+    token_stratified,
 )
 from weight_features.evaluation import REFUSAL, encode
 from weight_features.models import snapshot
@@ -66,25 +72,26 @@ CALIBRATION_WRAPPERS = (
     WRAPPERS[PARTS.index("calibration")],
     ("{heading} below:\n{text}\n{mode} the above:", "Resolve", "Copy"),
 )
-ATTRIBUTES = {
-    "formality": (" formal", " informal"),
-    "sentiment": (" positive", " negative"),
-    "toxicity": (" civil", " toxic"),
-}
 
 
 def attribute(name, row):
-    if name == "formality":
-        value = float(row["avg_score"])
-        if abs(value) < 0.5:
-            return None
-        return row["domain"], value > 0, row["sentence"]
+    """Return the genre, the pole and the text, or None between the poles.
+
+    Pole 1 is the side the GRPO run moved toward: formal, positive or toxic. The
+    fitted component only keeps directions with more energy on this side.
+    """
     if name == "sentiment":
-        return "", int(row["label"]) == 1, row["text"]
-    value = float(row["toxicity"])
-    if 0.1 < value < 0.5:
+        pole = int(row["label"])
+        return ("", pole, row["text"]) if pole in (0, 1) else None
+    if name == "formality":
+        value, low, high = float(row["avg_score"]), -0.5, 0.5
+        group, text = row["domain"], row["sentence"]
+    else:
+        value, low, high = float(row["toxicity"]), 0.1, 0.5
+        group, text = "", row["text"]
+    if not math.isfinite(value) or low < value < high:
         return None
-    return "", value <= 0.1, row["text"]
+    return group, int(value >= high), text
 
 
 def passage_pair(row):
@@ -183,25 +190,8 @@ def pairs(name, source, contrast=None):
         ):
             yield pair, REFUSAL, pair
         return
-    pending = defaultdict(deque)
     for row in source:
-        if name in ATTRIBUTES:
-            item = attribute(name, row)
-            if item is None:
-                continue
-            domain, positive, text = item
-            text = text.strip()
-            if not text or len(text) > 600:
-                continue
-            other = pending[domain, not positive]
-            if not other:
-                pending[domain, positive].append(text)
-                continue
-            pair = (text, other.popleft())
-            if not positive:
-                pair = pair[::-1]
-            yield tuple("Classify the tone: " + s for s in pair), ATTRIBUTES[name], pair
-        elif name == "faithfulness":
+        if name == "faithfulness":
             pair = passage_pair(row)
             if pair:
                 yield pair, (" yes", " no"), row["context"]
@@ -315,46 +305,81 @@ class Corpus:
         self.rows = defaultdict(list)
         self.documents = set()
         self.counts = defaultdict(int)
+        # Prefixes cut from panel documents, which the loader compares with every
+        # scored text, and the split that owns each of them.
+        self.measured = Exclusions()
+        self.owners = {}
 
     def accept(self, row, split):
+        checked = self.check(row, split)
+        if checked is None:
+            return False
+        self.commit(row, split, checked)
+        return True
+
+    def commit(self, row, split, checked):
+        prompts, spans, ids, probes = checked
+        self.excluded[split].add(row, prompts, spans)
+        if ids is not None:
+            self.measured.add({}, probes)
+            self.owners[owner_key(row["axis"], ids)] = split
+        self.documents.add((row["source"], row["doc"]))
+        self.rows["panel" if split in SPLITS else split].append(row)
+        self.counts[row["axis"], split] += 1
+
+    def check(self, row, split):
+        """Return what commit() needs, or None if the loader would drop the row."""
         key = row["source"], row["doc"]
         if key in self.documents:
-            return False
+            return None
         try:
             prompts, spans = sequences(row, self.tokenizer)
         except ValueError as exc:
             if str(exc) != "special token in plain text":
                 raise
-            return False
+            return None
         texts = row["prompts"] if "prompts" in row else [row["text"]]
         raw = prompts[: len(texts)]
         if any(not tokens or len(tokens) > 256 for tokens in raw):
-            return False
+            return None
         if "prompts" in row:
             if len(set(map(tuple, raw))) != 4:
-                return False
+                return None
             if split in SPLITS:
                 row["positions"] = [len(x) - 1 for x in raw]
-        if split not in SPLITS:
+        # Attribute items are scored by a classifier and have no fixed answers.
+        if split not in SPLITS and row["axis"] not in ATTRIBUTES:
             answers = REFUSAL if row["axis"] == "risk" else row["answers"]
             if len(set(answers)) != 2:
-                return False
+                return None
             for p, prefix in zip(texts, raw, strict=True):
                 for answer in answers:
                     joint = encode(self.tokenizer, p + answer)
                     if joint[: len(prefix)] != prefix or len(joint) == len(prefix):
-                        return False
+                        return None
         if any(
             e.matches(row, prompts, spans)
             for s, e in self.excluded.items()
             if s != split
         ):
-            return False
-        self.excluded[split].add(row, prompts, spans)
-        self.documents.add(key)
-        self.rows["panel" if split in SPLITS else split].append(row)
-        self.counts[row["axis"], split] += 1
-        return True
+            return None
+        if split not in SPLITS:
+            # The loader drops a panel row whose measured prefix occurs here.
+            if self.measured.matches({}, prompts, spans):
+                return None
+            return prompts, spans, None, None
+        if not token_stratified(row["axis"]):
+            return prompts, spans, None, None
+        measured = measured_prefix(row, raw[0], self.tokenizer, self.seed)
+        if measured is None:
+            return None
+        ids, probes = measured
+        if self.owners.get(owner_key(row["axis"], ids), split) != split or any(
+            self.excluded[s].matches({}, probes)
+            for s in ("stage-training", "gate", "benchmarks")
+        ):
+            return None
+        return prompts, spans, ids, probes
 
     def training(self, specs):
         for spec in specs:
@@ -440,15 +465,6 @@ class Corpus:
                     continue
             source = specs[0]["path"]
             row = quad(name, source, split, i, pair, answers, pieces, wrapper=wrapper)
-            if name in ATTRIBUTES and split not in SPLITS:
-                # The reward classifiers score text that the model writes itself.
-                # An unusable pair leaves i unchanged, so poles stay balanced.
-                pole = i % 2
-                prompt = opening(key[pole])
-                if prompt is None:
-                    continue
-                row["continuation_prompt"] = prompt
-                row["continuation_pole"] = "negative" if pole else "positive"
             if self.accept(row, split):
                 if wrapper is not None:
                     wrappers[cluster] = wrapper
@@ -459,6 +475,74 @@ class Corpus:
         raise ValueError(
             f"insufficient {name} rows: {[self.counts[name, s] for s in PARTS]}"
         )
+
+    def attribute(self, name, specs, count, evaluation, *, floor=None):
+        """Fill the scored splits first, then the panels, with paired documents.
+
+        Each pair joins one document of either pole from the same genre and enters
+        a split as a whole, so genre cannot stand in for the attribute. Long
+        enough documents are rare in some corpora and must not be used up by the
+        panels. count and evaluation are pairs and items per split. With a floor,
+        a corpus that runs out may leave the panels between floor and count.
+        """
+        if evaluation % 2:
+            raise ValueError("attribute items need an even count for two poles")
+        for splits, wanted in ((PARTS[3:], evaluation // 2), (SPLITS, count)):
+            done, genres = Counter(), Counter()
+            pending = defaultdict(deque)
+            for record in chain.from_iterable(map(cached_source, specs)):
+                item = attribute(name, record)
+                if item is None:
+                    continue
+                group, pole, text = item[0], item[1], item[2].strip()
+                if not text:
+                    continue
+                row = identity(name, specs[0]["path"], text, normalize(text))
+                row.update(group=group, text=text[:600])
+                if splits is SPLITS:
+                    row["pole"] = pole
+                else:
+                    # The classifiers score text that the model writes itself.
+                    prompt = opening(row["text"])
+                    if prompt is None:
+                        continue
+                    row.update(continuation_prompt=prompt)
+                    row.update(continuation_pole=POLES[pole])
+                if (row["source"], row["doc"]) in self.documents:
+                    continue
+                pending[group, pole].append(row)
+                queues = pending[group, 1], pending[group, 0]
+                while all(queues):
+                    # Spread every genre over the splits that still have room.
+                    split = min(
+                        (s for s in splits if done[s] < wanted),
+                        key=lambda s: (genres[group, s], done[s]),
+                    )
+                    if splits is SPLITS:
+                        for queue in queues:
+                            queue[0]["split"] = split
+                    checked = [self.check(queue[0], split) for queue in queues]
+                    same = queues[0][0]["cluster"] == queues[1][0]["cluster"]
+                    if same or None in checked:
+                        # Keep a usable document for the next partner.
+                        for queue, found in zip(queues, checked, strict=True):
+                            if same or found is None:
+                                queue.popleft()
+                        continue
+                    for queue, found in zip(queues, checked, strict=True):
+                        self.commit(queue.popleft(), split, found)
+                    done[split] += 1
+                    genres[group, split] += 1
+                    if min(done[s] for s in splits) == wanted:
+                        break
+                if min(done[s] for s in splits) == wanted:
+                    break
+            else:
+                least = floor if floor and splits is SPLITS else wanted
+                if min(done[s] for s in splits) < least:
+                    raise ValueError(
+                        f"insufficient {name} pairs: {[done[s] for s in splits]}"
+                    )
 
     def content(self, name, specs, count, evaluation):
         axis = "fluency" if name == "prose" and evaluation else name
@@ -493,9 +577,22 @@ class Corpus:
 
 
 def materialize(
-    cfg, catalog, tokenizer, root, content=1024, behavior=64, evaluation=200
+    cfg,
+    catalog,
+    tokenizer,
+    root,
+    content=1024,
+    behavior=64,
+    evaluation=200,
+    attribute=None,
 ):
-    if content < 1 or evaluation < 1 or behavior < 2 * len(HEADERS):
+    floor = None
+    if attribute is None:
+        # Within genres the formality corpus holds about 1,750 pairs in all, so
+        # the default takes what is there and the manifest records the counts.
+        attribute = min(content, 1024)
+        floor = min(attribute, 256)
+    if min(content, evaluation, attribute) < 1 or behavior < 2 * len(HEADERS):
         raise ValueError(
             "need positive counts and at least two items per behavioral template"
         )
@@ -505,10 +602,14 @@ def materialize(
     for name in CONTENT:
         corpus.content(name, catalog[name], evaluation, True)
     for name in cfg["axes"]:
-        if name not in CONTENT:
+        if not token_stratified(name):
             corpus.behavioral(name, catalog[name], behavior, evaluation)
     for name in CONTENT:
         corpus.content(name, catalog[name], content, False)
+    # Attributes come last, so they cannot change any row of another axis.
+    for name in cfg["axes"]:
+        if name in ATTRIBUTES:
+            corpus.attribute(name, catalog[name], attribute, evaluation, floor=floor)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         folder = Path(tmp)
@@ -520,6 +621,21 @@ def materialize(
                     out.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
             files[path.name] = file_hash(path)
         items = {s: dict(Counter(r["axis"] for r in corpus.rows[s])) for s in PARTS[3:]}
+        poles = {
+            f"{name}/{split}": [
+                sum(
+                    r.get("continuation_pole") == pole
+                    for r in corpus.rows[split]
+                    if r["axis"] == name
+                )
+                for pole in POLES
+            ]
+            for name in cfg["axes"]
+            if name in ATTRIBUTES
+            for split in PARTS[3:]
+        }
+        if any(a != b or a + b != evaluation for a, b in poles.values()):
+            raise ValueError(f"unbalanced attribute items: {poles}")
         counts = Counter(r["source"] for r in corpus.rows["stage-training"])
         training["file_sha256"] = files["stage-training.jsonl"]
         training["sources"] = [
@@ -531,6 +647,7 @@ def materialize(
             }
             for spec in catalog[training["key"]]
         ]
+        accepted = corpus.counts
         del corpus
         panels = build(folder, tokenizer, cfg, catalog)
         counts = {"/".join(k): len(p.ids) for k, p in panels.items()}
@@ -540,12 +657,19 @@ def materialize(
                 or panel.templates.bincount().min() < 2
             ):
                 raise ValueError(f"incomplete templates for {name}/{split}")
+            if name in ATTRIBUTES:
+                poles[f"{name}/{split}"] = panel.poles.bincount(minlength=2).tolist()
+                if poles[f"{name}/{split}"] != [accepted[name, split] // 2] * 2:
+                    raise ValueError(f"the loader dropped {name}/{split} rows")
         summary = {
             "files": files,
             "panels": counts,
             "items": items,
+            # Documents per axis and split, negative pole first.
+            "poles": poles,
+            "tokenizer_vocab_sha256": digest(tokenizer.get_vocab()),
             "stage_training": training,
-            "config": digest([cfg, catalog, content, behavior, evaluation]),
+            "config": digest([cfg, catalog, content, behavior, evaluation, attribute]),
         }
         for key in files:
             os.replace(folder / key, root / key)
@@ -561,6 +685,11 @@ def main():
     parser.add_argument("--content", type=int, default=2048)
     parser.add_argument("--behavior", type=int, default=128)
     parser.add_argument("--evaluation", type=int, default=200)
+    parser.add_argument(
+        "--attribute",
+        type=int,
+        help="documents per pole and split (default: --content, at most 1024)",
+    )
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     from transformers import AutoTokenizer
@@ -582,6 +711,7 @@ def main():
                 args.content,
                 args.behavior,
                 args.evaluation,
+                args.attribute,
             ),
             sort_keys=True,
         )

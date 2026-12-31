@@ -138,11 +138,10 @@ def test_pinned_public_registry():
     assert cfg["triad"] == list(cfg["stages"]) == ["formality", "sentiment", "toxicity"]
     for stage in cfg["stages"].values():
         assert stage["step0"]["revision"] != stage["target"]["revision"]
-    # Each axis is scored by the classifier that rewarded its GRPO stage.
+    # Each axis is scored along the direction in which its GRPO stage moved.
     assert list(cfg["classifiers"]) == cfg["triad"]
-    for name, spec in cfg["classifiers"].items():
-        reward = cfg["stages"][name]["classifier"]
-        assert {key: spec[key] for key in reward} == reward
+    assert not any(spec["negative_reward"] for spec in cfg["classifiers"].values())
+    assert cfg["shared_targets"] == {name: name for name in cfg["triad"]}
 
 
 class Text:

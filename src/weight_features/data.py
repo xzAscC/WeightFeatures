@@ -19,7 +19,14 @@ from .selectivity import Axis
 from .subspaces import population
 
 CONTENT = ("math", "code", "qa", "prose")
+ATTRIBUTES = ("formality", "sentiment", "toxicity")
 SPLITS = ("discovery", "replication", "calibration")
+POLES = ("negative", "positive")
+
+
+def token_stratified(name):
+    """Axes measured on one prefix per document, compared within last tokens."""
+    return name in CONTENT or name in ATTRIBUTES
 
 
 def records(path):
@@ -69,8 +76,8 @@ def stage_dir(spec):
     return Path(HF_HOME) / "weight_features" / digest(spec)
 
 
-def check_shards(spec, names):
-    """Reject numbered shard groups with a gap.
+def check_shards(spec, names, *, first=0):
+    """Reject numbered shard groups with a gap. Model shards start at one.
 
     An interrupted download leaves no shard list. Caches staged before
     all_shards existed have none either, but their file names state the total.
@@ -81,7 +88,10 @@ def check_shards(spec, names):
         if match:
             prefix, index, total, suffix = match.groups()
             groups[prefix, int(total), suffix].add(int(index))
-    if any(found != set(range(total)) for (_, total, _), found in groups.items()):
+    if any(
+        found != set(range(first, first + total))
+        for (_, total, _), found in groups.items()
+    ):
         raise FileNotFoundError(f"incomplete shards for {spec['path']}")
 
 
@@ -150,13 +160,26 @@ def validate_revision(spec):
 
 @dataclass
 class Panel:
+    """Content rows carry domains, attribute rows poles and behaviors templates."""
+
     ids: list
     domains: torch.Tensor | None = None
     templates: torch.Tensor | None = None
     clusters: torch.Tensor | None = None
     wrappers: torch.Tensor | None = None
+    poles: torch.Tensor | None = None
+    groups: torch.Tensor | None = None
 
     def axis(self, name, source=None):
+        if self.poles is not None:
+            # Both poles belong to the population. The domain rule for math and
+            # code would drop the whole negative pole.
+            return Axis(
+                self.poles == 1,
+                torch.tensor([x[-1] for x in self.ids]),
+                source,
+                keep=torch.ones(len(self.ids), dtype=torch.bool),
+            )
         if self.domains is None:
             return Axis.paired(len(self.ids) // 4)
         return Axis(
@@ -188,10 +211,10 @@ def digest(value):
 
 
 def materialize(manifest, catalog):
-    """Resolve selected content rows in one offline pass per pinned source."""
+    """Resolve selected document rows in one offline pass per pinned source."""
     pending = defaultdict(dict)
     for row in manifest:
-        if row["axis"] in CONTENT and "text" not in row:
+        if token_stratified(row["axis"]) and "text" not in row:
             key = (row["axis"], row["source"])
             offset = row["row"]
             if not isinstance(offset, int) or offset < 0 or offset in pending[key]:
@@ -307,6 +330,60 @@ def sequences(row, tokenizer):
     return ids + [encode(tokenizer, p) for p in spaced], spans
 
 
+def measured_prefix(row, raw, tokenizer, seed):
+    """Cut a document at its random read position, as the builder and loader must.
+
+    Return the measured tokens and the probes that exclusions have to check, or
+    None if the document has no usable position.
+    """
+    tokens = raw[:256]
+    if not tokens:
+        return None
+    doc = (row["source"], row["doc"])
+    try:
+        pos = read_position(tokens, tokenizer, seed=int(digest([seed, doc])[:15], 16))
+    except ValueError:
+        return None
+    ids = tokens[: pos + 1]
+    # The same prefix as it would read after a space. Only the first word
+    # can have a different number of tokens there.
+    after = encode(tokenizer, " " + row["text"])
+    return ids, [ids, after[: max(1, len(after) - len(raw) + pos + 1)]]
+
+
+def owner_key(name, ids):
+    """Short prefixes recur across corpora, so each population owns its own.
+
+    A shared namespace would let one axis remove rows of another.
+    """
+    return ("decision", "content" if name in CONTENT else name, digest(ids))
+
+
+def balanced_poles(rows, key):
+    """Take equally many rows of both poles in every group, in file order."""
+    counts = defaultdict(lambda: [0, 0])
+    for row in rows:
+        group, pole = key(row)
+        counts[group][pole] += 1
+    room = {group: [min(found)] * 2 for group, found in counts.items()}
+    kept = []
+    for row in rows:
+        group, pole = key(row)
+        if room[group][pole]:
+            room[group][pole] -= 1
+            kept.append(row)
+    return kept
+
+
+def evaluated_pole(row):
+    """Validate one scored attribute item and return its group and pole."""
+    if "prompts" in row or "answers" in row or "positions" in row:
+        raise ValueError(f"rebuild {row['axis']} items as single documents")
+    if row.get("continuation_pole") not in POLES or not row.get("continuation_prompt"):
+        raise ValueError(f"rebuild {row['axis']} items with continuation prompts")
+    return row.get("group", ""), POLES.index(row["continuation_pole"])
+
+
 def register(owners, key, split):
     if owners.setdefault(key, split) != split:
         raise ValueError("split leakage")
@@ -341,6 +418,10 @@ def screened(root, tokenizer):
             items[split].append(row)
         if not items[split]:
             raise ValueError(f"empty {split} exclusion corpus")
+        for name in ATTRIBUTES:
+            rows = [row for row in items[split] if row.get("axis") == name]
+            if len(balanced_poles(rows, evaluated_pole)) != len(rows):
+                raise ValueError(f"unbalanced {name} poles in {split}")
     for rows in items.values():
         for row in rows:
             stage.add(row, *sequences(row, tokenizer))
@@ -349,6 +430,15 @@ def screened(root, tokenizer):
 
 def build(root, tokenizer, cfg, catalog, *, screening=None):
     """Each JSONL panel row identifies its pinned source, cluster and split."""
+    path = root / "manifest.json"
+    recorded = (
+        json.loads(path.read_text()).get("tokenizer_vocab_sha256")
+        if path.is_file()
+        else None
+    )
+    # Positions can stay in range under another vocabulary and read other words.
+    if recorded is not None and recorded != digest(tokenizer.get_vocab()):
+        raise ValueError("the data were built with another tokenizer vocabulary")
     excluded, owners, _ = screening or screened(root, tokenizer)
     groups = defaultdict(list)
     docs = set()
@@ -366,7 +456,15 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
         docs.add(doc)
         cluster = r.get("cluster", r["doc"])
         keys = [("cluster", cluster)]
-        if name in CONTENT:
+        if token_stratified(name):
+            if name in ATTRIBUTES and "prompts" in r:
+                raise ValueError(f"rebuild {name} rows as single documents")
+            if "positions" in r:
+                raise ValueError(f"{name} rows draw their own read position")
+            if name in ATTRIBUTES and (
+                type(r.get("pole")) is not int or r["pole"] not in (0, 1)
+            ):
+                raise ValueError(f"{name} rows need a binary pole")
             texts = [r["text"]]
         else:
             texts = r["prompts"]
@@ -382,35 +480,42 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             continue
         for key in keys + [("prefix", digest(x)) for x in raw]:
             register(owners, key, split)
-        if name in CONTENT:
-            x = raw[0][:256]
-            if not x:
+        if token_stratified(name):
+            measured = measured_prefix(r, raw[0], tokenizer, cfg["seed"])
+            if measured is None:
                 continue
-            try:
-                pos = read_position(
-                    x, tokenizer, seed=int(digest([cfg["seed"], doc])[:15], 16)
-                )
-            except ValueError:
-                continue
-            ids = [x[: pos + 1]]
-            # The same prefix as it would read after a space. Only the first word
-            # can have a different number of tokens there.
-            after = encode(tokenizer, " " + r["text"])
-            probes = [*ids, after[: max(1, len(after) - len(raw[0]) + pos + 1)]]
+            ids, probes = [measured[0]], measured[1]
         else:
+            positions = r.get("positions")
+            if (
+                not isinstance(positions, list)
+                or len(positions) != 4
+                or any(type(q) is not int for q in positions)
+                or not all(
+                    len(x) <= 256 and 0 <= q < len(x)
+                    for x, q in zip(raw, positions, strict=True)
+                )
+            ):
+                raise ValueError("invalid behavioral read positions")
             ids = [
                 x[: read_position(x, tokenizer, decision=q) + 1]
-                for x, q in zip(raw, r["positions"], strict=True)
+                for x, q in zip(raw, positions, strict=True)
             ]
             if len(set(map(tuple, ids))) != 4:
                 raise ValueError("behavioral cue after read position")
             probes = ids
         if excluded.matches({}, probes):
             continue
-        if name in CONTENT and owners.get(("decision", digest(ids[0])), split) != split:
+        if (
+            token_stratified(name)
+            and owners.get(owner_key(name, ids[0]), split) != split
+        ):
             continue
         for x in ids:
-            register(owners, ("decision", digest(x)), split)
+            register(owners, owner_key(name, x), split)
+        if name in ATTRIBUTES:
+            groups[name, split].append((ids, r.get("group", ""), r["pole"], cluster))
+            continue
         groups[name, split].append((ids, r.get("template"), cluster, r.get("wrapper")))
 
     def codes(values):
@@ -432,8 +537,19 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             if name in CONTENT:
                 continue
             pairs = groups[name, split]
+            if name in ATTRIBUTES:
+                pairs = balanced_poles(pairs, lambda row: row[1:3])
             if not pairs:
                 raise ValueError(f"missing {name} in {split}")
+            if name in ATTRIBUTES:
+                ids, genres, poles, clusters = zip(*pairs, strict=True)
+                panels[name, split] = Panel(
+                    [x for (x,) in ids],
+                    clusters=codes(clusters),
+                    poles=torch.tensor(poles),
+                    groups=codes(genres),
+                )
+                continue
             ids, templates, clusters, wrappers = zip(*pairs, strict=True)
             if None in wrappers and any(w is not None for w in wrappers):
                 raise ValueError("incomplete calibration wrapper assignments")
@@ -465,6 +581,16 @@ def fixture(cfg):
                 local = torch.Generator().manual_seed(
                     int(digest([split, cfg["seed"], name])[:15], 16)
                 )
+                if name in ATTRIBUTES:
+                    # Every last token occurs equally often in both poles.
+                    poles = torch.arange(2).repeat_interleave(96)
+                    ids = torch.randint(1, 60, (len(poles), 10), generator=local)
+                    ids[:, :4] = poles[:, None] + 1
+                    ids[:, -1] = torch.arange(len(poles)) // 2 % 12 + 4
+                    panels[name, split] = Panel(
+                        ids.tolist(), clusters=torch.arange(len(poles)), poles=poles
+                    )
+                    continue
                 # A weak contextual cue in the positive act cell, with a
                 # matched decision token in every quad of both halves.
                 seq = torch.randint(1, 60, (48, 4, 8), generator=local)

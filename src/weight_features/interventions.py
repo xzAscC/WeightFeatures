@@ -2,16 +2,29 @@
 
 import math
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from .models import layers
 from .subspaces import Component
 
 
+@dataclass
+class Reads:
+    """FP64 coordinates of inputs in the read basis that all controls share.
+
+    They replace the full inputs, which would not fit for many layers.
+    """
+
+    values: torch.Tensor
+
+
 @contextmanager
 def replace_group(current, parent, group):
+    """Swap in one parent group. An idle parent lends only these modules."""
     if group not in ("down", "read"):
         raise ValueError(group)
     with ExitStack() as stack:
@@ -30,6 +43,10 @@ def replace_group(current, parent, group):
             for mod, prev in pairs:
                 if mod is None and prev is None:
                     continue
+                here, home = [next(m.parameters(), None) for m in (mod, prev)]
+                if None not in (here, home) and here.device != home.device:
+                    stack.callback(prev.to, home.device)
+                    prev.to(here.device)
 
                 def replace(module, args, out, target=prev):
                     return target(*args)
@@ -59,6 +76,8 @@ def write(matrix, x):
 
     Autocast is off here so that calibration and the edit hook share a precision.
     """
+    if isinstance(x, Reads):
+        return matrix.lift(x.values)
     with torch.autocast(device_type=x.device.type, enabled=False):
         if isinstance(matrix, Component):
             return matrix.apply(x)
@@ -124,6 +143,20 @@ def dose_energy(post, y, delta):
     return (post(y + delta) - post(y)).square().sum(-1)
 
 
+def write_energy(post, y, delta):
+    """dose_energy per prefix, exact where no output norm makes y matter.
+
+    The FP32 sum y + delta would round a small edit away before the difference.
+    """
+    if isinstance(post, nn.Identity):
+        return delta.double().square().sum(-1)
+    return dose_energy(post, y, delta)
+
+
+def reaches(requested, ceiling):
+    return requested <= ceiling + max(1e-12, 1e-4 * requested)
+
+
 def dose_grid(energy, maximum=128.0):
     """Resolve interior peaks before bisection, including beyond unit scale."""
     grid = [(0.0, 0.0)]
@@ -172,30 +205,55 @@ def match_scale(energy, target, *, maximum=128.0, grid=None):
 def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
     """calibrate(layer) replays the model under all earlier control edits.
 
-    It returns unnormalized y and read z at the registered calibration positions.
+    It returns unnormalized y and read z at the registered calibration positions,
+    or None and Reads if the layer has no output norm. Earlier controls change z,
+    so the scale of a later layer differs from the dose even without a norm.
     """
     sign = 1 if transplant else -1
     report = []
     with ExitStack() as stack:
         for (layer, control), target in zip(layers_and_controls, targets, strict=True):
+            requested = target.mean().item()
+            if not math.isfinite(requested) or requested < 0:
+                raise FloatingPointError("invalid target energy")
+            if requested == 0:
+                report.append(
+                    {
+                        "scale": 0.0,
+                        "matched": True,
+                        "energy": 0.0,
+                        "max_abs_mismatch": 0.0,
+                    }
+                )
+                continue
             y, z = calibrate(layer)
             delta = sign * write(control, z)
 
             def energies(a, layer=layer, y=y, delta=delta):
-                return dose_energy(layer.mlp_post, y, a * delta)
+                return write_energy(layer.mlp_post, y, a * delta)
 
             def mean_energy(a, energies=energies):
                 return energies(a).mean().item()
 
-            grid = dose_grid(mean_energy)
-            requested = target.mean().item()
-            ceiling = max(v for _, v in grid)
-            alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
+            if isinstance(layer.mlp_post, nn.Identity):
+                # The energy is quadratic in the scale.
+                unit = mean_energy(1.0)
+                if not math.isfinite(unit):
+                    raise FloatingPointError("nonfinite control energy")
+                ceiling = 128.0**2 * unit
+                alpha = min(128.0, math.sqrt(requested / unit)) if unit else 0.0
+            else:
+                grid = dose_grid(mean_energy)
+                ceiling = max(v for _, v in grid)
+                alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
+            actual = energies(alpha)
+            mismatch = actual - target.to(actual)
             report.append(
                 {
                     "scale": alpha,
-                    "matched": requested <= ceiling,
-                    "max_abs_mismatch": (energies(alpha) - target).abs().max().item(),
+                    "matched": reaches(requested, ceiling),
+                    "energy": actual.mean().item(),
+                    "max_abs_mismatch": mismatch.abs().max().item(),
                 }
             )
             stack.enter_context(edit(layer, control, alpha, transplant=transplant))
@@ -255,6 +313,8 @@ def triad(scores, rows, *, epsilon=0.03, **bootstrap):
     """scores[row][column] = (baseline, edit, full controls, within-U controls).
 
     Oriented columns are probabilities. Code is transfer only. Fluency is a guard.
+    A control may cost a tenth of the baseline, but never less than epsilon. A
+    column near zero would otherwise need a cost below the effect of interest.
     """
     if len(set(rows)) != 3:
         raise ValueError("triad needs three distinct concepts")
@@ -268,7 +328,9 @@ def triad(scores, rows, *, epsilon=0.03, **bootstrap):
             for space, control in [("full", full), ("within", within)]:
                 result = joint_bootstrap(base, edited, control, **bootstrap)
                 if col != "code":
-                    valid = result["control_cost"] <= 0.1 * base.mean().item()
+                    valid = result["control_cost"] <= max(
+                        0.1 * base.mean().item(), epsilon
+                    )
                     for interval in ("delta_ci", "eta_ci"):
                         lo, hi = result[interval]
                         valid &= (

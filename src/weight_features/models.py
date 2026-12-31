@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import re
 import tempfile
@@ -11,8 +12,12 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from .data import check_shards
 from .spectral import stiefel
 
+# Every listed repository needs an explicit step. The deduplicated runs are
+# separate uploads. No step of them is known to be corrupt, and the faults of
+# the other runs do not carry over.
 BAD_STEPS = {
     "EleutherAI/pythia-1b": {116000},
     "EleutherAI/pythia-2.8b": {
@@ -30,8 +35,16 @@ BAD_STEPS = {
         103000,
     },
     "EleutherAI/pythia-12b": {50000, 58000},
+    "EleutherAI/pythia-1b-deduped": set(),
+    "EleutherAI/pythia-2.8b-deduped": set(),
+    "EleutherAI/pythia-12b-deduped": set(),
 }
 LOSS_OUTLIERS = {35000, 36000, 44000, 49000, 51000, 59000}
+SHARDED = {"EleutherAI/pythia-2.8b", "EleutherAI/pythia-12b"}
+# FP32 weights above this size do not fit next to their activations on a GPU
+# with less memory than LARGE_VRAM.
+LARGE_MODEL = 8_000_000_000
+LARGE_VRAM = 60 << 30
 TOKENIZER_FILES = [
     "config.json",
     "tokenizer.json",
@@ -57,6 +70,21 @@ WEIGHT_FILES = [
     "model-*-of-*.safetensors",
     "model.safetensors.index.json",
 ]
+PICKLED_FILES = [
+    "pytorch_model.bin",
+    "pytorch_model-*-of-*.bin",
+    "pytorch_model.bin.index.json",
+]
+
+
+def check_step(repo, step, *, weights_only=False):
+    """Reject corrupt uploads. A step must identify the revision it describes."""
+    if step is not None and (type(step) is not int or step < 0):
+        raise ValueError(f"step must be a nonnegative integer for {repo}: {step!r}")
+    if repo in BAD_STEPS and (step is None or step in BAD_STEPS[repo]):
+        raise ValueError(f"missing or corrupt step for {repo}: {step}")
+    if repo == "EleutherAI/pythia-12b" and not weights_only and step in LOSS_OUTLIERS:
+        raise ValueError("excluded loss outlier")
 
 
 def snapshot(
@@ -65,10 +93,7 @@ def snapshot(
     """Offline by construction. Never silently accept a moving ref."""
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("require an immutable revision")
-    if repo in BAD_STEPS and (not isinstance(step, int) or step in BAD_STEPS[repo]):
-        raise ValueError(f"missing or corrupt step for {repo}: {step}")
-    if repo == "EleutherAI/pythia-12b" and not weights_only and step in LOSS_OUTLIERS:
-        raise ValueError("excluded loss outlier")
+    check_step(repo, step, weights_only=weights_only)
     from huggingface_hub import snapshot_download
 
     return Path(
@@ -93,10 +118,54 @@ def weight_files(root, repo):
             for f in files
         ):
             raise ValueError("invalid sharded index")
+        check_shards({"path": repo}, files, first=1)
         return [index] + [root / f for f in files]
-    if repo == "EleutherAI/pythia-2.8b":
-        raise ValueError("require verified shards for Pythia 2.8B")
+    if repo in SHARDED:
+        raise ValueError(f"require verified shards for {repo}")
     return [root / "model.safetensors"]
+
+
+def tensors(root, repo):
+    """Map each published tensor name to its local safetensors file."""
+    from safetensors import safe_open
+
+    owners = {}
+    for path in weight_files(root, repo):
+        if path.suffix == ".safetensors":
+            with safe_open(path, framework="pt") as stored:
+                owners.update(dict.fromkeys(stored.keys(), path))
+    return owners
+
+
+def parameter_count(root, repo):
+    """Count published entries from the file headers, without loading them."""
+    from safetensors import safe_open
+
+    total = 0
+    for path in {*tensors(root, repo).values()}:
+        with safe_open(path, framework="pt") as stored:
+            shapes = [stored.get_slice(x).get_shape() for x in list(stored.keys())]
+            total += sum(torch.Size(shape).numel() for shape in shapes)
+    return total
+
+
+def stored_write(spec, index):
+    """The released MLP write of one block, in its dtype and before canonical form."""
+    from safetensors import safe_open
+
+    owners = tensors(snapshot(**spec), spec["repo"])
+    pattern = re.compile(
+        rf"(?:.*\.)?(?:layers|h)\.{index}\.mlp"
+        r"\.(dense_4h_to_h|c_proj|down_proj)\.weight"
+    )
+    names = [name for name in owners if pattern.fullmatch(name)]
+    if len(names) != 1:
+        raise ValueError(f"no unique MLP write for layer {index} in {spec['repo']}")
+    with safe_open(owners[names[0]], framework="pt") as stored:
+        value = stored.get_tensor(names[0])
+    if not value.is_floating_point():
+        raise ValueError("the released MLP write is not a floating-point matrix")
+    return value
 
 
 def classifier_files(spec):
@@ -163,6 +232,8 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     For custom architectures pass a locally reviewed factory(directory) that
     consumes converted safetensors. No remote Python is run.
     """
+    if spec.get("weights_only"):
+        raise ValueError("a weights-only checkpoint cannot run a forward pass")
     root = snapshot(**spec, cache=cache)
     files = weight_files(root, spec["repo"])
     with tempfile.TemporaryDirectory() as tmp:
@@ -188,11 +259,83 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     for name, p in model.named_parameters():
         if not torch.isfinite(p).all():
             raise FloatingPointError(name)
-    return model.eval().float().to(device)
+    return place(model.eval().float(), device)
+
+
+def balanced(parameters, device):
+    """Whether FP32 weights of this size have to be split over the visible GPUs."""
+    device = torch.device(device)
+    if device.type != "cuda" or parameters <= LARGE_MODEL:
+        return False
+    if torch.cuda.get_device_properties(device).total_memory >= LARGE_VRAM:
+        return False
+    if torch.cuda.device_count() < 2:
+        raise RuntimeError(
+            f"{parameters / 1e9:.1f}B parameters need {parameters * 4 / 2**30:.0f} GiB "
+            "in FP32. Use one GPU with at least 60 GiB or two smaller ones."
+        )
+    return True
+
+
+def place(model, device):
+    """Move a model to its device, or over all visible GPUs if it is too large.
+
+    The split follows the "balanced" device map of transformers. It is applied
+    here because the inactive model of a pair waits on the CPU.
+    """
+    if not balanced(sum(p.numel() for p in model.parameters()), device):
+        return model.to(device)
+    from accelerate import dispatch_model, infer_auto_device_map
+    from accelerate.utils import get_balanced_memory
+
+    whole = list(getattr(model, "_no_split_modules", None) or [])
+    memory = get_balanced_memory(model, no_split_module_classes=whole)
+    memory["cpu"] = 0
+    chart = infer_auto_device_map(
+        model, max_memory=memory, no_split_module_classes=whole
+    )
+    if {"cpu", "disk"} & {str(target) for target in chart.values()}:
+        raise RuntimeError("the visible GPUs cannot hold this model in FP32")
+    return dispatch_model(model, device_map=chart)
+
+
+def evict(model):
+    """Return a model to the CPU and remove any split over several GPUs."""
+    if getattr(model, "hf_device_map", None):
+        from accelerate.hooks import remove_hook_from_submodules
+
+        remove_hook_from_submodules(model)
+        del model.hf_device_map
+    # A dispatched model wraps its own method to warn about moves.
+    nn.Module.to(model, "cpu")
+    if torch.cuda.is_initialized():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+class Slot:
+    """Keep at most one model on the accelerator. Without a device nothing moves."""
+
+    def __init__(self, device=None):
+        self.device = device
+        self.model = None
+
+    def use(self, model):
+        if self.device is not None and model is not self.model:
+            self.clear()
+            place(model, self.device)
+            self.model = model
+        return model
+
+    def clear(self):
+        if self.model is not None:
+            evict(self.model)
+            self.model = None
 
 
 @torch.no_grad()
-def verify_parent(parent, step0):
+def verify_parent(parent, step0, device=None):
+    """Compare all weights where they are, then probe one model at a time."""
     if getattr(parent.config, "use_parallel_residual", None) != getattr(
         step0.config, "use_parallel_residual", None
     ):
@@ -220,9 +363,12 @@ def verify_parent(parent, step0):
             logits = model(ids, output_attentions=True, use_cache=False).logits.float()
         if not torch.isfinite(logits).all():
             raise ValueError("nonfinite parent probe")
-        return logits
+        return logits.cpu()
 
-    if not torch.allclose(probe(parent), probe(step0), atol=1e-6, rtol=1e-5):
+    slot = Slot(device)
+    logits = [probe(slot.use(model)) for model in (parent, step0)]
+    slot.clear()
+    if not torch.allclose(*logits, atol=1e-6, rtol=1e-5):
         raise ValueError("stage step0 forward logits differ from parent")
 
 
@@ -369,6 +515,13 @@ class Layer:
                 if module.bias is not None:
                     module.bias.mul_(scale)
                 norm.variance_epsilon *= scale**2
+
+
+def check_layers(model, indices):
+    """Negative indices would silently select a layer from the end."""
+    depth = len(layers(model))
+    if any(type(i) is not int or not 0 <= i < depth for i in indices):
+        raise ValueError(f"layer out of range for a model of {depth} layers")
 
 
 def layers(model):

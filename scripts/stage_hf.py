@@ -7,11 +7,13 @@ import json
 import os
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urljoin
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import torch
 import yaml
 from huggingface_hub.constants import HF_HUB_CACHE
 from huggingface_hub.file_download import repo_folder_name
@@ -20,15 +22,24 @@ from huggingface_hub.utils import filter_repo_objects, validate_repo_id
 from weight_features.data import (
     CONTENT,
     RISK_SOURCE,
+    check_shards,
     source_files,
     stage_dir,
     validate_revision,
 )
-from weight_features.models import TOKENIZER_FILES, WEIGHT_FILES
+from weight_features.models import (
+    PICKLED_FILES,
+    TOKENIZER_FILES,
+    VOCABULARIES,
+    WEIGHT_FILES,
+    check_step,
+)
 from weight_features.pipeline import (
+    active_classifiers,
     atomic,
     checkpoint_keys,
     configure,
+    file_hash,
     stage_training,
 )
 
@@ -108,12 +119,151 @@ def download(hub, url, path, info, prompt_only=False):
             tmp.unlink(missing_ok=True)
 
 
-def stage(hub, spec, *, tokenizer=False, weights=False, shards=1, dry_run=False):
+def published_weights(names, repo):
+    """Choose one complete weight set, preferring safetensors over pickles."""
+    if "model.safetensors.index.json" in names:
+        return [
+            name
+            for name in names
+            if name != "model.safetensors" and not name.startswith("pytorch_model")
+        ]
+    pickled = {name for name in names if name.startswith("pytorch_model")}
+    if "model.safetensors" in names:
+        return [name for name in names if name not in pickled]
+    if "pytorch_model.bin.index.json" in pickled:
+        pickled.discard("pytorch_model.bin")
+    elif "pytorch_model.bin" in pickled:
+        pickled = {"pytorch_model.bin"}
+    else:
+        raise ValueError(f"no weights for {repo}")
+    return [
+        name
+        for name in names
+        if name in pickled or not name.startswith("pytorch_model")
+    ]
+
+
+def read_pickle(path):
+    """Load tensors with the restricted unpickler, which runs no code."""
+    # Files older than the zip format cannot be mapped into memory.
+    return torch.load(
+        path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path)
+    )
+
+
+def convert(root, repo):
+    """Rewrite verified pickled shards as safetensors that the loader accepts.
+
+    The restricted unpickler builds tensors only and runs no code. The index is
+    written last, so an interrupted conversion is never mistaken for a complete
+    one. conversion.json records the source and result hashes.
+    """
+    from safetensors.torch import save_file
+
+    index = root / "pytorch_model.bin.index.json"
+    if index.is_file():
+        chart = json.loads(index.read_text())["weight_map"]
+        sources = sorted(set(chart.values()))
+        if any(Path(x).name != x or not x.endswith(".bin") for x in sources):
+            raise ValueError("invalid pickled index")
+        check_shards({"path": repo}, sources, first=1)
+        names = {
+            x: x.replace("pytorch_model", "model").removesuffix(".bin") + ".safetensors"
+            for x in sources
+        }
+    else:
+        chart, sources = None, ["pytorch_model.bin"]
+        names = {sources[0]: "model.safetensors"}
+    written, total, record = {}, 0, {}
+    for source in sources:
+        state = read_pickle(root / source)
+        if not isinstance(state, dict) or not state:
+            raise ValueError(f"{source} holds no state dict")
+        expected = (
+            None if chart is None else {k for k, v in chart.items() if v == source}
+        )
+        if expected is not None and set(state) != expected:
+            raise ValueError(f"{source} does not hold the tensors of its index")
+        for name, value in state.items():
+            if not isinstance(value, torch.Tensor) or name in written:
+                raise ValueError(f"invalid entry {name} in {source}")
+            if value.is_floating_point() and not torch.isfinite(value).all():
+                raise FloatingPointError(name)
+            # Tied or sliced tensors share storage, which safetensors rejects.
+            state[name] = value.clone().contiguous()
+            written[name] = names[source]
+            total += value.numel() * value.element_size()
+        with tempfile.NamedTemporaryFile(
+            dir=root, suffix=".partial", delete=False
+        ) as output:
+            tmp = Path(output.name)
+        try:
+            save_file(state, tmp, metadata={"format": "pt"})
+            check = {k: (v.dtype, v.shape) for k, v in state.items()}
+            del state
+            verify_file(tmp, root / source, check)
+            os.replace(tmp, root / names[source])
+        finally:
+            tmp.unlink(missing_ok=True)
+        record[source] = {
+            "sha256": file_hash(root / source),
+            "file": names[source],
+            "file_sha256": file_hash(root / names[source]),
+        }
+    atomic(root / "conversion.json", record)
+    if chart is not None:
+        atomic(
+            root / "model.safetensors.index.json",
+            {"metadata": {"total_size": total}, "weight_map": written},
+        )
+
+
+def verify_file(path, source, expected):
+    """Compare the written file with a fresh read of the pickled original."""
+    from safetensors import safe_open
+
+    original = read_pickle(source)
+    with safe_open(path, framework="pt") as stored:
+        if set(stored.keys()) != set(expected):
+            raise ValueError("converted tensor names differ")
+        for name, (dtype, shape) in expected.items():
+            value = stored.get_tensor(name)
+            if (value.dtype, value.shape) != (dtype, shape) or not torch.equal(
+                value, original[name]
+            ):
+                raise ValueError(f"converted tensor differs: {name}")
+
+
+def converted(root):
+    """Whether an earlier run finished converting this snapshot."""
+    path = root / "conversion.json"
+    if not path.is_file():
+        return False
+    record = json.loads(path.read_text())
+    sharded = (root / "pytorch_model.bin.index.json").is_file()
+    return all((root / row["file"]).is_file() for row in record.values()) and (
+        not sharded or (root / "model.safetensors.index.json").is_file()
+    )
+
+
+def stage(
+    hub,
+    spec,
+    *,
+    tokenizer=False,
+    weights=False,
+    classifier=False,
+    shards=1,
+    dry_run=False,
+):
     dataset = "path" in spec
     kind = "dataset" if dataset else "model"
     repo = spec["path" if dataset else "repo"]
     validate_repo_id(repo)
     validate_revision(spec)
+    if weights:
+        # Loss outliers may be staged for comparisons of weights alone.
+        check_step(repo, spec.get("step"), weights_only=True)
     rev = spec["revision"]
     with hub.open(f"{HUB}api/{kind}s/{repo}/revision/{rev}?blobs=true") as response:
         meta = json.load(response)
@@ -136,8 +286,9 @@ def stage(hub, spec, *, tokenizer=False, weights=False, shards=1, dry_run=False)
             if any(not name.endswith(".jsonl") for name in selected):
                 raise ValueError("PKU requires prompt-only JSONL streaming")
     else:
+        tokenizer = tokenizer or classifier
         allow_patterns = (TOKENIZER_FILES if tokenizer else []) + (
-            WEIGHT_FILES if weights else []
+            [*WEIGHT_FILES, *PICKLED_FILES] if weights or classifier else []
         )
         selected = sorted(
             filter_repo_objects(
@@ -145,15 +296,18 @@ def stage(hub, spec, *, tokenizer=False, weights=False, shards=1, dry_run=False)
                 allow_patterns=allow_patterns,
             )
         )
-        if "config.json" not in selected or (
-            tokenizer and "tokenizer.json" not in selected
-        ):
+        # A classifier may publish any complete vocabulary that transformers reads.
+        vocabulary = (
+            any(files <= set(selected) for files in VOCABULARIES)
+            if classifier
+            else "tokenizer.json" in selected
+        )
+        if "config.json" not in selected or (tokenizer and not vocabulary):
             raise ValueError(f"missing config or tokenizer for {repo}")
-        if weights:
-            if "model.safetensors.index.json" in selected:
-                selected = [name for name in selected if name != "model.safetensors"]
-            elif "model.safetensors" not in selected:
-                raise ValueError(f"no safetensors for {repo} at {rev}")
+        if weights or classifier:
+            selected = published_weights(selected, f"{repo} at {rev}")
+            if classifier and any("index.json" in name for name in selected):
+                raise ValueError(f"sharded classifiers are not supported: {repo}")
     if not selected:
         raise ValueError(f"no matching files for {repo}")
     for name in selected:
@@ -171,6 +325,42 @@ def stage(hub, spec, *, tokenizer=False, weights=False, shards=1, dry_run=False)
             )
     if dataset and not dry_run:
         atomic(stage_dir(spec) / "shards.json", selected)
+    # Classifiers keep their pickles, which load_classifier reads with the same
+    # restricted unpickler. Language models are only loaded from safetensors.
+    pickled = not dataset and any(name.startswith("pytorch_model") for name in selected)
+    if weights and pickled and not dry_run and not converted(root):
+        convert(root, repo)
+
+
+def model_specs(args, cfg):
+    """Checkpoints to stage: the measured pair and, by default, every stage.
+
+    An explicit stage or revision restricts the transfer to that pair.
+    """
+    commands = ("sanity", "track") if args.only in ("models", "all") else (args.only,)
+    specs = [
+        cfg[key]
+        for command in commands
+        if command != "tokenizer"
+        for key in checkpoint_keys(command, cfg)
+    ]
+    chosen = args.stage or args.parent_revision or args.target_revision
+    if args.only in ("models", "all") and not chosen:
+        raw = yaml.safe_load(args.config.read_text())
+        rows = [*raw.get("stages", {}).values()]
+        shared = raw.get("shared_targets", {}).values()
+        rows += [row for row in shared if isinstance(row, dict)]
+        specs += [
+            row[key]
+            for row in rows
+            for key in ("parent", "step0", "target")
+            if key in row
+        ]
+    unique = []
+    for spec in specs:
+        if spec not in unique:
+            unique.append(spec)
+    return unique
 
 
 def main():
@@ -179,6 +369,8 @@ def main():
     parser.add_argument("--stage")
     parser.add_argument("--parent-revision")
     parser.add_argument("--target-revision")
+    parser.add_argument("--parent-step", type=int)
+    parser.add_argument("--target-step", type=int)
     parser.add_argument(
         "--only",
         choices=("all", "datasets", "models", "tokenizer", "sanity", "track"),
@@ -189,20 +381,18 @@ def main():
     args = parser.parse_args()
     if args.shards < 1:
         parser.error("positive shard count required")
-    cfg = configure(args.config, args.stage, args.parent_revision, args.target_revision)
+    cfg = configure(
+        args.config,
+        args.stage,
+        args.parent_revision,
+        args.target_revision,
+        args.parent_step,
+        args.target_step,
+    )
     hub = PoliteHub()
     if args.only != "datasets":
         tokenizer = cfg["tokenizer"]
-        commands = (
-            ("sanity", "track") if args.only in ("models", "all") else (args.only,)
-        )
-        keys = [
-            key
-            for command in commands
-            if command != "tokenizer"
-            for key in checkpoint_keys(command, cfg)
-        ]
-        models = [cfg[key] for key in keys]
+        models = model_specs(args, cfg)
         for i, spec in enumerate([tokenizer, *models]):
             if spec not in [tokenizer, *models][:i]:
                 stage(
@@ -212,6 +402,9 @@ def main():
                     weights=spec in models,
                     dry_run=args.dry_run,
                 )
+        if args.only in ("models", "all"):
+            for spec in active_classifiers(cfg).values():
+                stage(hub, spec, classifier=True, dry_run=args.dry_run)
     if args.only in ("all", "datasets"):
         catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
         training = stage_training(cfg)["key"]

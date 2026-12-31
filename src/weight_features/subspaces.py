@@ -49,12 +49,22 @@ def population(domains, axis):
 
 
 def content_contrast(y, tokens, domains, axis):
-    """Harmonic token weights, equal on both sides."""
+    """Contrast one content domain with its fixed background population."""
     keep = population(domains, axis)
-    if not keep.all():
-        y, tokens, domains = y[keep], tokens[keep], domains[keep]
-    _, idx = torch.unique(tokens, return_inverse=True)
     mask = domains == axis
+    if not keep.all():
+        y, tokens, mask = y[keep], tokens[keep], mask[keep]
+    return token_contrast(y, tokens, mask)
+
+
+def token_contrast(y, tokens, mask):
+    """Second moments of rows in mask minus the others, within last tokens.
+
+    Both sides are centered on the token means of the rows outside mask and share
+    harmonic token weights. The caller selects the population, because the
+    exclusion of math from code has no counterpart in a two-pole attribute.
+    """
+    _, idx = torch.unique(tokens, return_inverse=True)
     count = torch.bincount(idx)
     a = torch.bincount(idx[mask], minlength=len(count))
     b = count - a
@@ -106,12 +116,22 @@ class Component:
     def matrix(self):
         return self.q @ self.read
 
+    def coordinates(self, x):
+        """FP64 reads, which every control of this component shares."""
+        return x.double() @ self.read.double().T
+
+    def lift(self, reads):
+        return (reads @ self.q.double().T).float()
+
     def apply(self, x):
         """The FP32 edit vectors (x @ read.T) @ q.T, accumulated in FP64.
 
         The dense FP32 product loses the energy match when z @ read.T cancels.
         """
-        return ((x.double() @ self.read.double().T) @ self.q.double().T).float()
+        return self.lift(self.coordinates(x))
+
+    def to(self, device):
+        return Component(self.q.to(device), self.read.to(device), self.gap)
 
 
 def orthonormal(q, read, gap, like):

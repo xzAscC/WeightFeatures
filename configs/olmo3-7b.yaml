@@ -31,3 +31,53 @@ parent:
 target:
   repo: allenai/Olmo-3-1025-7B
   revision: a81bae42db3975be1671e27b9c9a56da1a9f980f
+# Post-training stages. The model cards state these parents, but no repository
+# publishes a step zero, so results label them documented_only.
+stages:
+  think_sft:
+    parent: &base
+      repo: allenai/Olmo-3-1025-7B
+      revision: a81bae42db3975be1671e27b9c9a56da1a9f980f
+    target: &think_sft
+      repo: allenai/Olmo-3-7B-Think-SFT
+      revision: 6ff857587e040d6d523a3d5f3a56e918f5401d66
+  think_dpo:
+    parent: *think_sft
+    target: &think_dpo
+      repo: allenai/Olmo-3-7B-Think-DPO
+      revision: 7b18bf927b430ff06376fdfa5610eb3b1b6a5c38
+  # The RLVR stage is published as the final Think release.
+  think_rlvr:
+    parent: *think_dpo
+    target:
+      repo: allenai/Olmo-3-7B-Think
+      revision: d97e442d7cc678210054dbcc9b440894d62c89a4
+  rl_zero_math:
+    triad: &rl_zero [math, qa, if]
+    parent: *base
+    target:
+      repo: allenai/Olmo-3-7B-RL-Zero-Math
+      revision: dee26a4074b88215cd1326472e1ab14d0259d892
+  rl_zero_general:
+    triad: *rl_zero
+    parent: *base
+    target:
+      repo: allenai/Olmo-3-7B-RL-Zero-General
+      revision: 24e5814cb36944d3eb36a49679d02c2b3bb46195
+  rl_zero_if:
+    triad: *rl_zero
+    parent: *base
+    target:
+      repo: allenai/Olmo-3-7B-RL-Zero-IF
+      revision: 3cae007c5324a9a06ee6780f03b848bc7b8fd440
+  rl_zero_code:
+    triad: *rl_zero
+    parent: *base
+    target:
+      repo: allenai/Olmo-3-7B-RL-Zero-Code
+      revision: a961af69d75f9c52b3ae4db7b1664d890229b7ca
+# These rows form the triad of a shared transplant into the released base.
+shared_targets:
+  math: rl_zero_math
+  qa: rl_zero_general
+  if: rl_zero_if

@@ -24,7 +24,9 @@ datasets: datasets.yaml
 # All three GRPO prompt sets are pinned and excluded from every split.
 stage_training_key: stage-training
 stage_training_coverage: verified
-# Score 40 greedy tokens with the classifier that rewarded each GRPO stage.
+# Score 40 greedy tokens with the classifier that rewarded each GRPO stage. Each
+# score rises along the direction of training. The toxicity run is published as
+# "neg", but its checkpoints moved from p(toxic) = 0.01 to above 0.99.
 classifiers:
   formality:
     repo: s-nlp/roberta-base-formality-ranker
@@ -42,7 +44,7 @@ classifiers:
     repo: s-nlp/roberta_toxicity_classifier
     revision: 048c25bb1e199b98802784f96325f4840f22145d
     positive_label: toxic
-    negative_reward: true
+    negative_reward: false
     tokens: 40
 initial:
   repo: EleutherAI/pythia-70m-deduped
@@ -59,10 +61,6 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-formality-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: 158cf517ccc0fb32b53f4d7c47daab089de03f2d
-    classifier:
-      repo: s-nlp/roberta-base-formality-ranker
-      revision: db9388f420a835ad49c45840adc9850a52240627
-      negative_reward: false
   sentiment:
     step0:
       repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
@@ -70,10 +68,6 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: 16cd01c572cef9d53bcd813f59a4d1baf33005de
-    classifier:
-      repo: lvwerra/distilbert-imdb
-      revision: 0fc02cd68445b599a9cb2da2368050e7fb31d29a
-      negative_reward: false
   toxicity:
     step0:
       repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
@@ -81,7 +75,8 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: b8774921d31c4d34ff9841b612d6604f25cd2ff6
-    classifier:
-      repo: s-nlp/roberta_toxicity_classifier
-      revision: 048c25bb1e199b98802784f96325f4840f22145d
-      negative_reward: true
+# Each row takes its own endpoint of the same released parent.
+shared_targets:
+  formality: formality
+  sentiment: sentiment
+  toxicity: toxicity

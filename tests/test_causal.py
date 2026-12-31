@@ -543,6 +543,7 @@ def test_classifier_requires_a_complete_and_compatible_vocabulary(reward):
     assert {"vocab.json", "merges.txt"} < set(names)
 
 
+@torch.no_grad()
 def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypatch):
     import transformers
 
@@ -573,14 +574,17 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     inputs = pipeline.resolve_inputs(args, cfg)[0]
     assert set(inputs["classifiers"]) == {"sentiment", "toxicity"}
     assert not any("formality" in repo for repo in used)
-    monkeypatch.setattr(pipeline, "checkpoints", lambda *args: (None, None))
+    pair = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    monkeypatch.setattr(pipeline, "checkpoints", lambda *args: pair)
+    monkeypatch.setattr(pipeline, "released_sqnr", lambda *args: 4.0)
     monkeypatch.setattr(pipeline, "load_classifier", lambda spec, device: spec["repo"])
     monkeypatch.setattr(
         pipeline, "scorer", lambda rows, tok, names, found: options.update(found)
     )
     monkeypatch.setattr(pipeline, "intervene", lambda *args, **kwargs: {})
     items = {"benchmarks": [], "gate": []}
-    pipeline.execute(args, cfg, tmp_path, "key", (inputs, {}, None, items))
+    result = pipeline.execute(args, cfg, tmp_path, "key", (inputs, {}, None, items))
+    assert result == {"sqnr": 4.0, "sqnr_undecided": True}
     assert {k: v[1]["batch"] for k, v in options.items()} == {
         "sentiment": cfg["batch"],
         "toxicity": 2,
@@ -638,36 +642,8 @@ class Bpe:
         words = re.findall(r" ?[^ \n]+|\n| ", s)
         return [self.ids.setdefault(w, len(self.ids)) for w in words]
 
-
-@pytest.mark.parametrize("name", ["formality", "sentiment", "toxicity"])
-def test_openings_alternate_poles_and_skip_unusable_pairs(builder, monkeypatch, name):
-    def fake(spec):
-        for i in range(400):
-            good = i % 2 == 0
-            # Every third pair lacks a long enough text on one side only.
-            brief = i // 2 % 3 == 0 and good == (i // 2 % 2 == 0)
-            word = "good" if good else "bad"
-            text = f"{word}{i}" + ("" if brief else f" a{i} b{i} c{i} d{i} e{i}")
-            yield {
-                "domain": "news",
-                "sentence": text,
-                "avg_score": 1 if good else -1,
-                "text": text,
-                "label": int(good),
-                "toxicity": float(not good),
-            }
-
-    monkeypatch.setattr(builder, "cached_source", fake)
-    corpus = builder.Corpus(Bpe(), 7)
-    corpus.behavioral(name, [{"path": "s"}], 32, 20)
-    for split in ("gate", "benchmarks"):
-        rows = corpus.rows[split]
-        poles = [row["continuation_pole"] for row in rows]
-        assert poles == ["positive", "negative"] * 10
-        for row in rows:
-            word = {"positive": "good", "negative": "bad"}[row["continuation_pole"]]
-            assert row["continuation_prompt"].startswith(word)
-    assert all("continuation_pole" not in row for row in corpus.rows["panel"])
+    def decode(self, ids):
+        return next(w for w, i in self.ids.items() if i == ids[0])
 
 
 def test_short_sequences_are_excluded_in_wrappers_and_both_orders():

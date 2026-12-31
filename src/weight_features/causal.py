@@ -1,10 +1,19 @@
 """Freeze edits on discovery/replication, calibrate, then score held-out items."""
 
+import base64
 from collections import defaultdict
 
 import torch
 
-from .data import CONTENT, REFUSAL, SPLITS, Panel, digest
+from .data import (
+    ATTRIBUTES,
+    CONTENT,
+    REFUSAL,
+    SPLITS,
+    Panel,
+    digest,
+    token_stratified,
+)
 from .evaluation import behavior, choice_scores, continuation_scores
 from .experiments import coordinates, draw_blocks, run_model
 from .interventions import (
@@ -22,12 +31,12 @@ from .models import layers
 from .selectivity import holm
 from .spectral import stiefel, svd
 from .subspaces import (
-    content_contrast,
     fit,
+    group_means,
     orthonormal,
     paired_contrast,
-    population,
     remove_shared,
+    token_contrast,
 )
 
 # About four times the largest tie error seen on small, cancelling panels.
@@ -41,16 +50,16 @@ def statistic(sample, name, y, shuffle=None):
 
 
 def contrast(sample, name, y, shuffle):
-    if name in CONTENT:
-        domains = sample.domains
-        tokens = sample.axis(name).tokens
+    if token_stratified(name):
+        axis = sample.axis(name)
+        label, tokens, keep = axis.label, axis.tokens, axis.keep
         if shuffle is not None:
-            domains = domains.clone()
-            keep = population(domains, CONTENT.index(name))
+            # Move labels of the population only within one last token.
+            label = label.clone()
             for t in tokens.unique():
                 idx = torch.where((tokens == t) & keep)[0]
-                domains[idx] = domains[idx[torch.randperm(len(idx), generator=shuffle)]]
-        return content_contrast(y, tokens, domains, CONTENT.index(name))
+                label[idx] = label[idx[torch.randperm(len(idx), generator=shuffle)]]
+        return token_contrast(y[keep], tokens[keep], label[keep])
     templates = sample.templates
     half = torch.zeros_like(templates)
     # Random halves are frozen across null draws and both F orientations.
@@ -69,14 +78,148 @@ def direct(key, compute):
     return compute()
 
 
+def scoped(save, *scope):
+    """Keep shards of different targets or layers apart in one result folder."""
+    tag = digest(list(scope))[:16]
+
+    def named(key, compute):
+        kind, _, rest = key.partition("-")
+        return save(f"{kind}-{tag}-{rest}", compute)
+
+    return named
+
+
+def sample_splits(panels, name):
+    population = "content" if name in CONTENT else name
+    return [panels[population, split] for split in SPLITS[:2]]
+
+
 def null_blocks(cfg, label, seed, device, compute, save):
     for start in range(0, cfg["eval"], cfg["pool_block"]):
 
         def block(start=start):
             rng = torch.Generator(device=device).manual_seed(seed + start)
-            return compute(rng, min(cfg["pool_block"], cfg["eval"] - start))
+            return compute(rng, min(cfg["pool_block"], cfg["eval"] - start), start)
 
         yield from save(f"{label}-{start}", block)
+
+
+def retained(u, q):
+    """Trace target coordinates of a left basis as it is stored."""
+    return (u.double().T @ q.double()).cpu()
+
+
+def stiefel_null(
+    model,
+    index,
+    spec,
+    panels,
+    name,
+    cfg,
+    ranks,
+    role,
+    save,
+    *,
+    fit_model=None,
+    bases=None,
+    keep=False,
+):
+    """D2 traces of Haar refits at each requested rank, with one row per draw.
+
+    The refits use the discovery split of fit_model. With keep, rows also hold
+    their leading eigenvectors. Passing these back as bases evaluates the same
+    refits on another model without loading fit_model again.
+    """
+    if fit_model is None:
+        fit_model = model
+    layer = layers(model)[index]
+    samples = sample_splits(panels, name)
+    scale = spec.s.double().cpu()
+    top = max(ranks)
+
+    def block(rng, count, start):
+        # A generator bounds the bases alive in one forward pass.
+        vs = (stiefel(*spec.v.shape, rng) for _ in range(count))
+        if bases is not None:
+            draws = draw_blocks(model, layer, samples[1:], vs, cfg, None)
+        elif fit_model is model:
+            draws = draw_blocks(model, layer, samples, vs, cfg, None)
+        else:
+            vs = list(vs)
+            source = layers(fit_model)[index]
+            draws = (
+                fitted + tested
+                for fitted, tested in zip(
+                    draw_blocks(fit_model, source, samples[:1], vs, cfg, None),
+                    draw_blocks(model, layer, samples[1:], vs, cfg, None),
+                    strict=True,
+                )
+            )
+        rows = []
+        for i, draw in enumerate(draws, start):
+            *a0, b0 = [
+                statistic(p, name, x * scale)
+                for p, (x, _) in zip(samples[-len(draw) :], draw, strict=True)
+            ]
+            lead = (
+                bases[i]
+                if bases is not None
+                else torch.linalg.eigh(a0[0]).eigenvectors[:, -top:]
+            )
+            traces = []
+            for m in ranks:
+                q = spec.u.double() @ lead[:, -m:].to(spec.u.device)
+                # Null bases take the same QR and FP32 storage as the component.
+                null = orthonormal(q, q.new_empty(m, 0), 0.0, spec.u)
+                c0 = retained(spec.u, null.q)
+                traces.append(float((c0.T @ b0 @ c0).trace()))
+            rows.append([traces, pack_tensor(lead)] if keep else [traces])
+        return rows
+
+    seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
+    shape = f"{ranks[0]}to{top}" if len(ranks) > 1 else top
+    label = f"stiefel-{role}-{index}-{name}-{shape}"
+    return list(null_blocks(cfg, label, seed, spec.v.device, block, save))
+
+
+def verdict(u, q, b, null):
+    """Compare a stored left basis with null traces of the same rank."""
+    m = q.size(1)
+    coords = retained(u, q)
+    trace = float((coords.T @ b @ coords).trace())
+    threshold = torch.tensor(null, dtype=torch.double).quantile(0.95).item()
+    # FP32 projections round differently with the block width. Traces can cancel,
+    # so ties are judged against their largest possible value, m * ||b||_2.
+    tol = TIE * m * torch.linalg.matrix_norm(b, 2).item()
+    validated = trace > threshold + tol
+    # Ties count against the component here as well.
+    p = (1 + sum(draw + tol >= trace for draw in null)) / (1 + len(null))
+    return {"trace": trace, "null95": threshold, "p": p, "validated": validated}
+
+
+def pack_tensor(x):
+    """Exact JSON form of a small tensor."""
+    x = x.detach().cpu().contiguous()
+    data = base64.b64encode(x.numpy().tobytes()).decode()
+    return {"dtype": str(x.dtype).removeprefix("torch."), "shape": [*x.shape]} | {
+        "data": data
+    }
+
+
+def unpack_tensor(row):
+    data = bytearray(base64.b64decode(row["data"]))
+    dtype = getattr(torch, row["dtype"])
+    if not data:
+        return torch.empty(row["shape"], dtype=dtype)
+    return torch.frombuffer(data, dtype=dtype).reshape(row["shape"])
+
+
+def replication(model, index, spec, panels, name, cfg):
+    """The D2 contrast in the left singular coordinates of spec."""
+    samples = sample_splits(panels, name)[1:]
+    layer = layers(model)[index]
+    x = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0][0][0]
+    return statistic(samples[0], name, x * spec.s.double().cpu())
 
 
 def validate_component(
@@ -97,83 +240,54 @@ def validate_component(
     Null directions are refitted on fit_model, which must be the model whose
     discovery split selected the component, and evaluated on model.
     """
-    if fit_model is None:
-        fit_model = model
-    layer = layers(model)[index]
-    samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
-    m = comp.q.size(1)
-    scale = spec.s.double().cpu()
     if b is None:
-        x = coordinates(model, layer, samples[1:], [spec.v], cfg, None)[0][0][0][0]
-        b = statistic(samples[1], name, x * scale)
-    u = spec.u.double()
-
-    def retained(q):
-        """Trace target coordinates of a left basis as it is stored."""
-        return (u.T @ q.double()).cpu()
-
-    coords = retained(comp.q)
-    trace = float((coords.T @ b @ coords).trace())
-
-    def stiefel_block(rng, count):
-        vs = [stiefel(*spec.v.shape, rng) for _ in range(count)]
-        null = []
-        if fit_model is model:
-            draws = draw_blocks(model, layer, samples, vs, cfg, None)
-        else:
-            source = layers(fit_model)[index]
-            draws = (
-                fitted + tested
-                for fitted, tested in zip(
-                    draw_blocks(fit_model, source, samples[:1], vs, cfg, None),
-                    draw_blocks(model, layer, samples[1:], vs, cfg, None),
-                    strict=True,
-                )
-            )
-        for draw in draws:
-            a0, b0 = [
-                statistic(p, name, x * scale)
-                for p, (x, _) in zip(samples, draw, strict=True)
-            ]
-            q = u @ torch.linalg.eigh(a0).eigenvectors[:, -m:].to(u.device)
-            # Null bases take the same QR and FP32 storage as the component.
-            c0 = retained(orthonormal(q, q.new_empty(m, 0), 0.0, spec.u).q)
-            null.append(float((c0.T @ b0 @ c0).trace()))
-        return null
-
-    seed = int(digest([cfg["seed"], index, name, "stiefel"])[:15], 16)
-    label = f"stiefel-{role}-{index}-{name}-{m}"
-    null = list(null_blocks(cfg, label, seed, spec.v.device, stiefel_block, save))
-    threshold = torch.tensor(null, dtype=torch.double).quantile(0.95).item()
-    # FP32 projections round differently with the block width. Traces can cancel,
-    # so ties are judged against their largest possible value, m * ||b||_2.
-    tol = TIE * m * torch.linalg.matrix_norm(b, 2).item()
-    validated = trace > threshold + tol
-    # Ties count against the component here as well.
-    p = (1 + sum(draw + tol >= trace for draw in null)) / (1 + len(null))
-    return {"trace": trace, "null95": threshold, "p": p, "validated": validated}
+        b = replication(model, index, spec, panels, name, cfg)
+    ranks = [comp.q.size(1)]
+    null = stiefel_null(
+        model, index, spec, panels, name, cfg, ranks, role, save, fit_model=fit_model
+    )
+    return verdict(spec.u, comp.q, b, [traces[0] for (traces,) in null])
 
 
 def component(model, index, spec, panels, name, cfg, *, save=direct):
     """Rank from label permutations, then D2 trace compared with Stiefel fits."""
+    comp, info, b = propose(model, index, spec, panels, name, cfg, save=save)
+    if comp is None:
+        return None, info
+    test = validate_component(
+        model, index, spec, panels, name, cfg, comp, "current", save, b
+    )
+    return comp if test["validated"] else None, {**info, **test}
+
+
+def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=False):
+    """Fit one component on discovery and return its D2 contrast untested.
+
+    With only_context, a layer that sees nothing but the last token is reported
+    as such. Its within-token residuals are rounding noise.
+    """
     empty = {"rank": 0, "validated": False}
     if not len(spec.s):
-        return None, {**empty, "reason": "no update"}
+        return None, {**empty, "reason": "no update"}, None
     layer = layers(model)[index]
-    samples = [panels["content" if name in CONTENT else name, s] for s in SPLITS[:2]]
+    samples = sample_splits(panels, name)
     seed = int(digest([cfg["seed"], index, name])[:15], 16)
     observed = coordinates(model, layer, samples, [spec.v], cfg, None)[0][0]
     scale = spec.s.double().cpu()
     y = observed[0][0] * scale
+    if only_context:
+        residual = y - group_means(y, samples[0].axis(name).tokens)
+        if residual.square().sum() <= 1e-10 * y.square().sum():
+            return None, {**empty, "reason": "no contextual variation"}, None
     try:
         a = statistic(samples[0], name, y)
         b = statistic(samples[1], name, observed[1][0] * scale)
     except ValueError as exc:
         if str(exc) not in ("no matched tokens", "template missing a split"):
             raise
-        return None, {**empty, "reason": str(exc)}
+        return None, {**empty, "reason": str(exc)}, None
 
-    def permutation(rng, count):
+    def permutation(rng, count, start):
         return [
             torch.linalg.eigvalsh(statistic(samples[0], name, y, rng)).flip(0).tolist()
             for _ in range(count)
@@ -184,11 +298,8 @@ def component(model, index, spec, panels, name, cfg, *, save=direct):
     comp = fit(spec, a, torch.tensor(eigen, dtype=torch.double))
     m = comp.q.size(1)
     if not m:
-        return None, empty
-    test = validate_component(
-        model, index, spec, panels, name, cfg, comp, "current", save, b
-    )
-    return comp if test["validated"] else None, {"rank": m, "gap": comp.gap, **test}
+        return None, empty, None
+    return comp, {"rank": m, "gap": comp.gap}, b
 
 
 def scorer(rows, tokenizer, names, classifiers=None):
@@ -207,10 +318,15 @@ def scorer(rows, tokenizer, names, classifiers=None):
     def score(model):
         values = {}
         for name in names:
+            if name in ATTRIBUTES and name not in classifiers:
+                raise ValueError(f"{name} needs its reward classifier")
             if name in classifiers and items[name]:
                 classifier, options = classifiers[name]
+                # The document itself is never a prompt for its own attribute.
                 prompts = [
-                    row.get("continuation_prompt", row.get("text"))
+                    row.get("continuation_prompt")
+                    if name in ATTRIBUTES
+                    else row.get("continuation_prompt", row.get("text"))
                     for row in items[name]
                 ]
                 if None in prompts:
@@ -252,6 +368,15 @@ def fixture_score(
     return {name: logits[:, j].sigmoid().cpu() for j, name in enumerate(names)}
 
 
+def calibration_panel(panels, name):
+    """The documents that contain the concept, or both poles of an attribute."""
+    if name not in CONTENT:
+        return panels[name, "calibration"]
+    cal = panels["content", "calibration"]
+    wanted = CONTENT.index(name)
+    return Panel([x for x, d in zip(cal.ids, cal.domains, strict=True) if d == wanted])
+
+
 def read_calibration(model, layer, panel, cfg):
     inputs, outputs = [], []
     device = layer.W_down.device
@@ -264,7 +389,7 @@ def read_calibration(model, layer, panel, cfg):
 
         h = layer.down.register_forward_hook(save)
         try:
-            run_model(model, ids, mask)
+            run_model(model, ids, mask, stop_after=layer.block)
         finally:
             h.remove()
     return torch.cat(outputs), torch.cat(inputs)
@@ -273,7 +398,28 @@ def read_calibration(model, layer, panel, cfg):
 def validate_retained(
     comp, info, parent, current, index, spec, panels, name, cfg, transplant, save
 ):
-    """Record separate current, parent and final D2 decisions.
+    """Record separate current, parent and final D2 decisions."""
+
+    def check(role):
+        # The component was fitted on current, so both nulls are as well.
+        return validate_component(
+            parent if role == "parent" else current,
+            index,
+            spec,
+            panels,
+            name,
+            cfg,
+            comp,
+            role,
+            save,
+            fit_model=current,
+        )
+
+    return retain(comp, info, transplant, check)
+
+
+def retain(comp, info, transplant, check):
+    """Decide whether a component survives at its present rank.
 
     Results at the fitted rank stay at the top level of info. Results after
     trimming go to info["trimmed"], which describes the latest pruning pass.
@@ -284,24 +430,17 @@ def validate_retained(
     if not rank:
         info["validated"] = False
         return False
-
-    def check(model, role):
-        # The component was fitted on current, so both nulls are as well.
-        return validate_component(
-            model, index, spec, panels, name, cfg, comp, role, save, fit_model=current
-        )
-
     record = info
     # With unchanged rank remove_shared only rotates q within the same
     # span. The trace and the rank-matched null are exactly invariant.
     if rank < info["rank"]:
-        record = info["trimmed"] = check(current, "current")
+        record = info["trimmed"] = check("current")
         validated = record["validated"]
     else:
         validated = info["current_validated"]
     if transplant:
         if "parent_validated" not in record:
-            result = check(parent, "parent")
+            result = check("parent")
             record.update({f"parent_{key}": value for key, value in result.items()})
         validated = validated and record["parent_validated"]
     info["validated"] = validated
@@ -389,6 +528,8 @@ def intervene(
     mode="ablate",
     save=direct,
 ):
+    """Edit one layer. Layers edited together are handled by joint.py."""
+    save = scoped(save, cfg.get("target"), index)
     names = cfg["triad"]
     columns = [*names, "fluency", "code"]
     transplant = mode == "transplant"
@@ -477,15 +618,7 @@ def intervene(
         }
 
     for name, trimmed in prune(comps, keep).items():
-        cal = panels["content" if name in CONTENT else name, "calibration"]
-        if name in CONTENT:
-            cal = Panel(
-                [
-                    x
-                    for x, d in zip(cal.ids, cal.domains, strict=True)
-                    if d == CONTENT.index(name)
-                ]
-            )
+        cal = calibration_panel(panels, name)
         seed = int(digest([cfg["seed"], index, name])[:15], 16)
         ceilings[name], frozen[name] = calibrate_row(
             model, layer, cal, trimmed, spec, cfg, seed, sign
@@ -518,7 +651,7 @@ def intervene(
     for name, (c, y, z, delta, controls) in frozen.items():
         curve = []
         for beta in dict.fromkeys([*grid, betas[name]]):
-            identity = ["evaluation", role, name, beta]
+            identity = ["evaluation", role, name, [*frozen], c.q.size(1), beta]
             energy = dose_energy(layer.mlp_post, y, beta * delta)
             requested = energy.mean().item()
             with edit(layer, c, beta, transplant=transplant):

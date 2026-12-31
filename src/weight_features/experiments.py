@@ -3,13 +3,14 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from functools import partial
+from itertools import islice
 from math import sqrt
 
 import torch
 
 from .capture import capture
-from .data import CONTENT, SPLITS, Panel, digest
-from .models import bias, layers
+from .data import CONTENT, SPLITS, Panel, digest, token_stratified
+from .models import Slot, bias, layers
 from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
     INTERACTION_FLOOR,
@@ -27,9 +28,12 @@ from .selectivity import (
 from .shift import norm_split, residual_input
 from .shift import split as split_write
 from .spectral import neuron_basis, overlap, stiefel, svd
-from .subspaces import content_contrast, ledger, rotation
+from .subspaces import ledger, rotation, token_contrast
 
 STRENGTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
+# FP32 entries of the projections, and of the bases, that are alive at once.
+PROJECTION_ENTRIES = 176 << 20
+BASIS_ENTRIES = 256 << 20
 
 
 class _StopForward(Exception):
@@ -40,6 +44,9 @@ def run_model(model, ids, mask, attention=False, *, stop_after=None):
     def stop(*_):
         raise _StopForward
 
+    # A split model embeds on its first device, whichever block is measured.
+    device = next(model.parameters()).device
+    ids, mask = ids.to(device), mask.to(device)
     hook = (
         stop_after.register_forward_hook(stop)
         if stop_after is not None
@@ -65,9 +72,10 @@ def project(model, layer, panel, basis, cfg, head=None, *, moments=None):
             nonlocal offset
             if source is not None:
                 sources.append(source.cpu())
+            z = z.float().to(basis.device)
             if moments is not None:
-                moments(offset, z.float())
-            x = z.float() @ basis
+                moments(offset, z)
+            x = z @ basis
             if not torch.isfinite(x).all():
                 raise FloatingPointError("nonfinite projection")
             projected[offset : offset + len(ids)].copy_(x)
@@ -101,14 +109,30 @@ def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
 
 
 def draw_blocks(model, layer, samples, matrices, cfg, head):
-    """Keep at most 704 MiB per half or one indivisible rotation at a time."""
+    """Keep at most 704 MiB per half or one indivisible rotation at a time.
+
+    matrices may be a generator. Each block of bases is then drawn only when its
+    forward pass is due, in the order of the generator.
+    """
+    matrices = iter(matrices)
+    first = next(matrices, None)
+    if first is None:
+        return
     rows = max(len(p.ids) for p in samples)
-    width = matrices[0].size(1)
-    chunk = max(1, (176 << 20) // (rows * width))
-    for start in range(0, len(matrices), chunk):
-        yield from coordinates(
-            model, layer, samples, matrices[start : start + chunk], cfg, head
-        )[0]
+    chunk = max(
+        1,
+        min(
+            PROJECTION_ENTRIES // (rows * first.size(1)),
+            BASIS_ENTRIES // first.numel(),
+        ),
+    )
+    while first is not None:
+        block = [first, *islice(matrices, chunk - 1)]
+        first = None
+        draws = coordinates(model, layer, samples, block, cfg, head)[0]
+        del block
+        yield from draws
+        first = next(matrices, None)
 
 
 def spectrum(layer, head, *, nested=False):
@@ -169,10 +193,11 @@ def achievable_bounds(samples, actual_sources, name, n):
 
 def rotation_score(samples, draw, name, n):
     x = draw[0][0]
-    if name in CONTENT:
-        p = samples[0]
+    if token_stratified(name):
+        axis = samples[0].axis(name)
+        keep = axis.keep
         try:
-            c = content_contrast(x, p.axis(name).tokens, p.domains, CONTENT.index(name))
+            c = token_contrast(x[keep], axis.tokens[keep], axis.label[keep])
         except ValueError as exc:
             if str(exc) != "no matched tokens":
                 raise
@@ -293,7 +318,12 @@ def measure(
     report = {}
     gates = {}
     for population, names, samples in groups(cfg, panels):
-        if not index and layer.parallel and head is None and population != "content":
+        if (
+            not index
+            and layer.parallel
+            and head is None
+            and not token_stratified(names[0])
+        ):
             # This MLP only sees the current token. There is no contextual
             # interaction to calibrate, even when the panel varies read tokens.
             identity = {
@@ -342,10 +372,10 @@ def measure(
             ):
                 # A block has its own deterministic stream, so resuming skips QR too.
                 rng = torch.Generator(device=spec.v.device).manual_seed(seed + start)
-                matrices = [
+                matrices = (
                     stiefel(len(spec.v), width, rng)
                     for _ in range(min(cfg["pool_block"], total - start))
-                ]
+                )
                 draws = draw_blocks(model, layer, samples, matrices, cfg, head)
                 packed = []
                 for i, draw in enumerate(draws, start):
@@ -509,8 +539,11 @@ def recovery(hits, trials):
 
 
 def split_calibration(cal):
-    """Keep whole clusters and, for behaviors, whole wrappers and templates."""
-    behavioral = cal.domains is None
+    """Keep whole clusters and, for behaviors, whole wrappers and templates.
+
+    The halves are balanced within domains, or within poles and genres.
+    """
+    behavioral = cal.domains is None and cal.poles is None
     count = len(cal.ids) // 4 if behavioral else len(cal.ids)
     clusters = cal.clusters if cal.clusters is not None else torch.arange(count)
     if behavioral and cal.templates is None:
@@ -539,7 +572,13 @@ def split_calibration(cal):
     if behavioral:
         components.sort(key=lambda rows: cal.templates[rows].min().item())
     # Place large components first, balancing content within each domain.
-    domains = [0] * count if behavioral else cal.domains.tolist()
+    if behavioral:
+        domains = [0] * count
+    elif cal.poles is None:
+        domains = cal.domains.tolist()
+    else:
+        genres = torch.zeros_like(cal.poles) if cal.groups is None else cal.groups
+        domains = (2 * genres + cal.poles).tolist()
     balance = defaultdict(int)
     fit = torch.zeros(count, dtype=torch.bool)
     for rows in sorted(components, key=len, reverse=True):
@@ -550,12 +589,18 @@ def split_calibration(cal):
 
     def subset(mask):
         selected = mask.repeat_interleave(4) if behavioral else mask
+
+        def rows(values):
+            return None if values is None else values[mask]
+
         return Panel(
             [cal.ids[i] for i in selected.nonzero().flatten().tolist()],
-            domains=None if behavioral else cal.domains[mask],
-            templates=cal.templates[mask] if behavioral else None,
+            domains=rows(cal.domains),
+            templates=rows(cal.templates) if behavioral else None,
             clusters=clusters[mask],
-            wrappers=cal.wrappers[mask] if cal.wrappers is not None else None,
+            wrappers=rows(cal.wrappers),
+            poles=rows(cal.poles),
+            groups=rows(cal.groups),
         )
 
     return subset(fit), subset(~fit)
@@ -573,7 +618,7 @@ def calibration_support(axis, n):
 def fit_signal(model, layer, basis, sample, name, cfg, head):
     """Stream a contrast and remove token and OV source means jointly."""
     source = None
-    if head is not None and name in CONTENT:
+    if head is not None and token_stratified(name):
         # Resolve source groups before accumulating their moments. No raw
         # activations need to survive a batch, even for a large OV panel.
         _, source = project(model, layer, sample, basis[:, :0], cfg, head)
@@ -585,7 +630,7 @@ def fit_signal(model, layer, basis, sample, name, cfg, head):
     labels = contrast(axis)
     signal = basis.new_zeros(len(basis))
     moments = []
-    if name in CONTENT:
+    if token_stratified(name):
         keep = axis.keep
         if source is not None:
             labels[keep] = list(axis.content_contrasts())[-1][0].float()
@@ -714,13 +759,13 @@ def empirical_plant(
         return insufficient
     separable, score, p = False, 0.0, 1.0
     norm = signal.norm()
-    if norm > 0 or (head is not None and name in CONTENT):
+    if norm > 0 or (head is not None and token_stratified(name)):
         unit = signal / norm if norm > 0 else signal
         x, src = project(model, layer, val, unit[:, None], cfg, head)
         axis = val.axis(name, src)
         if (
             head is not None
-            and name in CONTENT
+            and token_stratified(name)
             and (src is None or not calibration_support(axis, n))
         ):
             return insufficient
@@ -906,7 +951,7 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
             if r["plant"] is not None:
                 plants.setdefault(str(index), {})[name] = r["plant"]
                 estimators.setdefault(str(index), {})[name] = r["estimator_plant"]
-            if name in CONTENT:
+            if token_stratified(name):
                 for split in SPLITS[:2]:
                     if max(r[split]["coverage"]) < 0.5:
                         missing.add(f"{name}/{split}")
@@ -976,14 +1021,23 @@ def shapley(cross):
     return 0.5 * ((g11 - g01) + (g10 - g00)), 0.5 * ((g11 - g10) + (g01 - g00))
 
 
-def track(parent, current, index, panels, cfg, head, save=None):
+def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
+    """Measure both checkpoints. With a device, only one of them occupies it."""
     old, new = layers(parent)[index], layers(current)[index]
-    prev, curr = spectrum(old, head), spectrum(new, head, nested=True)
-    delta = (
-        svd(new.W_down - old.W_down)
-        if head is None
-        else svd(new.ov(head) - old.ov(head), head_dim=new.head_dim)
-    )
+
+    def write(layer):
+        w = layer.W_down if head is None else layer.ov(head)
+        return w if device is None else w.to(device)
+
+    dim = None if head is None else new.head_dim
+    before, after = write(old), write(new)
+    prev = svd(before, head_dim=dim)
+    curr = svd(after, head_dim=dim, nested=True)
+    delta = svd(after - before, head_dim=dim)
+    del before, after
+    slot = Slot(device)
+    slot.use(parent)
+    prev, curr, delta = [s.to(old.W_down.device) for s in (prev, curr, delta)]
     a, _ = measure(
         parent,
         index,
@@ -995,6 +1049,8 @@ def track(parent, current, index, panels, cfg, head, save=None):
         label="parent",
         spectra=[prev, curr, delta],
     )
+    slot.use(current)
+    prev, curr, delta = [s.to(new.W_down.device) for s in (prev, curr, delta)]
     b, _ = measure(
         current,
         index,
@@ -1008,13 +1064,14 @@ def track(parent, current, index, panels, cfg, head, save=None):
         spectra=[curr, prev, delta],
         readout=True,
     )
+    slot.clear()
     for name, row in b.items():
         if "layer0_interaction" in row:
             for result in (row, a[name]):
                 for check in result["layer0_interaction"].values():
                     if check["matched"] and check["max_abs"] > 1e-6:
                         raise ValueError("parallel layer-zero check failed")
-        if index == 0 and head is None and new.parallel and name in CONTENT:
+        if index == 0 and head is None and new.parallel and token_stratified(name):
             for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2] if s in r):
                 if (
                     max(map(abs, result["contextual"])) > 1e-6
@@ -1052,7 +1109,8 @@ def replay(model, layer, ids, pos, mask, kind, h=None):
             verify=True,
         ),
     ):
-        run_model(model, ids, mask, kind == "ov")
+        # Everything after the block is unrelated to its own write.
+        run_model(model, ids, mask, kind == "ov", stop_after=layer.block)
     return seen[0], torch.cat(writes, dim=1)
 
 

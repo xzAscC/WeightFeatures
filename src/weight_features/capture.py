@@ -8,6 +8,8 @@ import torch
 
 def read_position(ids, tokenizer, *, decision=None, seed=0):
     if decision is not None:
+        if type(decision) is not int:
+            raise TypeError("a read position must be an integer")
         if not 0 <= decision < len(ids):
             raise IndexError(decision)
         return decision
@@ -70,14 +72,21 @@ def capture(
     mlp=True,
     verify=False,
 ):
-    """consume(kind, head, z, source) is called with batch-major vectors."""
+    """consume(kind, head, z, source) is called with batch-major vectors.
+
+    A model split over several GPUs runs each block on its own device, so the
+    index tensors follow the hooked activations and not the input batch.
+    """
     handles = []
     rows = torch.arange(len(ids), device=ids.device)
 
     native = {}
 
+    def read(x):
+        return x[rows.to(x.device), positions.to(x.device)].float()
+
     def remember(module, args, output):
-        native[module] = output[rows, positions].float()
+        native[module] = read(output)
 
     def verify_write(expected, actual):
         if not torch.isfinite(actual).all():
@@ -88,11 +97,11 @@ def capture(
     def check_mlp(module, args, output):
         from .models import bias
 
-        expected = args[0][rows, positions].float() @ layer.W_down.T + bias(module)
-        verify_write(expected, output[rows, positions].float())
+        expected = read(args[0]) @ layer.W_down.T + bias(module)
+        verify_write(expected, read(output))
 
     def on_mlp(module, args):
-        consume("mlp", None, args[0][rows, positions].float(), None)
+        consume("mlp", None, read(args[0]), None)
 
     def on_attn(module, args, kwargs, out):
         h = args[0] if args else kwargs["hidden_states"]
@@ -100,7 +109,10 @@ def capture(
             raise ValueError(
                 "use eager attention with output_attentions=True and use_cache=False"
             )
-        z, src = head_inputs(h, out[-1], ids, positions, bos, mask)
+        local = [
+            None if x is None else x.to(out[-1].device) for x in (ids, positions, mask)
+        ]
+        z, src = head_inputs(h, out[-1], *local[:2], bos, local[2])
         if verify:
             expected = layer.attention_bias().expand(len(ids), -1).clone()
             for p in range(layer.heads):

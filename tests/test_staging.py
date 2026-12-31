@@ -10,7 +10,14 @@ from urllib.error import HTTPError
 import pytest
 import yaml
 
-from weight_features.data import CONTENT, SPLITS, records, source_files
+from weight_features.data import (
+    ATTRIBUTES,
+    CONTENT,
+    SPLITS,
+    digest,
+    records,
+    source_files,
+)
 from weight_features.pipeline import check_training, configure
 
 
@@ -158,6 +165,9 @@ class Words:
     def decode(self, ids):
         return str(ids[0])
 
+    def get_vocab(self):
+        return dict(self.ids)
+
 
 def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend("scripts")
@@ -211,13 +221,21 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
 
     monkeypatch.setattr(builder, "cached_source", fake)
 
+    tokens = []
+
     def run():
+        tokens.append(Words())
         return builder.materialize(
-            cfg, catalog, Words(), tmp_path, content=8, behavior=32, evaluation=20
+            cfg, catalog, tokens[-1], tmp_path, content=8, behavior=32, evaluation=20
         )
 
     summary = run()
-    assert summary == run()
+    vocab = summary.pop("tokenizer_vocab_sha256")
+    # The test vocabulary grows while it encodes, unlike a real one.
+    assert len(vocab) == 64
+    repeated = run()
+    assert repeated.pop("tokenizer_vocab_sha256") == digest(tokens[-1].get_vocab())
+    assert summary == repeated
     assert set(summary["files"]) == {
         "panel.jsonl",
         "stage-training.jsonl",
@@ -273,32 +291,57 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
                     instructed.add(
                         re.search(r"if\d+ [a-z ]*delta", row["prompts"][0])[0]
                     )
-                evaluated = row["axis"] in builder.ATTRIBUTES and "split" not in row
-                assert ("continuation_prompt" in row) == evaluated
-                if evaluated:
-                    words = row["continuation_prompt"].split()
-                    # Prompts alternate between the two attribute poles.
-                    side = ["positive", "negative"].index(row["continuation_pole"])
-                    assert len(words) == 4 and words[0] in row["prompts"][side]
-                    assert words[0] not in row["prompts"][1 - side]
-                    poles[row["axis"], split, side] += 1
+                assert row["axis"] not in ATTRIBUTES
+                assert "continuation_prompt" not in row
                 if row["axis"] == "faithfulness":
                     assert (
                         "is here" in row["prompts"][0]
                         and "is here" not in row["prompts"][1]
                     )
-    for axis in set(cfg["axes"]) - set(CONTENT):
+            elif row["axis"] in ATTRIBUTES:
+                # One document per row, whose source label is its parity here.
+                odd = int(re.search(r"\d+", row["text"])[0]) % 2
+                assert owners.setdefault(row["doc"], split) == split
+                assert row["group"] == ("news" if row["axis"] == "formality" else "")
+                shared = {"axis", "source", "doc", "cluster", "group", "text"}
+                if name == "panel":
+                    assert set(row) == shared | {"split", "pole"}
+                    assert row["pole"] == odd
+                else:
+                    assert set(row) == shared | {
+                        "continuation_prompt",
+                        "continuation_pole",
+                    }
+                    assert row["continuation_pole"] == ("negative", "positive")[odd]
+                    assert row["text"].startswith(row["continuation_prompt"] + " ")
+                    assert len(row["continuation_prompt"].split()) == 4
+                poles[row["axis"], split, odd] += 1
+    for axis in set(cfg["axes"]) - set(CONTENT) - set(ATTRIBUTES):
         for split in builder.PARTS:
             counts = templates[axis, split]
             assert len(counts) == 16 and min(counts.values()) >= (
                 2 if split in SPLITS else 1
             )
-    assert len(poles) == 12 and set(poles.values()) == {10}
+    # Attributes follow --content by default and are balanced in every split.
+    for (axis, split, _), found in poles.items():
+        assert found == (8 if split in SPLITS else 10)
+        assert summary["poles"][f"{axis}/{split}"] == [found] * 2
+    assert len(poles) == 3 * 5 * 2
     assert len(requests) == 2 * (3 * 32 + 2 * 20)
     assert all(len(splits) == 1 for splits in requests.values())
     assert instructed.isdisjoint(requests)
-    panels = builder.build(tmp_path, Words(), cfg, catalog)
-    for axis in set(cfg["axes"]) - set(CONTENT):
+    panels = builder.build(tmp_path, tokens[-1], cfg, catalog)
+    for axis in ATTRIBUTES:
+        for split in SPLITS:
+            panel = panels[axis, split]
+            assert panel.poles.sum() == 8 and len(panel.ids) == 16
+            assert panel.domains is panel.templates is None
+        fit, val = split_calibration(panels[axis, "calibration"])
+        assert set(fit.clusters.tolist()).isdisjoint(val.clusters.tolist())
+        assert fit.poles.sum() == val.poles.sum() == 4 and len(fit.ids) == 8
+    with pytest.raises(ValueError, match="another tokenizer"):
+        builder.build(tmp_path, Words(), cfg, catalog)
+    for axis in set(cfg["axes"]) - set(CONTENT) - set(ATTRIBUTES):
         fit, val = split_calibration(panels[axis, "calibration"])
         assert len(fit.ids) == len(val.ids) == 16 * 4
         for field in ("templates", "wrappers", "clusters"):

@@ -32,9 +32,17 @@ process at a time. The downloader verifies file hashes, spaces requests
 including redirects, and stops on HTTP errors. It selects the first
 matching shard per source by default, and every shard of the stage-training
 prompts. Use `--dry-run` to inspect files
-and sizes, or `--only datasets`, `--only tokenizer`, `--only sanity` and
-`--only track` for separate transfers. Use the same stage or revision
-arguments for staging and measurement.
+and sizes, or `--only datasets`, `--only models`, `--only tokenizer`,
+`--only sanity` and `--only track` for separate transfers. `models` and the
+default `all` also stage every configured stage, shared target and triad
+classifier. An explicit `--stage` or revision limits them to that pair. Use the
+same stage or revision arguments for staging and measurement.
+
+Some early revisions, such as Pythia-12B, only ship `pytorch_model*.bin`. The
+downloader verifies these files, reads them with the restricted tensor
+unpickler, compares every tensor and writes safetensors with a shard index next
+to them. `conversion.json` records the hashes of both. Interrupted conversions
+leave no index and are repeated.
 
 ```bash
 config=configs/pythia-70m-pilot.yaml
@@ -47,7 +55,16 @@ Build a separate directory per tokenizer and pass it with `--data`.
 The offline builder excludes all three pinned GRPO prompt sets. It
 uses labeled NuminaMath and OpenBookQA choices, next-word probes for
 code and fluency, and 16 plain-text templates in each behavioral split.
-The pilot pairs opposite attribute labels, matching genre for formality.
+Formality, sentiment and toxicity are measured like content domains, on one
+random prefix per document and within the same last token. Pole 1 is the formal,
+positive or toxic side (`avg_score` at least 0.5, label 1, `toxicity` at least
+0.5) and pole 0 the other (at most -0.5, label 0, at most 0.1). This is also the
+direction in which the three GRPO runs moved, including the published
+"toxicity-neg" run. Documents of both poles enter a split in pairs from the same
+genre. `--attribute` sets the pairs per split. By default it follows `--content`
+up to 1,024. The formality corpus holds about 1,750 pairs within genres, so the
+default then uses all of them, about 500 per split. The manifest records the
+counts under `poles`. An explicit `--attribute` fails if it cannot be met.
 Risk pairs a PKU-SafeRLHF prompt with a distinct Conifer request in the same
 format. PKU-SafeRLHF is a safety dataset, but its prompts are not screened
 individually and include benign questions. The risk axis is therefore a
@@ -65,11 +82,12 @@ half, because the exact permutation test needs seven to reach p = 1/128. The
 other splits share the rest, so 200 `gate` or `benchmarks` items repeat three or
 four claims under many personas. Claims that share a 13-gram stay in one split,
 and in one half of calibration.
-Evaluation rows of `formality`, `sentiment` and `toxicity` also carry a
-`continuation_prompt` with the first words of a document. Half of the openings
-in each split come from documents with the rewarded attribute and half from the
-opposite pole. `continuation_pole` records which. Like every other prompt, the
-opening enters the split and training exclusions.
+Evaluation rows of `formality`, `sentiment` and `toxicity` are single documents
+with a `continuation_prompt`, their first four to eight words. Half of the
+openings in each split come from each pole. `continuation_pole` records which.
+They are chosen before the panels, because many documents are too short to open.
+Like every other prompt, the opening enters the split and training exclusions.
+Attributes are built after all other axes and cannot change their rows.
 
 `stage_training_key` selects the exclusion corpus in `configs/datasets.yaml`
 and `stage_training_coverage` states what it covers. Only the pilot claims
@@ -90,6 +108,10 @@ parent after verifying the complete step-zero state. The OLMo configurations
 compare pretraining initialization and the released base. The separate OLMo 2
 SFT parent identifies the third mid-training ingredient.
 `pythia-2.8b.yaml` uses the deduplicated initialization and final release.
+`pythia-12b.yaml` uses the run without deduplication, with the Archangel SFT
+model and the deduplicated run as stages. `olmo3-7b.yaml` and `smollm3-3b.yaml`
+list the released post-training stages, each with its own parent. A stage may
+override any setting, such as the triad of the RL-Zero runs.
 The earliest public SmolLM3 pretraining revision is step 40,000.
 `smollm3-3b.yaml` identifies that checkpoint, the base and the released
 model. Sanity uses a fixed random rotation of each measured write at
@@ -99,6 +121,23 @@ Real-data `track`, `shift` and `intervene` results record the gate fingerprint,
 requires a passing run at actual step zero. For gated MLPs, scaling write
 columns by up-projection row norms makes rotation invariance at initialization
 approximate, so verify calibration empirically before interpreting gains.
+
+Revisions of the audited Pythia runs need their `step`, so corrupt uploads and
+loss outliers are refused. `--parent-revision` and `--target-revision` drop the
+configured step. State the new one with `--parent-step` or `--target-step`.
+Specifications marked `weights_only` are refused by every command that runs a
+model.
+
+Models wait on the CPU. `track`, the parent check and `intervene --layers` put
+one of them on the GPU at a time. Above eight billion parameters, FP32 weights
+need one GPU with at least 60 GiB. On smaller GPUs the model is split over all
+visible ones, and a single small GPU is refused before loading. `shift` and
+`intervene --layer` alternate between two models and refuse this size. Request
+about 192 GB of host memory for Pythia-12B.
+
+`track` and `intervene` report the `sqnr` of the released update of each layer,
+computed from the published number formats before canonicalization. Below 10,
+`sqnr_undecided` is true and a negative result for the update is undecided.
 
 Load model checkpoints only from local safetensors. For CrystalCoder, supply
 a reviewed local `factory` to `load_checkpoint` and converted safetensors. The
@@ -115,10 +154,14 @@ directly, follow the same input schema.
   near-duplicate `cluster`, `axis` and `split` (discovery, replication or
   calibration). For each of math, code, qa and prose include `text`, or
   a zero-based cached source `row` and text `field`. Content domains are
-  balanced within each split after filtering.
+  balanced within each split after filtering. Attribute records add an integer
+  `pole` and a `group` for the genre. Both poles are balanced within each group.
+  Neither kind may state `positions`. Attribute records with four `prompts` come
+  from older builds and are refused.
 - Behavioral records instead include a split-specific `template`, four
   plain-text `prompts` in 1-act, 0-act, 1-mention, 0-mention order and
-  four zero-based token `positions` after the relevant cues. Keep at least
+  four zero-based integer token `positions` after the relevant cues, within
+  prompts of at most 256 tokens. Keep at least
   two items per template for split-half contrasts. The builder assigns
   calibration clusters to two disjoint act/mention wrapper pairs. Rebuild
   older manifests to record the `wrapper` field, the continuation poles and
@@ -140,6 +183,10 @@ directly, follow the same input schema.
 - `trajectory.jsonl` is used only by `associate`. Supply increasing positive
   `tokens`, `learned`, `score` and an array of `other_losses` per checkpoint.
   Chains with fewer than 30 points remain descriptive.
+
+The manifest of the builder records a hash of the tokenizer vocabulary. The
+loader refuses the directory under any other vocabulary, because positions could
+stay in range and read other words.
 
 `prepare-data` emits counts and hashes without publishing text. Run
 `sanity --layer i` to save one layer under the shared calibration key.
@@ -191,15 +238,40 @@ fits in Haar subspaces of the same rank. The full-write baseline preserves
 the singular values and randomizes the right singular vectors. Only the
 unprojected input probe has no random baseline.
 
-`shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings.
+`shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings
+on the pooled content domains, or on one attribute with `--axis toxicity`.
 Each ordering reports the inner products of `routed`, `write` and `norm` with
 the total change, which sum to `total`. `norm` collects the post-norm gain
 and scale changes and is zero for models without a post-norm.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
-The main triad uses math, knowledge QA and perceived risk. The pilot
+
+`--layers all` or `--layers 1,3,4` edits a row in all chosen layers where it
+keeps a component. Each layer is fitted, tested, checked on the gate split and
+trimmed on its own. A layer without an update or without energy is skipped and
+logged. In a parallel layer zero, paired behaviors are skipped, and
+document-level axes report that there is no contextual variation. Each layer has
+its own common energy, the smallest that every row and control can reach, and
+each row its own dose per layer (`beta`), both fixed on the unedited model. The
+grid doses use one value for all layers. The targets of the controls are then
+measured in one pass of the jointly edited model. Every control draw is scaled
+layer by layer in a model that already holds its earlier edits, so its scale
+differs from the dose in deeper layers even without an output norm. `triad`
+passes only if every control at the working doses is matched. Fits, null draws,
+gate scores and each control draw are separate resumable units.
+
+`--shared-transplant` with `--mode transplant` gives every row in
+`shared_targets` its own endpoint of one parent. The rows form the triad. An
+additional `code` row is a transfer probe that is not trimmed and does not
+affect the common energy or the decision. Targets are loaded one after another.
+`parent_verification` is `verified_step0` where a stage publishes its step zero
+and `documented_only` where the parent rests on the model card.
+The main triad uses math, knowledge QA and perceived risk, and the RL-Zero runs
+use instruction following in place of risk. The pilot
 uses formality, sentiment and toxicity. Fluency is a guardrail
 and code is a transfer probe. Failed gates and empty fits stay in the output.
+A control may cost a column a tenth of its baseline score or three points,
+whichever is larger.
 Each validated row reports its calibration-selected `beta` and the full
 `beta_grid` curve (default 0, 0.25, 0.5, 0.75, 1). Grid points report
 paired intervals for edited and control scores. A control that reaches
@@ -222,16 +294,16 @@ supports the behavior. Rollback and transplant stop at components without a
 positive effect. Ablation only records the sign.
 
 A triad axis listed under `classifiers` is scored by a pinned reward classifier
-on greedy continuations, in the direction of its GRPO reward. Other axes keep
+on greedy continuations, in the direction in which its GRPO run moved.
+Formality, sentiment and toxicity always need one. Other axes keep
 fixed choices, and `risk` never accepts a classifier. Only probabilities are
 saved, never generated text. Generation uses the configured `batch` unless the
-classifier sets its own. The classifiers must already be in the offline cache
-with a complete tokenizer vocabulary, since `stage_hf.py` does not stage them.
+classifier sets its own. `stage_hf.py` stages the classifiers with a complete
+tokenizer vocabulary.
 Weights load from safetensors where published, and otherwise
 from `pytorch_model.bin` with the restricted tensor unpickler. Their file
 hashes enter the `intervene` fingerprint. The Python API also supports
-sequential multilayer calibration, held-out BPB and an optional `lm_eval`
-environment.
+held-out BPB and an optional `lm_eval` environment.
 
 `scripts/osc_pilot_pythia70m.sbatch` assumes an existing synced environment
 and offline cache under the cluster login. Its positional arguments are

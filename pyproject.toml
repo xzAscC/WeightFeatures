@@ -11,6 +11,7 @@ dependencies = [
     "scipy>=1.13",
     "numpy>=2",
     "pyyaml>=6",
+    "accelerate>=1",
 ]
 
 [dependency-groups]
