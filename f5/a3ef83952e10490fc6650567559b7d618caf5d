@@ -1,0 +1,64 @@
+tests/test_sites.py
+  s_468fa1f832be45::t_bd60b4a12961a7 42-47,123-125,139,141,161-167,169,242
+  s_468fa1f832be45::t_623a6c3633e4de 93
+  s_468fa1f832be45::t_2160512a8c6971 1-41,48-92,94-122,126-138,140,142-146,153-160,168,170-241,243-244
+  s_468fa1f832be45::t_f8707042fd5320 147-152
+scripts/stage_hf.py
+  s_468fa1f832be45::t_f8707042fd5320 195-200
+  s_468fa1f832be45::t_38b58c467d6a95 35,42,147,151-152,160-163,188-194,201-202,410,413-414
+configs/pythia-70m-pilot.yaml
+  s_468fa1f832be45::t_38b58c467d6a95 84-167
+src/weight_features/panelstats.py
+  s_468fa1f832be45::t_b95930372f1db0 3
+  s_468fa1f832be45::t_7ff721fd4e5fb7 1-2,4-293
+tests/test_protocol.py
+  s_468fa1f832be45::t_57a16f0d7eec8d 309
+tests/test_staging.py
+  s_468fa1f832be45::t_c000f5366eeeda 472-505
+configs/trajectories.yaml
+  s_468fa1f832be45::t_38b58c467d6a95 1-138
+src/weight_features/models.py
+  s_468fa1f832be45::t_4830da7d22c3a2 45-72,90,144-148,150,164-168,212-216,228,231-232,269-279,283,286-287,492-502
+src/weight_features/subspaces.py
+  s_468fa1f832be45::t_57a16f0d7eec8d 119-233
+tests/test_checkpoints.py
+  s_468fa1f832be45::t_57a16f0d7eec8d 38-42
+tests/test_pipeline.py
+  s_468fa1f832be45::t_57a16f0d7eec8d 1071
+src/weight_features/data.py
+  s_468fa1f832be45::t_0668541494b237 273-274,285,294
+src/weight_features/spectral.py
+  s_468fa1f832be45::t_4830da7d22c3a2 107-112,120,131-133,137-139,157,205,207-210
+  s_468fa1f832be45::t_baeb083ed372be 10-13,25-27,33-36,74-106,113-119,121-130,134-136,140-156,158-204,206,211-225,269-286
+  s_468fa1f832be45::t_bd21d3a99184c5 287-288
+src/weight_features/selectivity.py
+  s_468fa1f832be45::t_0668541494b237 10-12,62-66,98-108,172-175
+src/weight_features/sites.py
+  s_468fa1f832be45::t_823f9cc1e62e54 1-151
+configs/pythia-2.8b.yaml
+  s_468fa1f832be45::t_38b58c467d6a95 39-61
+src/weight_features/experiments.py
+  s_468fa1f832be45::t_0668541494b237 294-301,774-776
+tests/test_panelstats.py
+  s_468fa1f832be45::t_c000f5366eeeda 59
+  s_468fa1f832be45::t_e58c93b03f0abf 1-58,60-107,111-196
+  s_468fa1f832be45::t_f8707042fd5320 108-110
+README.md
+  s_468fa1f832be45::t_2eaee7d336d927 149-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f5a3ef83952e10490fc6650567559b7d618caf5d",
+  "prompts": {},
+  "sessions": {
+    "s_468fa1f832be45": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2ca50-bce0-705e-80d2-edd257144aac",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
