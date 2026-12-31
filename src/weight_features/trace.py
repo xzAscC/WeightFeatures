@@ -96,7 +96,7 @@ def pvalue(x, null):
 
 def haar_gate(p_values, draws):
     """One independent, preselected full-band rank per site, against fresh draws."""
-    if not p_values or draws < 199:
+    if len(p_values) < 2 or draws < 199:
         return {"passed": False, "p": None, "sites": len(p_values)}
     if any(not 0 < p <= 1 for p in p_values):
         raise ValueError("invalid rotation p-value")
@@ -154,6 +154,7 @@ def measure_site(site, buffers, samples, names, labels, cfg, scale):
             "p_perm": pp.tolist(),
             "p_rot": pr.tolist(),
             "p": torch.maximum(pp, pr).tolist(),
+            "bands": list(WRITE_BANDS),
             "permutation": pack_tensor(perm[:, 0]),
             "rotation": pack_tensor(rot[:, 0]),
             "haar_rank": pvalue(null[0, 0], rot[:, 0]).item()
@@ -349,12 +350,14 @@ def verify_rotation(model, panels, cfg):
 def run_trace(args, cfg, code):
     from .pipeline import preflight, resolve_inputs, shard
 
-    table = schedule()
+    table = schedule(getattr(args, "trajectory_table", TABLE))
     fixture = cfg.get("fixture", False)
     model = args.model or (
         "pythia-70m" if fixture else args.config.stem.removesuffix("-pilot")
     )
     spec = table["models"][model]
+    if not set(CONTENT) <= set(cfg["axes"]):
+        raise ValueError("trace needs all four content axes")
     if not fixture and cfg["initial"]["repo"] != spec["repo"]:
         raise ValueError("configuration and trajectory refer to different models")
     points = select_points(

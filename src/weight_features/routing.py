@@ -1,6 +1,7 @@
 """Cross-fitted write changes and routing in the fixed parent spectrum."""
 
 import itertools
+from contextlib import contextmanager
 from functools import partial
 
 import torch
@@ -8,7 +9,7 @@ import torch
 from .capture import site_inputs
 from .data import CONTENT, SPLITS, population_name
 from .experiments import reuse_summary, shift_sums
-from .models import Slot
+from .models import Slot, bias
 from .readout import contrast
 from .sites import site_spectrum, sites
 from .spectral import band_range
@@ -31,17 +32,23 @@ def shares(left, right, error=0.0):
     }
 
 
-def fitted_shares(panels, pieces, name):
-    means, effects = [], []
-    for panel, x in zip(panels, pieces, strict=True):
+def reduce_changes(panel, pieces, names):
+    # The second split needs only the three contrast sums and one vector per
+    # document for the influence variance. Release the much larger input buffers.
+    delta = sum(pieces)
+    x = torch.stack([contrast(panel.axis(n)) for n in names]).to(delta).double()
+    x = x / x.abs().sum(1, keepdim=True).clamp_min(1)
+    means = torch.stack([x @ p.double() for p in pieces], 1).cpu()
+    return dict(zip(names, means, strict=True)), delta.cpu()
+
+
+def fitted_shares(panels, summaries, name):
+    means = [s[0][name] for s in summaries]
+    variance = 0.0
+    for i, (panel, (_, delta)) in enumerate(zip(panels, summaries, strict=True)):
         y = contrast(panel.axis(name)).double()
         y = y / y.abs().sum().clamp_min(1)
-        means.append(torch.stack([y @ p.double() for p in x]))
-        effects.append(y[:, None] * sum(x).double())
-    # Cluster influence on the independent-half dot product.
-    variance = 0.0
-    for i, (panel, values) in enumerate(zip(panels, effects, strict=True)):
-        score = values @ means[1 - i].sum(0)
+        score = y * (delta.double() @ means[1 - i].sum(0))
         idx = panel.clusters
         if len(idx) * 4 == len(score):
             idx = idx.repeat_interleave(4)
@@ -107,54 +114,70 @@ def mlp_read(site, h):
     return z[0]
 
 
-def layer_shift(old, new, panels, captures, names, domain, device):
-    spec = site_spectrum(old, "full", device=device)
-    k = band_range(len(spec.s), min(old.W_down.shape), "leading")[1]
-    pieces = []
+@contextmanager
+def local_pair(old, new, device):
+    try:
+        for site in (old, new):
+            site.block.to(device)
+        yield
+    finally:
+        for site in (old, new):
+            site.block.cpu()
+
+
+def discovery_changes(old, new, panel, captures, names, device):
+    with local_pair(old, new, device):
+        a, b = [zs.pop(old.name).to(device) for zs, _ in captures]
+        linear = a @ old.W_down.T + bias(old.down)
+        target = b @ new.W_down.T + bias(new.down)
+        routed = (b - a) @ old.W_down.T
+        direct = b @ (new.W_down - old.W_down).T + (bias(new.down) - bias(old.down))
+        norm = torch.zeros_like(linear)
+        if old.post:
+            radius = (
+                target.square().mean(1, keepdim=True) + new.mlp_post.variance_epsilon
+            ).sqrt()
+            routed = routed * new.mlp_post.weight / radius
+            direct = direct * new.mlp_post.weight / radius
+            norm = new.mlp_post(target) - old.mlp_post(linear) - routed - direct
+        return reduce_changes(panel, (routed, direct, norm), names)
+
+
+def layer_shift(old, new, panels, first, captures, names, domain, device):
+    panel = panels[1]
     profiles = {}
-    for split, (panel, ((zs, hs), (zt, ht))) in enumerate(
-        zip(panels, captures, strict=True)
-    ):
-        a, b = zs[old.name], zt[old.name]
-        # Only the sum of read and upstream enters the native attention pathway.
-        # W_O receives the actual concatenated head values (including V biases).
+    with local_pair(old, new, device):
+        spec = site_spectrum(old, "full", device=device)
+        k = band_range(len(spec.s), min(old.W_down.shape), "leading")[1]
+        (zs, hs), (zt, ht) = captures
+        a, b = zs[old.name].to(device), zt[old.name].to(device)
         if old.kind == "down":
-            counter = mlp_read(old, ht[old.name])
-            rev = mlp_read(new, hs[old.name])
+            counter = mlp_read(old, ht[old.name].to(device))
+            rev = mlp_read(new, hs[old.name].to(device))
         else:
+            # W_O acts directly on the concatenated head values, including V biases.
+            # Only the total routed change is identifiable from these two reads.
             counter, rev = a, b
-
-        def consume(*x):
-            pieces.append(x)
-
+        pieces = []
         inputs = (a, b, counter, rev)
-        if domain is not None and split == 1:
-            keep = panel.domains == domain
-            inputs = tuple(z[keep] for z in inputs)
-        if domain is not None or split == 0:
-            shift_sums(
-                old,
-                new,
-                spec.u[:, :k].cpu(),
-                [(a, b, counter, rev)],
-                "mlp",
-                consume=consume,
-            )
-        if split == 1:
-            stats = shift_sums(
-                old,
-                new,
-                spec.u[:, :k].cpu(),
-                [inputs],
-                "mlp",
-                consume=consume if domain is None else None,
-            )
-            for key, h in (("baseline", a), ("routed", b - a)):
-                coords = (h.to(device) @ spec.v).cpu()
-                profiles[key] = {
-                    name: routing_profile(coords, spec.s.cpu(), panel.axis(name))
-                    for name in names
-                }
+        stats = shift_sums(
+            old,
+            new,
+            spec.u[:, :k],
+            [inputs],
+            "mlp",
+            consume=lambda *x: pieces.extend(x),
+        )
+        second = reduce_changes(panel, pieces, names)
+        if domain is not None:
+            selected = tuple(z[panel.domains == domain] for z in inputs)
+            stats = shift_sums(old, new, spec.u[:, :k], [selected], "mlp")
+        for key, h in (("baseline", a), ("routed", b - a)):
+            coords = (h @ spec.v).cpu()
+            profiles[key] = {
+                name: routing_profile(coords, spec.s.cpu(), panel.axis(name))
+                for name in names
+            }
     energy = stats["energies"]
     sums = {
         "count": stats["count"],
@@ -170,7 +193,9 @@ def layer_shift(old, new, panels, captures, names, domain, device):
     summary = reuse_summary(sums)
     return {
         "site": old.name,
-        "cross_fitted": {name: fitted_shares(panels, pieces, name) for name in names},
+        "cross_fitted": {
+            name: fitted_shares(panels, [first, second], name) for name in names
+        },
         "routing": profiles,
         "max_error": stats["max_error"],
         "layer_reuse": summary.pop("reuse"),
@@ -188,24 +213,46 @@ def shift_layers(parent, current, chosen, panels, cfg, pathway, device, save):
     samples = [panels[population, s] for s in SPLITS[:2]]
     pathway = "down+o_proj" if pathway == "all" else pathway
     slot = Slot(device)
-    selected = []
-    captures = [[], []]
-    try:
-        for model in (parent, current):
-            slot.use(model)
-            wanted = [site for site in sites(model, pathway) if site.index in chosen]
-            selected.append(wanted)
-            for sample, rows in zip(samples, captures, strict=True):
-                h = {}
+    selected = [
+        [s for s in sites(m, pathway) if s.index in chosen] for m in (parent, current)
+    ]
+
+    def capture(sample, replay):
+        rows = []
+        try:
+            for model, wanted in zip((parent, current), selected, strict=True):
+                slot.use(model)
+                h = {} if replay else None
                 z = site_inputs(model, wanted, sample, cfg["batch"], residuals=h)
                 rows.append((z, h))
-    finally:
-        slot.clear()
+        finally:
+            slot.clear()
+        return rows
+
+    first = capture(samples[0], False)
+    discovery = {
+        old.name: discovery_changes(old, new, samples[0], first, names, device)
+        for old, new in zip(*selected, strict=True)
+    }
+    second = capture(samples[1], True)
     rows = {}
     for old, new in zip(*selected, strict=True):
         key = old.name if "+" in pathway else str(old.index)
         rows[key] = save(
             f"layer-{old.index}-{old.kind}",
-            partial(layer_shift, old, new, samples, captures, names, domain, device),
+            partial(
+                layer_shift,
+                old,
+                new,
+                samples,
+                discovery.pop(old.name),
+                second,
+                names,
+                domain,
+                device,
+            ),
         )
+        for z, h in second:
+            z.pop(old.name)
+            h.pop(old.name, None)
     return rows

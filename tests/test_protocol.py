@@ -711,7 +711,7 @@ def test_the_gate_of_a_layer_weights_benchmarks_equally(monkeypatch, path):
     parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
     for module in (causal, joint):
         gate = {"eligible": {"qa": True}, "down": {}}
-        monkeypatch.setattr(module, "group_gate", lambda *a, gate=gate: gate)
+        monkeypatch.setattr(module, "group_gate", lambda *a, gate=gate, **kw: gate)
     base = torch.tensor([0.0] + [1.0] * 9)
     after = torch.tensor([1.0] + [1.0] * 7 + [0.0] * 2)
 
@@ -753,8 +753,8 @@ def test_another_endpoint_of_a_rival_row_is_gated_anew(monkeypatch):
     cfg = config(beta_grid=[1.0], triad=["math", "qa"], controls=1)
     parent, current = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
     gate = {"eligible": {"math": True, "qa": True}, "down": {}}
-    monkeypatch.setattr(joint, "group_gate", lambda *a: gate)
-    monkeypatch.setattr(joint, "parent_check", lambda *a: {})
+    monkeypatch.setattr(joint, "group_gate", lambda *a, **kw: gate)
+    monkeypatch.setattr(joint, "parent_check", lambda *a, **kw: {})
     monkeypatch.setattr(joint, "svd", lambda w: svd(w, k=12))
 
     def retain(comp, info, transplant, check):

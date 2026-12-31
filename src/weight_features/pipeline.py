@@ -61,12 +61,15 @@ COMMON = {
 TRACE = COMMON | {"sites", "panelstats", "trace"}
 CODE_SCOPE = {
     "sanity": TRACE,
-    "track": COMMON,
+    "track": COMMON | {"sites"},
     "shift": COMMON | {"sites", "routing"},
-    "intervene": COMMON | {"causal", "interventions", "joint", "sites"},
+    "intervene": COMMON | {"causal", "interventions", "joint", "sites", "dose"},
     "associate": COMMON,
     "prepare-data": COMMON,
     "trace": TRACE,
+    "ablate-bands": TRACE | {"ablation", "interventions", "dose"},
+    "pathway-gate": TRACE | {"mediation", "interventions", "dose", "scoring", "causal"},
+    "select-pilot-step": COMMON | {"pilot"},
     "analyze-trajectories": TRACE | {"trajectories"},
 }
 COMMANDS = tuple(CODE_SCOPE)
@@ -488,7 +491,7 @@ def checkpoint_keys(command, cfg):
         return ()
     if command == "sanity":
         return ("initial",)
-    if command == "trace":
+    if command in ("trace", "ablate-bands"):
         return ("target",)
     if command == "intervene" and "shared_targets" in cfg:
         return ("parent",)
@@ -503,7 +506,7 @@ def accessed_specs(command, cfg):
     """
     if command in ("prepare-data", "associate"):
         return {}
-    if command == "trace":
+    if command in ("trace", "ablate-bands", "pathway-gate"):
         return checkpoint_specs(command, cfg)
     return {**checkpoint_specs("sanity", cfg), **checkpoint_specs(command, cfg)}
 
@@ -589,20 +592,26 @@ def parent_verification(cfg):
     return "verified_step0" if checked else "documented_only"
 
 
-def released_sqnr(parent, target, index):
+def released_sqnr(parent, target, index, pathway="down"):
     """SQNR of one released update, in the dtypes that were published."""
-    return sqnr(stored_write(target, index), stored_write(parent, index))
+    return sqnr(
+        stored_write(target, index, pathway), stored_write(parent, index, pathway)
+    )
 
 
-def precision(cfg, parent, current, index):
+def precision(cfg, parent, current, index, pathway="down"):
     """Report whether rounding of the releases could hide this update.
 
     The verdict concerns edits of the update. An ablation edits the full write.
     """
     if cfg.get("fixture"):
-        value = sqnr(layers(current)[index].W_down, layers(parent)[index].W_down)
+        from .sites import sites
+
+        value = sqnr(
+            sites(current, pathway)[index].W_down, sites(parent, pathway)[index].W_down
+        )
     else:
-        value = released_sqnr(cfg["parent"], cfg["target"], index)
+        value = released_sqnr(cfg["parent"], cfg["target"], index, pathway)
     return {"sqnr": value, "sqnr_undecided": value < 10.0}
 
 
@@ -668,7 +677,9 @@ def pair_endpoints(cfg, device):
         cfg.get("target", "fixture"),
         lambda: current,
         verification=parent_verification(cfg),
-        noise=lambda index: precision(cfg, parent, current, index)["sqnr"],
+        noise=lambda index, pathway="down": precision(
+            cfg, parent, current, index, pathway
+        )["sqnr"],
     )
     rows = [*cfg["triad"]]
     if "math" in rows and "code" in cfg["axes"] and "code" not in rows:
@@ -692,6 +703,10 @@ def trajectory(root, cfg):
 
 
 def resolve_inputs(args, cfg):
+    if args.command == "select-pilot-step":
+        from .pilot import pilot_inputs
+
+        return pilot_inputs(args, cfg)
     if args.command == "associate":
         inputs = (
             {}
@@ -710,10 +725,15 @@ def resolve_inputs(args, cfg):
                 validate_revision(spec)
         cfg["catalog"] = catalog
         names = ["panel", "benchmarks", "stage-training"]
-        if args.command == "intervene" or (args.data / "gate.jsonl").exists():
+        if (
+            args.command in ("intervene", "pathway-gate")
+            or (args.data / "gate.jsonl").exists()
+        ):
             names.append("gate")
         inputs = {name: file_hash(args.data / (name + ".jsonl")) for name in names}
-        if args.command == "intervene":
+        if args.command in ("intervene", "pathway-gate") and not getattr(
+            args, "likelihood_data", None
+        ):
             inputs["classifiers"] = {
                 name: {path.name: file_hash(path) for path in classifier_files(spec)}
                 for name, spec in active_classifiers(cfg).items()
@@ -724,6 +744,41 @@ def resolve_inputs(args, cfg):
             trust_remote_code=False,
         )
         screening = screened(args.data, tokenizer)
+        if getattr(args, "likelihood_data", None):
+            # Existing guard documents may also occur in the offline suite.
+            # Exclude training and gate inputs here, then block both evaluation
+            # sets from all three panel splits below.
+            from .data import Exclusions, sequences
+            from .scoring import SOURCES, load_suite
+
+            excluded = Exclusions()
+            for record in records(args.data / "stage-training.jsonl"):
+                excluded.add(record, *sequences(record, tokenizer))
+            for record in screening[2]["gate"]:
+                excluded.add(record, *sequences(record, tokenizer))
+            suite = load_suite(args.likelihood_data, tokenizer, excluded)
+            inputs["likelihood"] = digest(suite)
+            inputs["sources"] = file_hash(SOURCES)
+            screening[2]["likelihood"] = suite
+            if cfg.get("native_think"):
+                native = AutoTokenizer.from_pretrained(
+                    snapshot(**cfg["target"], tokenizer=True),
+                    local_files_only=True,
+                    trust_remote_code=False,
+                )
+                if native.get_vocab() != tokenizer.get_vocab():
+                    raise ValueError("Think tokenizer vocabulary mismatch")
+                screening[2]["native_tokenizer"] = native
+                inputs["native_template"] = digest(native.chat_template)
+            from .scoring import options
+
+            for row in suite:
+                if row["benchmark"] == "wikitext2":
+                    plain = {"text": row["text"]}
+                else:
+                    prompt, steps, answers, _ = options(row)
+                    plain = {"text": prompt + steps, "answers": answers}
+                screening[0].add(row, *sequences(plain, tokenizer))
         panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
         items = screening[2]
         inputs["weights"] = {
@@ -760,6 +815,24 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
 
     save.discard = remove
 
+    if cmd == "select-pilot-step":
+        from .pilot import select_pilot
+
+        return select_pilot(cfg, panels, tokenizer, device, save)
+    if cmd == "ablate-bands":
+        from .ablation import ablate
+
+        return ablate(cfg, panels, tokenizer, device, save)
+    if cmd == "pathway-gate":
+        from .mediation import pathway_gate
+
+        parent, current = checkpoints(cfg, device)
+        return {
+            **pathway_gate(
+                parent, current, panels, tokenizer, items, cfg, device, save
+            ),
+            "parent_verification": parent_verification(cfg),
+        }
     if cmd == "sanity":
         initial = (
             tiny_model("initial", device)
@@ -848,7 +921,9 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
 
         names = [*cfg["triad"], "fluency", "code"]
         shared = "shared_targets" in cfg
-        joint = shared or "layers" in cfg
+        joint = shared or any(
+            k in cfg for k in ("layers", "band", "pathway", "controls_at_working_only")
+        )
         if not joint:
             parent, current = checkpoints(cfg, device)
             index = cfg["layer"]
@@ -952,6 +1027,11 @@ def main(argv=None):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--stage")
     parser.add_argument("--model")
+    parser.add_argument("--likelihood-data", type=Path)
+    parser.add_argument(
+        "--band", choices=("leading", "subleading", "band10_20", "full")
+    )
+    parser.add_argument("--controls-at-working-only", action="store_true")
     points = parser.add_mutually_exclusive_group()
     points.add_argument("--step", type=int)
     points.add_argument("--grid-n", type=int)
@@ -1005,6 +1085,27 @@ def main(argv=None):
         "transplant",
     ):
         parser.error("--shared-transplant needs intervene --mode transplant")
+    if args.command == "trace" and args.config.name == "trajectories.yaml":
+        from .trace import schedule
+
+        args.trajectory_table = args.config
+        models = schedule(args.config)["models"]
+        if args.model not in models:
+            parser.error("select --model when passing trajectories.yaml to trace")
+        args.config = args.config.parent / models[args.model]["config"]
+    if args.likelihood_data and args.command != "pathway-gate":
+        parser.error("--likelihood-data is for pathway-gate")
+    if args.command in ("ablate-bands", "pathway-gate"):
+        from .trace import schedule
+
+        specs = schedule()["models"]
+        name = args.model or args.config.stem.removesuffix("-pilot")
+        if (
+            name in specs
+            and args.command == "pathway-gate"
+            and not yaml.safe_load(args.config.read_text()).get("fixture")
+        ):
+            args.stage = args.stage or specs[name]["post_training"]["stage"]
     if args.command == "analyze-trajectories":
         cfg = yaml.safe_load(args.config.read_text())
         cfg.setdefault("seed", 7)
@@ -1018,6 +1119,31 @@ def main(argv=None):
             args.target_step,
             shared=args.shared_transplant,
         )
+    if args.command in ("ablate-bands", "pathway-gate"):
+        cfg["pathway"] = args.pathway or "down+o_proj"
+        cfg["band"] = args.band or "full"
+        if not cfg.get("fixture"):
+            spec = specs[name]
+            if (
+                args.config.name != spec["config"]
+                and cfg["initial"]["repo"] != spec["repo"]
+            ):
+                parser.error("model and configuration disagree")
+            if args.command == "ablate-bands":
+                point = next(p for p in spec["checkpoints"] if p["n"] == 86)
+                cfg["target"] = {
+                    "repo": spec["repo"],
+                    "step": point["step"],
+                    "revision": point["revision"],
+                }
+            elif name == "olmo3-7b" and args.likelihood_data:
+                cfg["native_think"] = True
+    if (
+        args.command == "select-pilot-step"
+        and not cfg.get("fixture")
+        and "pilot_checkpoints" not in cfg
+    ):
+        parser.error("select-pilot-step needs a pilot configuration")
     if args.axis != "content":
         if args.command != "shift":
             parser.error("--axis is only valid for shift")
@@ -1027,7 +1153,13 @@ def main(argv=None):
     # The plant layer override is for direct sanity calls only.
     cfg.pop("plant_layer", None)
     if args.pathway:
+        if args.pathway == "all" and args.command != "shift":
+            parser.error("use down+o_proj for joint interventions")
         cfg["pathway"] = args.pathway
+    if args.band:
+        cfg["band"] = args.band
+    if args.controls_at_working_only:
+        cfg["controls_at_working_only"] = True
     reject_weights_only(args.command, cfg)
     if args.preflight and args.command not in ("trace", "analyze-trajectories"):
         preflight(args, cfg)
@@ -1085,7 +1217,11 @@ def main(argv=None):
         resolved = resolve_inputs(args, cfg)
         inputs = resolved[0]
         training, verified = None, False
-        if args.command not in ("sanity", "associate") and not cfg.get("fixture"):
+        if args.command not in (
+            "sanity",
+            "associate",
+            "select-pilot-step",
+        ) and not cfg.get("fixture"):
             # The checked label is part of the fingerprint of every result.
             training = check_training(args.data, cfg, inputs)
             cfg["stage_training_coverage"] = training["coverage"]
@@ -1129,7 +1265,8 @@ def main(argv=None):
             if dev.startswith("cuda"):
                 dev = torch.device(dev).type
             if sanity:
-                config.pop("pathway", None)
+                for option in ("pathway", "band", "controls_at_working_only"):
+                    config.pop(option, None)
             return digest(
                 [
                     config,
@@ -1175,6 +1312,11 @@ def main(argv=None):
                     "fingerprint": gate_key,
                     "step_zero_certified": gate["step_zero_certified"],
                     "initial_step": gate["initial_step"],
+                    **(
+                        {"haar_rotation_certified": gate["haar_rotation_certified"]}
+                        if "haar_rotation_certified" in gate
+                        else {}
+                    ),
                 }
             return result
 

@@ -33,6 +33,8 @@ from .causal import (
     verdict,
 )
 from .data import GUARDS, digest, pack_tensor, token_stratified, unpack_tensor
+from .dose import GRID as WORKING_GRID
+from .dose import budget, calibrate_dose
 from .experiments import run_model
 from .interventions import (
     Reads,
@@ -47,6 +49,7 @@ from .interventions import (
     write_energy,
 )
 from .models import Slot, check_layers, layers
+from .sites import site_numbers, site_spectrum, sites
 from .spectral import svd
 from .subspaces import Component
 
@@ -82,8 +85,14 @@ def unpack_component(row):
     return Component(unpack_tensor(row["q"]), unpack_tensor(row["read"]), row["gap"])
 
 
-def update_spectrum(parent, target, index, mode, device=None):
+def update_spectrum(
+    parent, target, index, mode, device=None, *, pathway="down", band=None
+):
     """Decompose the fitted matrix of one layer without moving whole models."""
+    if band or pathway != "down":
+        site = sites(target, pathway)[index]
+        old = sites(parent, pathway)[index] if mode != "ablate" else None
+        return site_spectrum(site, band or "leading", parent=old, device=device)
     weight = layers(target)[index].W_down
     weight = weight if device is None else weight.to(device)
     if mode != "ablate":
@@ -98,8 +107,8 @@ def fit_layer(target, index, spec, panels, name, cfg, save, *, keep):
     the test after trimming an algebraic step. keep also stores the null refits,
     which the parent test of a transplant evaluates on its own activations.
     """
-    layer = layers(target)[index]
-    only_context = index == 0 and layer.parallel
+    layer = sites(target, cfg.get("pathway", "down"))[index]
+    only_context = layer.token_only
     comp, info, b = propose(
         target, index, spec, panels, name, cfg, save=save, only_context=only_context
     )
@@ -287,7 +296,7 @@ class Calibration:
             for name in here:
                 comp = components[name][ell]
                 # A model in use sits on the device where its controls are drawn.
-                layer = layers(edited())[ell]
+                layer = sites(edited(), cfg.get("pathway", "down"))[ell]
                 seed = int(digest([cfg["seed"], ell, name])[:15], 16)
                 drawn = control_draws(layer, comp, bases[name, ell], cfg, seed)
                 if tag != "unpruned":
@@ -320,7 +329,7 @@ class Calibration:
                     self.shared_energy_matched[name] &= full >= shared
 
                 def dose(name=name, ell=ell, target=target, full=full):
-                    layer = layers(edited())[ell]
+                    layer = sites(edited(), cfg.get("pathway", "down"))[ell]
                     comp = components[name][ell]
                     row = self.reads(name)[ell]
                     return working_dose(layer, row, comp, sign, target, full)
@@ -346,7 +355,7 @@ class Calibration:
     def _reads(self, name):
         """The reads of one row in every layer, on the unedited model."""
         model, found = self.edited(), self.components[name]
-        blocks = layers(model)
+        blocks = sites(model, self.cfg.get("pathway", "down"))
         wanted = [
             (blocks[ell], comp.to(blocks[ell].W_down.device))
             for ell, comp in found.items()
@@ -407,7 +416,8 @@ def intervene_layers(
     if not indices or sorted(set(indices)) != list(indices):
         raise ValueError("layers must be distinct and in ascending order")
     check_layers(parent, indices)
-    grid = cfg.get("beta_grid", [*GRID])
+    working_only = cfg.get("controls_at_working_only", False)
+    grid = list(WORKING_GRID) if working_only else cfg.get("beta_grid", [*GRID])
     if not grid or any(not 0 <= beta <= 1 for beta in grid):
         raise ValueError("invalid beta grid")
     provenance = {
@@ -431,6 +441,16 @@ def intervene_layers(
         "fit": {str(ell): {} for ell in indices},
     }
 
+    pathway = cfg.get("pathway", "down")
+    indices = site_numbers(indices, pathway)
+    locations = sites(parent, pathway)
+    report.update(
+        pathway=pathway,
+        band=cfg.get("band", "leading"),
+        sites={str(i): locations[i].name for i in indices},
+    )
+    report["fit"] = {str(i): {} for i in indices}
+
     def edited():
         """The model that carries the edits. It needs no target in a transplant."""
         return slot.use(parent if transplant else targets[names[0]].model)
@@ -438,7 +458,7 @@ def intervene_layers(
     def evaluate(fn, identity, model, wanted=columns, edits=()):
         def compute():
             m = model()
-            blocks = layers(m)
+            blocks = sites(m, pathway)
             with ExitStack() as stack:
                 for ell, comp, alpha in edits:
                     comp = comp.to(blocks[ell].W_down.device)
@@ -456,18 +476,29 @@ def intervene_layers(
     fitted, bases = {}, {}
     for key, endpoint in endpoints.items():
         mine = [name for name in rows if targets[name].key == key]
-        local = scoped(save, mode, key)
+        local = scoped(save, mode, key, pathway, cfg.get("band"))
         gate = None
         if mode != "ablate":
 
             def screen(m, group, key=key):
-                identity = ["gate", key, "current", group]
+                identity = ["gate", key, role, pathway, group]
                 values = evaluate(gate_score, identity, lambda: m, gated)
                 return screen_means(values, gate_score)
 
             def compare(endpoint=endpoint, screen=screen):
                 # The replaced modules follow the device of the running model.
-                return group_gate(slot.use(endpoint.model), parent, screen)
+                groups = (pathway, "read")
+                if transplant:
+                    return group_gate(
+                        slot.use(parent),
+                        endpoint.model,
+                        screen,
+                        groups=groups,
+                        gain=True,
+                    )
+                return group_gate(
+                    slot.use(endpoint.model), parent, screen, groups=groups, gain=False
+                )
 
             gate = local("gate-group", compare)
         report["targets"][key] = {
@@ -483,7 +514,12 @@ def intervene_layers(
             noise = local(
                 "sqnr-" + digest(list(indices)),
                 lambda endpoint=endpoint: {
-                    str(ell): endpoint.noise(ell) for ell in indices
+                    str(ell): (
+                        endpoint.noise(locations[ell].index)
+                        if locations[ell].kind == "down"
+                        else endpoint.noise(locations[ell].index, locations[ell].kind)
+                    )
+                    for ell in indices
                 },
             )
 
@@ -493,7 +529,17 @@ def intervene_layers(
 
             def compute():
                 target = slot.use(endpoint.model)
-                return pack_spectrum(update_spectrum(parent, target, ell, mode, device))
+                return pack_spectrum(
+                    update_spectrum(
+                        parent,
+                        target,
+                        ell,
+                        mode,
+                        device,
+                        pathway=pathway,
+                        band=cfg.get("band"),
+                    )
+                )
 
             return unpack_spectrum(local(f"spectrum-{ell}", compute))
 
@@ -502,11 +548,7 @@ def intervene_layers(
                 fit = report["fit"][str(ell)]
                 if not report["gate"]["eligible"][name]:
                     fit[name] = {"eligible": False, "validated": False}
-                elif (
-                    ell == 0
-                    and layers(parent)[0].parallel
-                    and not token_stratified(name)
-                ):
+                elif locations[ell].token_only and not token_stratified(name):
                     fit[name] = {
                         "rank": 0,
                         "validated": False,
@@ -526,7 +568,7 @@ def intervene_layers(
                         return fit_layer(
                             target,
                             ell,
-                            spec.to(layers(target)[ell].W_down.device),
+                            spec.to(sites(target, pathway)[ell].W_down.device),
                             panels,
                             name,
                             cfg,
@@ -555,7 +597,7 @@ def intervene_layers(
                     return parent_check(
                         model,
                         ell,
-                        spectrum(ell).to(layers(model)[ell].W_down.device),
+                        spectrum(ell).to(sites(model, pathway)[ell].W_down.device),
                         panels,
                         name,
                         cfg,
@@ -648,7 +690,7 @@ def intervene_layers(
     )
     trimmed = any(retained[name] for name in names)
     ranks = {n: {ell: c.q.size(1) for ell, c in retained[n].items()} for n in rows}
-    if any(whole[name] for name in names):
+    if not working_only and any(whole[name] for name in names):
         plain = calibration(whole, "unpruned")
     else:
         plain = None
@@ -696,14 +738,41 @@ def intervene_layers(
 
     # Stage four. Score each row with all of its layers edited together.
     model = edited()
-    blocks = layers(model)
+    blocks = sites(model, pathway)
     controls, panels_of = working_point.controls, working_point.panels
+    if working_only:
+        report["operating_point"] = {}
+        for name in active:
+            factors = betas[name]
+            scale = budget(factors, blocks, retained[name])
+            edits = [
+                (blocks[i], retained[name][i], scale * b) for i, b in factors.items()
+            ]
+            point = save(
+                "prose-"
+                + digest(
+                    [role, pathway, name, targets[name].key, list(factors.items())]
+                ),
+                partial(
+                    calibrate_dose,
+                    model,
+                    edits,
+                    calibration_panel(panels, "prose"),
+                    cfg["batch"],
+                    transplant=transplant,
+                ),
+            )
+            report["operating_point"][name] = {**point, "budget_scale": scale}
+            betas[name] = {i: b * scale * point["beta"] for i, b in factors.items()}
+        active = [name for name in active if any(betas[name].values())]
+        if not any(n in names for n in active):
+            return {**report, "status": "no feasible positive dose"}
     baseline = evaluate(score, ["evaluation", role, origin, "baseline"], edited)
     report.update(beta_grid=list(grid), dose={})
     cells = {}
     for name in active:
         chosen = list(retained[name])
-        doses = [tuple([float(b)] * len(chosen)) for b in grid]
+        doses = [] if working_only else [tuple([float(b)] * len(chosen)) for b in grid]
         working = tuple(betas[name][ell] for ell in chosen)
         plan = [
             [targets[n].key, n, list(ranks[n].items()), list(retained[n])]
@@ -751,6 +820,28 @@ def intervene_layers(
                 stored = save("energy-" + digest([mode, identity]), measure)
                 requested = [torch.tensor(x, dtype=torch.double) for x in stored]
                 after = evaluate(score, [*identity, "edit"], edited, edits=edits)
+                if pathway == "down+o_proj" and dose == working:
+                    singles = {
+                        kind: evaluate(
+                            score,
+                            [*identity, kind],
+                            edited,
+                            edits=[e for e in edits if blocks[e[0]].kind == kind],
+                        )
+                        for kind in ("down", "o_proj")
+                    }
+                    report.setdefault("I_joint", {})[name] = {
+                        col: oriented(
+                            after[col]
+                            - singles["down"][col]
+                            - singles["o_proj"][col]
+                            + baseline[col],
+                            score,
+                            col,
+                        )
+                        for col in columns
+                        if after[col].ndim == 1
+                    }
                 first = partial(working_point.reads, name)
                 scored = control_columns(columns, dose == working)
                 draws = [

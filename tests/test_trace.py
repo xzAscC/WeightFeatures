@@ -1,6 +1,5 @@
 """Offline v6 measurements and six-model guards."""
 
-import builtins
 import json
 from pathlib import Path
 
@@ -164,7 +163,7 @@ def test_tiers_and_intersection_guard():
         panel_tests(models, families, list(range(9)))
 
 
-def test_trace_and_analysis_cli(tmp_path, monkeypatch, capsys):
+def test_trace_and_analysis_cli(tmp_path, imports, capsys):
     cfg = {
         **pipeline.configure(TINY),
         "axes": list(CONTENT),
@@ -174,15 +173,6 @@ def test_trace_and_analysis_cli(tmp_path, monkeypatch, capsys):
     path = tmp_path / "tiny.yaml"
     path.write_text(yaml.safe_dump(cfg))
     flags = ["--config", str(path), "--output", str(tmp_path)]
-    imports = set()
-    original = builtins.__import__
-
-    def track(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 1 and globals and globals.get("__package__") == "weight_features":
-            imports.add(name)
-        return original(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", track)
     with pytest.raises(ValueError, match="six models"):
         pipeline.main(["analyze-trajectories", *flags])
     imports.clear()

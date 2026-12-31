@@ -279,7 +279,7 @@ def panel_tests(models, families, grid):
 
 @torch.no_grad()
 def analyze(args, code, fixture):
-    from .pipeline import code_hash, shard
+    from .pipeline import code_hash, file_hash, shard
 
     path = TABLE if fixture else args.config
     table = schedule(path)
@@ -287,7 +287,12 @@ def analyze(args, code, fixture):
     inputs = {
         m: [digest(tr[n]) for n in [0, *grid] if n in tr] for m, tr in rows.items()
     }
-    key = digest([code, table, inputs, args.device])
+    # Frozen post-training subspaces depend on the stage config as well as the grid.
+    configs = {
+        m: file_hash(args.config if fixture else path.parent / spec["config"])
+        for m, spec in table["models"].items()
+    }
+    key = digest([code, table, inputs, configs, args.device])
 
     def save(label, fn):
         return shard(args.output / key / "parts" / f"{label}.json", label, key, fn)
@@ -316,6 +321,7 @@ def analyze(args, code, fixture):
         return {
             "grid": grid,
             "T": len(grid),
+            "tier": {3: "A0", 6: "A", 9: "B", 12: "C"}[len(grid)],
             "status": grade(len(grid), True),
             "models": models,
             "tests": tests,
@@ -323,6 +329,14 @@ def analyze(args, code, fixture):
             "joint_provenance_models": [
                 m for m, r in models.items() if not r["lineage_mismatch_pre_vs_post"]
             ],
+            "confirmatory_test_passed": bool(
+                not fixture
+                and len(grid) >= 9
+                and all(m["haar_rotation_certified"] for m in models.values())
+                and tests["weight"].get("holds_jointly")
+                and tests["weight"].get("holds_in_each_model")
+                and tests["weight"]["intersection_union_p"] <= 0.05
+            ),
             "claim": "none",
         }
 

@@ -29,11 +29,11 @@ def band_alignment(coordinates_a, coordinates_b, inner, energies, size):
     coordinates [bands of rows, axes] hold U_B.T @ M @ unit contrast. The terms of
     disjoint bands add up to the value of their union.
     """
-    total = sum(energies["all"])
+    total = energies["all"].sum()
     result = {}
     for name, rows in energies["ranges"].items():
         gain = (coordinates_a[rows] * coordinates_b[rows]).sum(0)
-        share = sum(energies["all"][rows]) / total
+        share = energies["all"][rows].sum() / total
         result[name] = size * gain / total - share * inner
     return result
 

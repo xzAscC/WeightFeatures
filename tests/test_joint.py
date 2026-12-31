@@ -179,7 +179,7 @@ def test_two_layers_match_energy_in_their_own_edited_models(monkeypatch, pair, m
     monkeypatch.setattr(
         joint,
         "group_gate",
-        lambda *a: {"eligible": dict.fromkeys(["qa", "fluency", "code"], True)},
+        lambda *a, **kw: {"eligible": dict.fromkeys(["qa", "fluency", "code"], True)},
     )
     parent, current = pair
     for model in pair:
@@ -449,7 +449,8 @@ def test_shared_base_transplant_isolates_targets_and_resumes(monkeypatch, tmp_pa
     names = cfg["triad"]
     gates = []
 
-    def screened(current, parent, scorer):
+    def screened(current, parent, scorer, *, groups, gain):
+        assert gain and groups[0] == "down"
         base = scorer(current, "baseline")
         gates.append(base)
         return {
@@ -476,7 +477,7 @@ def test_shared_base_transplant_isolates_targets_and_resumes(monkeypatch, tmp_pa
     result = go(store, targets, parent)
     # Every target is loaded once, alone, and released before the next one.
     assert history == names
-    assert len({json.dumps(g) for g in gates}) == 3
+    assert len(gates) == 3 and len({json.dumps(g) for g in gates}) == 1
     keys = {point.key for point in targets.values()}
     assert set(result["targets"]) == keys and len(keys) == 3
     for name in names:
@@ -534,7 +535,7 @@ def test_equal_rows_of_different_targets_do_not_share_scores(monkeypatch, tmp_pa
     cfg = config(triad=["math"], beta_grid=[1.0])
     store = Store(tmp_path)
     monkeypatch.setattr(
-        joint, "group_gate", lambda *a: {"eligible": {"math": True}, "down": {}}
+        joint, "group_gate", lambda *a, **kw: {"eligible": {"math": True}, "down": {}}
     )
     names = ("math", "fluency", "code")
     results, requested = [], []
@@ -570,7 +571,7 @@ def test_code_probe_changes_neither_the_triad_nor_its_energy(monkeypatch):
     monkeypatch.setattr(
         joint,
         "group_gate",
-        lambda *a: {
+        lambda *a, **kw: {
             "eligible": dict.fromkeys([*cfg["triad"], "fluency", "code"], True)
         },
     )
@@ -610,7 +611,7 @@ def test_empty_layers_are_skipped_without_stopping_the_others(monkeypatch, pair)
     monkeypatch.setattr(
         joint,
         "group_gate",
-        lambda *a: {
+        lambda *a, **kw: {
             "eligible": {"math": True, "qa": False, "fluency": True, "code": True}
         },
     )
@@ -664,7 +665,9 @@ def test_empty_layers_are_skipped_without_stopping_the_others(monkeypatch, pair)
     monkeypatch.setattr(
         joint,
         "group_gate",
-        lambda *a: {"eligible": dict.fromkeys(["math", "qa", "fluency", "code"], True)},
+        lambda *a, **kw: {
+            "eligible": dict.fromkeys(["math", "qa", "fluency", "code"], True)
+        },
     )
     result = run(parent, both, [0, 1], cfg, mode="rollback")
     assert result["status"] == "no update"
@@ -681,7 +684,7 @@ def test_components_against_the_gate_leave_before_trimming(monkeypatch, pair):
     monkeypatch.setattr(
         joint,
         "group_gate",
-        lambda *a: {
+        lambda *a, **kw: {
             "eligible": dict.fromkeys([*cfg["triad"], "fluency", "code"], True)
         },
     )
@@ -1037,7 +1040,7 @@ def test_real_fits_trim_and_transplant_end_to_end(monkeypatch):
         update[name] = w
         targets[name] = endpoint(model, name)
     eligible = {"eligible": dict.fromkeys([*names, "fluency", "code"], True)}
-    monkeypatch.setattr(joint, "group_gate", lambda *a: eligible)
+    monkeypatch.setattr(joint, "group_gate", lambda *a, **kw: eligible)
     result = joint.intervene_layers(
         parent,
         targets,
@@ -1094,7 +1097,7 @@ def test_flipped_singular_vectors_cannot_enter_a_resumed_run(monkeypatch, tmp_pa
     """The parent test must use the stored basis, whatever a second SVD returns."""
     cfg = config(beta_grid=[1.0], triad=["math"], eval=4)
     monkeypatch.setattr(
-        joint, "group_gate", lambda *a: {"eligible": {"math": True}, "down": {}}
+        joint, "group_gate", lambda *a, **kw: {"eligible": {"math": True}, "down": {}}
     )
     checked = joint.parent_check
     names = ("math", "fluency", "code", *GUARDS)

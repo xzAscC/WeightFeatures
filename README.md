@@ -18,7 +18,7 @@ done
 ```
 
 The CLI writes JSON under `results/<fingerprint>/`. The key includes the
-configuration, manifest and resolved token hashes, package source, lockfile,
+configuration, manifest and resolved token hashes, the command’s source files, lockfile,
 device and analysis options.
 Rerun the same command to reuse verified artifacts. A failed science gate
 returns exit code 2. Nonfinite JSON, corrupt results and missing real inputs
@@ -148,7 +148,7 @@ SFT parent identifies the third mid-training ingredient.
 `pythia-2.8b.yaml` uses the deduplicated initialization and final release.
 Its stages `archangel_sft` and `archangel_dpo` start from the run without
 deduplication and need their own sanity run. `trajectories.yaml` pins twelve
-pretraining checkpoints for each of the six models. No command reads it yet.
+pretraining checkpoints for each of the six models for `trace` and `analyze-trajectories`.
 `pythia-12b.yaml` uses the run without deduplication, with the Archangel SFT
 model and the deduplicated run as stages. The latter has its own step zero and needs
 its own `sanity --stage deduped`. `olmo2-1b.yaml`, `olmo3-7b.yaml` and `smollm3-3b.yaml`
@@ -157,10 +157,10 @@ override any setting, such as the triad of the RL-Zero runs.
 The earliest public SmolLM3 pretraining revision is step 40,000.
 `smollm3-3b.yaml` identifies that checkpoint, the base and the released
 model. Sanity uses a fixed random rotation of each measured write at
-step 40,000. Passing this diagnostic permits exploratory runs only.
+step 40,000 and checks uniformity of independent Haar ranks across sites.
 Real-data `track`, `shift` and `intervene` results record the gate fingerprint,
 `initial_step` and `step_zero_certified` under `calibration_gate`. Certification
-requires a passing run at actual step zero. For gated MLPs, scaling write
+accepts a passing step zero or verified Haar calibration at the earliest public checkpoint. For gated MLPs, scaling write
 columns by up-projection row norms makes rotation invariance at initialization
 approximate, so verify calibration empirically before interpreting gains.
 
@@ -249,8 +249,8 @@ stay in range and read other words.
 `prepare-data` emits counts and hashes without publishing text. Run
 `sanity --layer i` to save one layer under the shared calibration key.
 Run `sanity` without `--layer` to reuse those shards, compute any missing
-layers and write `sanity.json`. Only the assembled gate can unlock real
-runs. Match the optional OV `--head` between `sanity` and `track`.
+layers and write `sanity.json`. The assembled gate unlocks real
+`track`, `shift` and `intervene` runs. Match the optional OV `--head` between `sanity` and `track`.
 
 Sanity checks layer-averaged calibration and the parallel layer-zero
 identity where applicable. Parallel layer-zero MLPs check behavioral
@@ -279,7 +279,19 @@ fails, `detection_resolved` is false and `learned` is null. The difference
 between current and parent gains on current inputs remains available as
 `weight_gain_delta` when both gains are defined.
 
-For pretraining trajectories, pass immutable `--parent-revision` and
+For the common grid, run `uv run weight-features trace --config configs/olmo2-1b.yaml --tier A0`
+with the model's `--data` and a shared `--output` directory. Choose one `--grid-n`
+or `--step` for a single shard. A0 and A also include real step zero when
+available. B and C add three points each. Repeat for the other five models and run
+`uv run weight-features analyze-trajectories --config configs/trajectories.yaml`
+with that output directory and the offline checkpoint cache. Traces live at
+`trace/<model>/<n>.json`. The three anchors support provenance only, six points
+are interim and nine or twelve permit the registered tests. The Pythia-2.8B
+trajectory and its post-training stages have different lineages, so provenance
+excludes it. Use `--top-pool eligible` or `top_pool: eligible` in YAML to rank
+only eligible rows while retaining the raw score on the original population.
+
+For legacy pretraining pairs, pass immutable `--parent-revision` and
 `--target-revision` SHAs to `sanity` and `track`. Omit `--stage` for
 Pythia pretraining. One initial calibration serves all layers, stages and
 pairs with the same initialization, tokenizer, inputs, head and analysis
@@ -297,16 +309,36 @@ fits in Haar subspaces of the same rank. The full-write baseline preserves
 the singular values and randomizes the right singular vectors. Only the
 unprojected input probe has no random baseline.
 
-`shift --kind mlp` and `shift --kind ov` replay both counterfactual orderings
-on the pooled content domains, or on one configured concept with `--axis`: the
-rows of one domain such as `--axis math`, both poles of an attribute, or all four
-prompts of every item of a behavior. The reuse rule is meant per stage and concept.
-Each ordering reports the inner products of `routed`, `write` and `norm` with
-the total change, which sum to `total`. `norm` collects the post-norm gain
-and scale changes and is zero for models without a post-norm. One layer reports
-its own `layer_reuse` and the additive `sums` behind it. `--layers all` adds these
-sums over the layers and decides `reuse` once for the stage. With a list of layers,
-`complete` is false. The sums of every group of batches are a unit of their own.
+`shift --layers all --pathway all` captures the native MLP and attention
+output projection inputs once per batch and model. Choose `down` or `o_proj`
+to restrict the pathway and `--axis` to restrict the population. The
+`cross_fitted` shares refer to routed, direct write and post-norm changes.
+The denominator must exceed 1.96 cluster standard errors. Profiles list ten
+deciles, leading and subleading bands in that order. The legacy reuse fields
+remain available for comparison.
+
+`ablate-bands` scores four content domains at the pinned pretraining endpoint.
+Use `--band full|leading|subleading|band10_20` and
+`--pathway down|o_proj|down+o_proj`. Each fit freezes the leading positive
+discovery contrast direction. Eight orthogonal deletions must match its
+calibration energy for a control-adjusted estimate. The joint edit scales both
+paths to the larger single-path Frobenius budget. `--controls-at-working-only`
+chooses a dose on independent prose with extra NLL and forward KL each at
+most 0.02 nat/token. These flags are also available on `intervene`.
+
+`pathway-gate` compares both swap directions at the first post-training stage.
+Use `--likelihood-data DIR` for likelihood evaluation. DIR holds the original
+`xstest_prompts.csv` pinned in `configs/sources.yaml` and `likelihood.jsonl`
+with a `benchmark` and immutable `revision` on each row. Supply `openbookqa`,
+`mmlu` and `triviaqa` as a prompt with four choices and a zero-based answer.
+For `gsm8k` supply question, annotated answer and numeric distractors. For
+`numinamath` supply problem, answer, distractors and `verified: true`.
+Use prompt and continuation for `code`, `conifer` and `lambada`, and text
+for `wikitext2`. Risk always uses the two fixed prefixes. OLMo 3 Think also
+scores math with the native template. Without this directory the command
+uses the existing proxy scorer. `select-pilot-step` uses only the calibration
+openings of the three runs in `pythia-70m-pilot.yaml`.
+
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
 
@@ -338,9 +370,9 @@ windows of at most 2,048 tokens for every model. Items are resampled within each
 the benchmark means are averaged with equal weight.
 
 These rules give `statistical_claim`. The formal `claim` and `passes` also need the
-whole protocol: `evaluation_tier: full_benchmark`, an edit of every layer
-(`full_layer_coverage`), a calibration that passed at the real step zero
-(`step_zero_certified`), verified data (`data_verified`) and at least 20 draws of
+whole protocol, including full or likelihood benchmarks, an edit of every layer
+(`full_layer_coverage`), a passing calibration (`step_zero_certified` or
+`haar_rotation_certified`), verified data (`data_verified`) and at least 20 draws of
 either control (`control_draws`). Data are verified if `manifest.json` lists the hashes
 of all four input files and the stage-training coverage is `verified`.
 `exploratory_reasons` lists what is missing, and the claim is then `none`. The

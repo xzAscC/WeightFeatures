@@ -63,13 +63,16 @@ def replace_group(current, parent, group):
     The replaced modules wait on the CPU, so the swap adds no memory to the
     accelerator even if it covers every layer.
     """
-    if group not in ("down", "read"):
+    if group not in ("down", "o_proj", "down+o_proj", "read"):
         raise ValueError(group)
     with ExitStack() as stack:
         for a, b in zip(layers(current), layers(parent), strict=True):
-            attrs = (
-                ["down", "mlp_post"] if group == "down" else ["read_norm", "gate", "up"]
-            )
+            attrs = {
+                "down": ["down", "mlp_post"],
+                "o_proj": ["out", "attn_post"],
+                "down+o_proj": ["down", "mlp_post", "out", "attn_post"],
+                "read": ["read_norm", "gate", "up"],
+            }[group]
             pairs = [(getattr(a, attr), getattr(b, attr)) for attr in attrs]
             activation = getattr(a.block.mlp, "act_fn", None)
             if (
@@ -93,17 +96,22 @@ def replace_group(current, parent, group):
 
 
 @torch.no_grad()
-def group_gate(current, parent, scorer, epsilon=0.03):
+def group_gate(
+    current, parent, scorer, epsilon=0.03, *, groups=("down", "read"), gain=False
+):
     """scorer returns an oriented, higher-is-better score for each concept."""
     baseline = scorer(current, "baseline")
     result = {}
-    for group in ("down", "read"):
+    for group in groups:
         with replace_group(current, parent, group):
             replaced = scorer(current, group)
-            result[group] = {key: baseline[key] - replaced[key] for key in baseline}
+            result[group] = {
+                key: (replaced[key] - baseline[key]) * (1 if gain else -1)
+                for key in baseline
+            }
     # A drop of exactly epsilon, such as 6 of 200 items, must stay a tie.
     result["eligible"] = {
-        key: value > epsilon + 1e-12 for key, value in result["down"].items()
+        key: value > epsilon + 1e-12 for key, value in result[groups[0]].items()
     }
     return result
 

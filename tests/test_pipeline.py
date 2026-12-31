@@ -16,7 +16,9 @@ from weight_features.pipeline import atomic, main, shard, tiny_model
 CONFIG = Path("configs/tiny.yaml")
 
 
-def test_cli_numerical_run_and_resume(tmp_path, capsys):
+def test_cli_numerical_run_and_resume(tmp_path, capsys, imports):
+    from weight_features.pipeline import CODE_SCOPE
+
     flags = ["--config", str(CONFIG), "--output", str(tmp_path)]
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": ""}
     completed = subprocess.run(
@@ -39,10 +41,13 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
     assert report["planted_by_layer"] == {"1": report["planted"]}
     previous = path.stat().st_mtime_ns
     main(["sanity", *flags])
+    assert imports <= CODE_SCOPE["sanity"]
     assert path.stat().st_mtime_ns == previous
     capsys.readouterr()
     for cmd in ("prepare-data", "track", "shift", "associate", "intervene"):
+        imports.clear()
         main([cmd, *flags])
+        assert imports <= CODE_SCOPE[cmd]
         obj = json.loads(capsys.readouterr().out)
         saved = json.loads(Path(obj["path"]).read_text())
         assert saved["schema"] == 1 and len(saved["fingerprint"]) == 64

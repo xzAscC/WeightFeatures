@@ -182,7 +182,7 @@ def test_reversed_gate_direction_stops_update_edits(monkeypatch, mode):
     monkeypatch.setattr(
         causal,
         "group_gate",
-        lambda *args: {"eligible": dict.fromkeys(columns, True)},
+        lambda *args, **kw: {"eligible": dict.fromkeys(columns, True)},
     )
     new, old = [layers(m)[1].W_down for m in (current, parent)]
     spec = svd(new if mode == "ablate" else new - old)
@@ -988,7 +988,9 @@ def test_wrong_sign_component_does_not_trim_the_others(monkeypatch, mode):
     freeze(monkeypatch, {"math": [0, 1], "qa": [1], "risk": [2]}, ranks)
     columns = [*names, "fluency", "code"]
     monkeypatch.setattr(
-        causal, "group_gate", lambda *args: {"eligible": dict.fromkeys(columns, True)}
+        causal,
+        "group_gate",
+        lambda *args, **kw: {"eligible": dict.fromkeys(columns, True)},
     )
     spec = svd(layers(current)[1].W_down - layers(parent)[1].W_down)
     monkeypatch.setattr(causal, "svd", lambda w: spec)

@@ -46,6 +46,7 @@ from .interventions import (
 )
 from .models import layers
 from .selectivity import holm
+from .sites import sites
 from .spectral import Spectrum, stiefel, svd
 from .subspaces import (
     fit,
@@ -162,12 +163,12 @@ def stiefel_null(
 
     def block(rng, count, start):
         # A generator bounds the bases alive in one forward pass.
-        vs = (stiefel(*spec.v.shape, rng) for _ in range(count))
+        vs = (spec.pull(stiefel(*spec.v.shape, rng)) for _ in range(count))
 
         def project(m, vs, half=slice(0, 2)):
             return draw_blocks(
                 m,
-                layers(m)[index],
+                sites(m, cfg.get("pathway", "down"))[index],
                 samples[half],
                 vs,
                 cfg,
@@ -234,11 +235,15 @@ def verdict(u, q, b, null):
 def pack_spectrum(spec):
     """Store the basis itself. A repeated SVD may return other signs."""
     factors = {key: pack_tensor(getattr(spec, key)) for key in ("u", "s", "v")}
+    if spec.gauge is not None:
+        factors["gauge"] = pack_tensor(spec.gauge)
     return {**factors, "gap": spec.gap, "rank": spec.rank}
 
 
 def unpack_spectrum(row):
     factors = {key: unpack_tensor(row[key]) for key in ("u", "s", "v")}
+    if "gauge" in row:
+        factors["gauge"] = unpack_tensor(row["gauge"])
     return Spectrum(**factors, gap=row["gap"], rank=row["rank"])
 
 
@@ -249,7 +254,7 @@ def observed_splits(model, index, spec, panels, name, cfg, role, save, splits):
     """
     samples = [sample_splits(panels, name)[SPLITS.index(s)] for s in splits]
     label = f"{role}-{index}-{population_name(name)}"
-    layer = layers(model)[index]
+    layer = sites(model, cfg.get("pathway", "down"))[index]
     found = observe(
         model, layer, samples, [spec.v], cfg, None, save, label, splits=splits
     )
@@ -294,7 +299,7 @@ def validate_component(
 
 def component(model, index, spec, panels, name, cfg, *, save=direct):
     """Rank from label permutations, then D2 trace compared with Stiefel fits."""
-    only_context = index == 0 and layers(model)[index].parallel
+    only_context = sites(model, cfg.get("pathway", "down"))[index].token_only
     comp, info, b = propose(
         model, index, spec, panels, name, cfg, save=save, only_context=only_context
     )
@@ -704,10 +709,14 @@ def intervene(
         return {k: torch.tensor(values[k], dtype=torch.double) for k in wanted}
 
     def screen(m, group):
-        values = evaluate(gate_score, m, ["gate", "current", group], gated)
+        values = evaluate(gate_score, m, ["gate", role, group], gated)
         return screen_means(values, gate_score)
 
-    gate = group_gate(current, parent, screen)
+    gate = (
+        group_gate(parent, current, screen, gain=True)
+        if transplant
+        else group_gate(current, parent, screen)
+    )
     report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
     old, trained = layers(parent)[index], layers(current)[index]
     layer = old if transplant else trained
