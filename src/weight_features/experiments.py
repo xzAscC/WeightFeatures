@@ -926,7 +926,7 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
     by_axis = defaultdict(list)
     maximum = None
     interactions = {}
-    missing, undecided, eligibility = set(), set(), {}
+    missing, undecided, unmatched, eligibility = set(), set(), set(), {}
     plants, estimators = {}, {}
     blocks = layers(model)
     plant_layer = cfg.get("plant_layer", min(1, len(blocks) - 1))
@@ -944,9 +944,11 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         for name, r in result.items():
             if "layer0_interaction" in r:
                 interactions[name] = r["layer0_interaction"]
-                for check in interactions[name].values():
+                for split, check in interactions[name].items():
                     if check["matched"]:
                         maximum = max(maximum or 0.0, check["max_abs"])
+                    else:
+                        unmatched.add(f"{name}/{split}")
                 continue
             if r["plant"] is not None:
                 plants.setdefault(str(index), {})[name] = r["plant"]
@@ -987,6 +989,8 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         "global_holm": global_adjusted,
         "layer0_identity": maximum,
         "layer0_interactions": interactions,
+        # Without a quad on one token the identity was not tested at all.
+        "layer0_unmatched": sorted(unmatched),
         "layer_zero_max": maximum,
         "missing_coverage": sorted(missing),
         "undecided": sorted(undecided),
@@ -1000,7 +1004,12 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         "passed": min(global_adjusted.values(), default=1.0) > 0.01
         and not missing
         and not undecided
-        and (maximum is None or maximum <= 1e-6)
+        and not unmatched
+        and (
+            maximum <= 1e-6
+            if maximum is not None
+            else head is not None or not blocks[0].parallel
+        )
         and all(
             p["limit"] is not None
             for layer_controls in estimators.values()
@@ -1069,7 +1078,7 @@ def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
         if "layer0_interaction" in row:
             for result in (row, a[name]):
                 for check in result["layer0_interaction"].values():
-                    if check["matched"] and check["max_abs"] > 1e-6:
+                    if not check["matched"] or check["max_abs"] > 1e-6:
                         raise ValueError("parallel layer-zero check failed")
         if index == 0 and head is None and new.parallel and token_stratified(name):
             for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2] if s in r):
@@ -1133,7 +1142,58 @@ def apply_ov(layer, z):
     return output
 
 
+def reuse_summary(sums):
+    """The reuse rule on additive sums, of one layer or of several.
+
+    Inner products are means per prefix. The two shares of energy inside the
+    parent's span are ratios of sums, which cannot be averaged over layers.
+    """
+    baseline = sums["parent"]["projected"] / max(1e-30, sums["parent"]["energy"])
+    orders = [
+        {
+            **{
+                key: r[key] / sums["count"]
+                for key in ("write", "routed", "norm", "total")
+            },
+            "parent_span": r["span"] / max(r["energy"], 1e-30),
+        }
+        for r in sums["orderings"]
+    ]
+    return {
+        "parent_span": baseline,
+        "orderings": orders,
+        "reuse": all(
+            t["routed"] > t["write"] and t["parent_span"] >= baseline for t in orders
+        ),
+    }
+
+
+def stage_shift(rows):
+    """Decide reuse once for a stage, from the raw sums of all its layers."""
+    counts = {row["sums"]["count"] for row in rows}
+    if len(counts) != 1:
+        raise ValueError("layers of one stage need the same prefixes")
+
+    def add(parts):
+        return {key: sum(part[key] for part in parts) for key in parts[0]}
+
+    sums = [row["sums"] for row in rows]
+    total = {
+        "count": counts.pop(),
+        "parent": add([x["parent"] for x in sums]),
+        "orderings": [
+            add(parts) for parts in zip(*(x["orderings"] for x in sums), strict=True)
+        ],
+    }
+    return {
+        "max_error": max(row["max_error"] for row in rows),
+        **reuse_summary(total),
+        "sums": total,
+    }
+
+
 def shift(parent, current, index, panel, cfg, kind):
+    """Split the change of one layer. Its reuse decision is not that of a stage."""
     from .shift import Shift
 
     old, new = layers(parent)[index], layers(current)[index]
@@ -1240,23 +1300,19 @@ def shift(parent, current, index, panel, cfg, kind):
             stats[i]["total"] += energy(delta)
             stats[i]["span"] += energy(pre_gain @ u)
             stats[i]["energy"] += energy(pre_gain)
-    baseline = energies.pop("projected") / max(1e-30, energies.pop("parent"))
-    orders = [
-        {
-            "write": r["write"] / count,
-            "routed": r["routed"] / count,
-            "norm": r["norm"] / count,
-            "total": r["total"] / count,
-            "parent_span": r["span"] / max(r["energy"], 1e-30),
-        }
-        for r in stats
-    ]
+    sums = {
+        "count": count,
+        "parent": {
+            "projected": energies.pop("projected"),
+            "energy": energies.pop("parent"),
+        },
+        "orderings": [dict(r) for r in stats],
+    }
+    summary = reuse_summary(sums)
     return {
         "max_error": max_error,
-        "parent_span": baseline,
-        "orderings": orders,
-        "reuse": all(
-            t["routed"] > t["write"] and t["parent_span"] >= baseline for t in orders
-        ),
+        "layer_reuse": summary.pop("reuse"),
+        **summary,
         "energies": {k: v / count for k, v in energies.items()},
+        "sums": sums,
     }

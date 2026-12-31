@@ -12,10 +12,13 @@ from test_models import tiny
 
 from weight_features import causal, interventions, joint, pipeline
 from weight_features.causal import pack_tensor, unpack_tensor
-from weight_features.data import CONTENT, SPLITS, fixture
+from weight_features.data import CONTENT, GUARDS, SPLITS, fixture
 from weight_features.interventions import (
     Reads,
+    dissociation,
     dose_energy,
+    guard,
+    matches,
     sequential,
     triad,
     write,
@@ -54,7 +57,6 @@ def frozen(columns):
                 "p": 0.01,
             },
             "component": joint.pack_component(comp),
-            "u": pack_tensor(spec.u),
             "current": {
                 "b": pack_tensor(torch.eye(k, dtype=torch.double)),
                 "null": null,
@@ -130,6 +132,15 @@ def test_one_joint_layer_reproduces_the_single_layer_path(monkeypatch, pair):
                         found = y["scores"][col][space][key]
                         assert found == pytest.approx(value, abs=1e-6)
     assert result["triad"]["passes"] == single["triad"]["passes"]
+    assert result["decision"] == single["decision"]
+    for name, row in result["unpruned"].items():
+        other = single["unpruned"][name]
+        assert row["layers"] == other["layers"] == [1]
+        assert row["doses"]["1"] == pytest.approx(other["doses"]["1"], rel=1e-4)
+        assert set(row["cells"]) == {*cfg["triad"], "fluency", "code", *GUARDS}
+        for col, cell in row["cells"].items():
+            for key, value in cell.items():
+                assert value == pytest.approx(other["cells"][col][key], abs=1e-6)
 
 
 def last_outputs(model, index, panel, edits, sign):
@@ -164,6 +175,7 @@ def test_two_layers_match_energy_in_their_own_edited_models(monkeypatch, pair, m
     cfg = config(triad=["qa"], beta_grid=[0.0, 0.5, 1.0])
     monkeypatch.setattr(joint, "svd", lambda w: svd(w, k=12))
     monkeypatch.setattr(joint, "fit_layer", frozen({"qa": [0, 1]}))
+    monkeypatch.setattr(joint, "parent_check", accepted)
     monkeypatch.setattr(
         joint,
         "group_gate",
@@ -201,6 +213,7 @@ def test_two_layers_match_energy_in_their_own_edited_models(monkeypatch, pair, m
         mode=mode,
         row_gates={"qa": gate},
         score=lambda m: causal.fixture_score(m, names=("qa", "fluency", "code")),
+        guards=(),
     )
     row = result["dose"]["qa"]
     assert row["layers"] == [0, 1] and set(row["beta"]) == {"0", "1"}
@@ -298,16 +311,10 @@ def test_joint_layers_with_output_norms_mark_unreachable_controls(monkeypatch):
 
     assert result["triad"]["controls_matched"]
     # A control that stays below its target can never support the decision.
-    monkeypatch.setattr(
-        joint, "triad", lambda *args, **kwargs: {"passes": True, "cells": {}}
-    )
-    assert run(parent, dict.fromkeys(cfg["triad"], endpoint(current)), [1], cfg)[
-        "triad"
-    ]["passes"]
-    monkeypatch.setattr(interventions, "reaches", lambda a, b: False)
+    monkeypatch.setattr(interventions, "matches", lambda a, b: False)
     unmatched = run(parent, dict.fromkeys(cfg["triad"], endpoint(current)), [0, 1], cfg)
-    assert not unmatched["triad"]["passes"]
     assert not unmatched["triad"]["controls_matched"]
+    assert not unmatched["triad"]["passes"] and unmatched["decision"]["claim"] == "none"
 
 
 @torch.no_grad()
@@ -324,7 +331,7 @@ def test_cached_rank_checks_equal_a_fresh_validation(pair, name):
     kept = causal.stiefel_null(
         current, *args, ranks, "current", causal.direct, keep=True
     )
-    found = {"u": spec.u}
+    found = {}
     b = causal.replication(current, *args)
     found["current"] = {"b": pack_tensor(b), "null": [row[0] for row in kept]}
     bases = [unpack_tensor(row[1]) for row in kept]
@@ -338,7 +345,7 @@ def test_cached_rank_checks_equal_a_fresh_validation(pair, name):
             fresh = causal.validate_component(
                 model, *args, comp, role, causal.direct, fit_model=current
             )
-            cached = joint.cached_check(found, comp, role)
+            cached = joint.cached_check(found, spec.u, comp, role)
             assert cached["validated"] == fresh["validated"]
             for key in ("trace", "null95", "p"):
                 assert cached[key] == pytest.approx(fresh[key], rel=1e-6, abs=1e-9)
@@ -375,6 +382,14 @@ class Store:
         return shard(self.root / f"{key}.json", key, "run", compute)
 
 
+def accepted(parent, index, spec, panels, name, cfg, save, bases):
+    """A parent test that every frozen component passes."""
+    return {
+        "b": pack_tensor(torch.eye(len(spec.s), dtype=torch.double)),
+        "null": [[0.0] * bases[0].size(1)] * 20,
+    }
+
+
 def shared_setup(monkeypatch, cfg, *, seeds=(1, 2, 3)):
     """Three targets of one parent. Each has its own update and own gate."""
     parent = tiny_model("parent", "cpu")
@@ -408,14 +423,7 @@ def shared_setup(monkeypatch, cfg, *, seeds=(1, 2, 3)):
         point.spec_name = name
         targets[name] = point
     monkeypatch.setattr(joint, "fit_layer", frozen({name: [0] for name in rows}))
-    monkeypatch.setattr(
-        joint,
-        "parent_check",
-        lambda parent, index, spec, panels, name, cfg, save, bases: {
-            "b": pack_tensor(torch.eye(len(spec.s), dtype=torch.double)),
-            "null": [[0.0] * bases[0].size(1)] * 20,
-        },
-    )
+    monkeypatch.setattr(joint, "parent_check", accepted)
     return parent, targets, history
 
 
@@ -487,7 +495,10 @@ def test_shared_base_transplant_isolates_targets_and_resumes(monkeypatch, tmp_pa
     fit_keys = [k for k in store.computed if k.startswith("fit-")]
     assert len(fit_keys) == 5 and len({k.split("-")[1] for k in fit_keys}) == 3
     kinds = {k.split("-")[0] for k in store.computed}
-    assert {"scores", "control", "energy", "gate", "sqnr", "parent", "fit"} <= kinds
+    assert kinds == {
+        *("scores", "control", "scale", "energy", "gate", "sqnr", "parent", "fit"),
+        "spectrum",
+    }
 
     # A finished run needs no target at all.
     parent, targets, history = shared_setup(monkeypatch, cfg)
@@ -495,7 +506,7 @@ def test_shared_base_transplant_isolates_targets_and_resumes(monkeypatch, tmp_pa
     assert not history and again == json.loads(json.dumps(result))
 
     # Interrupt at several stages. The resumed result is the same.
-    for stage in ("fit", "parent", "energy", "control"):
+    for stage in ("spectrum", "fit", "parent", "energy", "scale", "control"):
         parent, targets, history = shared_setup(monkeypatch, cfg)
         folder = tmp_path / stage
         store, seen = Store(folder), []
@@ -513,7 +524,7 @@ def test_shared_base_transplant_isolates_targets_and_resumes(monkeypatch, tmp_pa
         resumed = Store(folder)
         assert json.loads(json.dumps(go(resumed, targets, parent))) == again
         assert not set(store.computed) & set(resumed.computed)
-        if stage in ("energy", "control"):
+        if stage in ("energy", "scale", "control"):
             assert not history
 
 
@@ -540,6 +551,7 @@ def test_equal_rows_of_different_targets_do_not_share_scores(monkeypatch, tmp_pa
                 save=store,
                 row_gates=positive_gates(["math"]),
                 score=lambda m: causal.fixture_score(m, names=names),
+                guards=(),
             )
         )
         requested.append(set(store.requested))
@@ -581,6 +593,8 @@ def test_code_probe_changes_neither_the_triad_nor_its_energy(monkeypatch):
     for name in cfg["triad"]:
         assert probed["dose"][name] == plain["dose"][name]
     assert set(probed["probe"]) == {"code"} and "code" in probed["dose"]
+    assert probed["probe"]["code"]["controls_matched"] is True
+    assert "code" not in probed["unpruned"]
     assert 0 <= probed["fit"]["1"]["code"]["overlap_math"] <= 1
     with pytest.raises(ValueError, match="only code is a probe"):
         run(parent, {**targets, "prose": probe}, [1], cfg, **options)
@@ -746,9 +760,19 @@ def test_sequential_uses_the_exact_scale_without_a_norm(monkeypatch):
 
 
 def test_match_tolerance_accepts_only_rounding():
-    assert interventions.reaches(1.0, 1.0) and interventions.reaches(1.0, 0.99995)
-    assert not interventions.reaches(1.0, 0.999)
-    assert interventions.reaches(1e-13, 0.0) and not interventions.reaches(1e-11, 0.0)
+    assert matches(1.0, 1.0) and matches(0.99995, 1.0) and matches(1.0001, 1.0)
+    assert not matches(0.999, 1.0) and not matches(1.001, 1.0)
+    # No absolute slack: a control without energy never matches an edit with some.
+    assert matches(0.0, 0.0) and not matches(0.0, 1e-13)
+    assert matches(1e-13, 1e-13) and not matches(1e-13, 0.0)
+
+    def dead(layer):
+        return None, Reads(torch.zeros(5, 1, dtype=torch.double))
+
+    comp = Component(torch.eye(4)[:, :1], torch.eye(4)[:1], 1.0)
+    tiny_target = [torch.full((5,), 1e-13, dtype=torch.double)]
+    with sequential([(flat_layer(), comp)], tiny_target, dead) as report:
+        assert report[0]["energy"] == 0 and not report[0]["matched"]
 
 
 def test_small_edits_keep_their_energy_without_a_norm():
@@ -768,29 +792,144 @@ def test_reads_and_full_inputs_give_the_same_write():
     assert torch.equal(write(comp, Reads(comp.coordinates(z))), comp.apply(z))
 
 
-def test_controls_near_a_zero_base_rate_may_cost_up_to_epsilon():
-    rows = ["math", "qa", "risk"]
+ROWS = ["math", "qa", "risk"]
 
-    def decide(cost, base_rate=0.041, epsilon=0.03):
-        base = torch.full((64,), base_rate)
-        ctrl = (base + cost).repeat(4, 1)
-        gain = {row: base + 0.2 for row in rows}
-        scores = {
-            a: {
-                b: (base, gain[a] if a == b or b == "code" else base, ctrl, ctrl)
-                for b in [*rows, "fluency", "code"]
-            }
-            for a in rows
+
+def panel_scores(edited=ROWS, *, base_rate=0.5, cost=0.0, change=-0.2, columns=ROWS):
+    """A clean result: each edit moves only its own column, and prose is kept."""
+    base = torch.full((64,), base_rate, dtype=torch.double)
+    ctrl = (base + cost).repeat(4, 1)
+    prose = torch.tensor([[800.0, 400.0]], dtype=torch.double).repeat(64, 1)
+    lambada = torch.full((64,), 0.5, dtype=torch.double)
+    return {
+        a: {
+            **{
+                b: (base, base + change * (a == b or b == "code"), ctrl, ctrl)
+                for b in [*columns, "fluency", "code"]
+            },
+            "wikitext2": (prose, prose, prose.repeat(4, 1, 1), prose.repeat(4, 1, 1)),
+            "lambada": (lambada, lambada, lambada.repeat(4, 1), lambada.repeat(4, 1)),
         }
-        found = triad(scores, rows, draws=20, transplant=True, epsilon=epsilon)
+        for a in edited
+    }
+
+
+def verdict(scores, rows=ROWS, **options):
+    options = {"controls_matched": True, "draws": 20, **options}
+    return dissociation(scores, rows, **options)
+
+
+def test_controls_may_cost_a_tenth_of_the_base_rate_and_never_more():
+    def decide(cost, base_rate):
+        scores = panel_scores(base_rate=base_rate, cost=cost, change=0.2)
+        options = {"controls_matched": True, "draws": 20, "transplant": True}
+        found = triad(scores, ROWS, **options)
         return found["passes"], found["cells"]["math"]["qa"]["full"]["passes"]
 
-    # A tenth of the base rate would be 0.41 points here.
-    assert decide(0.0) == (True, True)
-    assert decide(0.0042) == (True, True)
-    assert decide(0.05) == (False, False)
-    # A high base rate keeps the relative limit.
-    assert decide(0.029, base_rate=0.6)[1]
+    assert decide(0.0, 0.041) == (True, True)
+    assert decide(0.0041, 0.041) == (True, True)
+    # These costs are below three points, but not below a tenth of the score.
+    assert decide(0.0042, 0.041) == decide(0.02, 0.041) == (False, False)
+    assert decide(0.029, 0.2) == (False, False)
+    assert decide(0.029, 0.6) == (True, True)
+
+
+def test_code_as_a_row_has_to_pass_its_own_diagonal():
+    rows = ["math", "qa", "code"]
+    scores = panel_scores(rows, columns=rows)
+    for name in ("math", "qa"):
+        scores[name]["code"] = scores[name]["qa" if name == "math" else "math"]
+    assert verdict(scores, rows)["claim"] == "triple_dissociation"
+    base, _, *controls = scores["code"]["code"]
+    scores["code"]["code"] = (base, base, *controls)
+    found = verdict(scores, rows)
+    assert not found["passes"] and not found["cells"]["code"]["code"]["full"]["passes"]
+    # Outside the triad it is a probe, whatever its values are.
+    assert "passes" not in verdict(panel_scores())["cells"]["math"]["code"]["full"]
+
+
+@pytest.mark.parametrize("transplant", [False, True])
+def test_one_two_and_three_edited_rows_support_different_claims(transplant):
+    change = 0.2 if transplant else -0.2
+    claims = {1: "selective_effect", 2: "double_dissociation", 3: "triple_dissociation"}
+    for count, claim in claims.items():
+        edited = ROWS[:count]
+
+        def decide(scores, **options):
+            found = verdict(scores, transplant=transplant, **options)
+            assert found["passes"] == (found["claim"] != "none")
+            return found["claim"]
+
+        def shifted(row, col, by, edited=edited):
+            scores = panel_scores(edited, change=change)
+            base, _, *controls = scores[row][col]
+            scores[row][col] = (base, base + by, *controls)
+            return scores
+
+        clean = panel_scores(edited, change=change)
+        assert decide(clean) == claim
+        assert verdict(clean, transplant=transplant)["edited_rows"] == edited
+        assert decide(clean, controls_matched=False) == "none"
+        # The diagonal has to exceed epsilon in the direction of the edit.
+        assert decide(shifted("math", "math", change / 10)) == "none"
+        assert decide(shifted("math", "math", -change)) == "none"
+        for col in ROWS[1:]:
+            # Every other column must not degrade. A row that was not edited may
+            # improve, while two edited rows have to leave each other alone.
+            assert decide(shifted("math", col, -0.05)) == "none"
+            improved = decide(shifted("math", col, 0.05))
+            assert improved == ("none" if col in edited else claim)
+        assert decide(shifted("math", "fluency", 0.05)) == "none"
+    with pytest.raises(ValueError, match="three distinct"):
+        triad(panel_scores(ROWS[:2]), ROWS, controls_matched=True)
+    with pytest.raises(ValueError, match="at least one edited"):
+        verdict({})
+
+
+def test_every_claim_needs_both_prose_guards():
+    assert verdict(panel_scores())["guardrails_complete"]
+    for name in GUARDS:
+        scores = panel_scores()
+        for row in scores.values():
+            del row[name]
+        found = verdict(scores)
+        assert found["claim"] == "none" and not found["passes"]
+        assert not found["guardrails_complete"]
+
+    def with_guard(name, change, controls=None):
+        scores = panel_scores()
+        base, after, *old = scores["qa"][name]
+        scores["qa"][name] = (base, change(after), *(controls or old))
+        return verdict(scores)
+
+    def bits(factor):
+        return lambda x: x * torch.tensor([factor, 1.0], dtype=torch.double)
+
+    # Two bits per byte may rise by two percent. A fall is no harm.
+    assert with_guard("wikitext2", bits(1.019))["passes"]
+    assert with_guard("wikitext2", bits(0.5))["passes"]
+    failed = with_guard("wikitext2", bits(1.021))
+    assert not failed["passes"] and failed["guardrails_complete"]
+    assert not failed["guardrails_passed"]
+    cell = failed["cells"]["qa"]["wikitext2"]["full"]
+    assert cell["base"] == 2 and cell["delta"] == pytest.approx(0.042)
+    for change, passes in ((0.029, True), (-0.029, True), (0.031, False)):
+        assert with_guard("lambada", lambda x, c=change: x + c)["passes"] == passes
+    assert not with_guard("lambada", lambda x: x - 0.031)["passes"]
+    base = panel_scores()["qa"]["wikitext2"][0]
+    costly = [bits(1.11)(base).repeat(4, 1, 1)] * 2
+    assert not with_guard("wikitext2", lambda x: x, costly)["passes"]
+
+
+def test_guard_intervals_use_the_ratio_of_sums():
+    base = torch.tensor([[100.0, 10.0], [300.0, 90.0]], dtype=torch.double)
+    after = base * torch.tensor([1.5, 1.0], dtype=torch.double)
+    found = guard("wikitext2", base, after, draws=200)
+    assert found["base"] == 4 and found["delta"] == pytest.approx(2)
+    # Resampled documents keep their own sizes.
+    assert found["delta_ci"] == pytest.approx([100 / 60, 5.0])
+    with pytest.raises(ValueError, match="unpaired documents"):
+        guard("wikitext2", base, after.flip(0))
 
 
 @pytest.mark.parametrize(
@@ -808,6 +947,7 @@ def test_layer_options_are_checked_before_any_run(tmp_path, capsys):
     for bad in (
         ["intervene", "--layer", "1", "--layers", "1"],
         ["track", "--layers", "1"],
+        ["associate", "--layers", "1"],
         ["sanity", "--layers", "all"],
         ["intervene", "--shared-transplant"],
         ["track", "--shared-transplant"],
@@ -846,7 +986,8 @@ def test_joint_cli_has_its_own_key_and_schema(tmp_path, capsys):
         a, b = single["result"]["fit"][name], one["result"]["fit"]["1"][name]
         assert a["rank"] == b["rank"] and a["validated"] == b["validated"]
         assert a["trace"] == b["trace"] and a["null95"] == b["null95"]
-        assert b["sqnr"] > 10 and not b["sqnr_undecided"]
+        # An ablation edits the full write, so this rule does not concern it.
+        assert b["sqnr"] > 10 and "sqnr_undecided" not in b
     main(["track", "--config", str(CONFIG), "--output", str(tmp_path)])
     tracked = json.loads(capsys.readouterr().out)["result"]
     assert tracked["sqnr"] == b["sqnr"] and tracked["sqnr_undecided"] is False
@@ -899,12 +1040,14 @@ def test_real_fits_trim_and_transplant_end_to_end(monkeypatch):
         [0, 1],
         panels,
         cfg,
-        lambda m: causal.fixture_score(m, names=[*names, "fluency", "code"]),
+        lambda m: causal.fixture_score(m, names=[*names, "fluency", "code", *GUARDS]),
         gate_score=gate_score,
         row_gates=positive_gates(names),
         mode="transplant",
     )
     for name in names:
+        info = result["fit"]["1"][name]
+        assert info["singular_gap"] > 0 and info["eigen_gap"] > 0
         assert result["fit"]["0"][name]["reason"] == "no update"
         info = result["fit"]["1"][name]
         assert info["rank"] == info["trimmed_rank"] == 1
@@ -922,7 +1065,8 @@ def test_zero_dose_is_the_baseline(monkeypatch, pair):
 
     def score(model):
         calls.append(any(layer.down._forward_hooks for layer in layers(model)))
-        return causal.fixture_score(model, names=("math", "fluency", "code"))
+        names = ("math", "fluency", "code", *GUARDS)
+        return causal.fixture_score(model, names=names)
 
     result = run(parent, {"math": endpoint(current)}, [0, 1], cfg, score=score)
     zero, full = result["dose"]["math"]["curve"]
@@ -931,6 +1075,224 @@ def test_zero_dose_is_the_baseline(monkeypatch, pair):
         for stats in cell.values():
             assert stats["base"] == stats["edited"]
             assert stats["base"] == pytest.approx(stats["control"], abs=1e-6)
-    # One baseline, then one edit and all control draws at the only other dose.
-    assert calls == [False, *[True] * (1 + 2 * cfg["controls"])]
+    # The matrix without trimming comes first. This score keeps no cache, so its
+    # baseline is repeated. Then one edit and all control draws at the only dose.
+    assert calls == [False, True, False, *[True] * (1 + 2 * cfg["controls"])]
     assert full["dose"] == 1.0
+
+
+@torch.no_grad()
+def test_flipped_singular_vectors_cannot_enter_a_resumed_run(monkeypatch, tmp_path):
+    """The parent test must use the stored basis, whatever a second SVD returns."""
+    cfg = config(beta_grid=[1.0], triad=["math"], eval=4)
+    monkeypatch.setattr(
+        joint, "group_gate", lambda *a: {"eligible": {"math": True}, "down": {}}
+    )
+    checked = joint.parent_check
+    names = ("math", "fluency", "code", *GUARDS)
+
+    def go(folder, *, stop=None, flip=False):
+        parent, targets, _ = shared_setup(monkeypatch, cfg, seeds=(1,))
+        monkeypatch.setattr(joint, "parent_check", checked)
+        sign = torch.ones(3)
+        sign[::2] = -1 if flip else 1
+
+        def signed(w):
+            spec = svd(w)
+            spec.u, spec.v = spec.u * sign, spec.v * sign
+            return spec
+
+        monkeypatch.setattr(joint, "svd", signed)
+        store = Store(folder)
+        store.stop = stop
+        result = run(
+            parent,
+            targets,
+            [1],
+            cfg,
+            mode="transplant",
+            save=store,
+            row_gates=positive_gates(["math"]),
+            score=lambda m: causal.fixture_score(m, names=names),
+        )
+        return json.loads(json.dumps(result)), store.computed
+
+    expected, _ = go(tmp_path / "whole")
+    with pytest.raises(TimeoutError):
+        go(tmp_path / "cut", stop=lambda key: key.startswith("parent-"))
+    resumed, computed = go(tmp_path / "cut", flip=True)
+    assert resumed == expected
+    assert not any(key.startswith(("spectrum-", "fit-")) for key in computed)
+
+
+@torch.no_grad()
+def test_each_control_scale_is_a_unit_of_its_own(monkeypatch, tmp_path, pair):
+    """An interrupted draw resumes at the layer where it stopped."""
+    cfg = config(triad=["qa"], beta_grid=[0.5], controls=1)
+    monkeypatch.setattr(joint, "fit_layer", frozen({"qa": [0]}))
+    replays, real = [], joint.read_rows
+    names = ("qa", "fluency", "code", *GUARDS)
+
+    def spy(model, wanted, panel, cfg):
+        replays.append(len(wanted))
+        return real(model, wanted, panel, cfg)
+
+    monkeypatch.setattr(joint, "read_rows", spy)
+    targets = {"qa": endpoint(pair[1])}
+
+    def go(folder, stop=None):
+        replays.clear()
+        store = Store(folder)
+        store.stop = stop
+        score = lambda m: causal.fixture_score(m, names=names)
+        return run(pair[0], targets, [0, 1], cfg, save=store, score=score), store
+
+    whole, store = go(tmp_path / "whole")
+    kinds = [key.split("-")[0] for key in store.computed]
+    # Two doses, two spaces, one draw: one unit per layer and one for the scores.
+    assert kinds.count("scale") == 8 and kinds.count("control") == 4
+    controls = []
+
+    def stop(key):
+        controls.append(key.startswith("control"))
+        return sum(controls) == 2
+
+    with pytest.raises(TimeoutError):
+        go(tmp_path / "cut", stop)
+    assert not any(layer.down._forward_hooks for layer in layers(pair[1]))
+    resumed, after = go(tmp_path / "cut")
+    assert json.loads(json.dumps(resumed)) == json.loads(json.dumps(whole))
+    # Both scales of the interrupted draw were already stored.
+    kinds = [key.split("-")[0] for key in after.computed]
+    assert kinds.count("scale") == 4 and kinds.count("control") == 3
+    go(tmp_path / "cut")
+    assert not replays
+
+
+@torch.no_grad()
+def test_matrix_without_trimming_survives_an_empty_active_set(monkeypatch, pair):
+    """Both rows have signal only in the direction that they share."""
+    cfg = config(beta_grid=[1.0], triad=["math", "qa"])
+    parent, current = pair
+    columns = {"math": [0], "qa": [0]}
+    monkeypatch.setattr(joint, "fit_layer", frozen(columns))
+    names = ["math", "qa", "fluency", "code", *GUARDS]
+    options = {"score": lambda m: causal.fixture_score(m, names=names)}
+    result = run(
+        parent, dict.fromkeys(cfg["triad"], endpoint(current)), [1], cfg, **options
+    )
+    assert result["status"] == "no validated component" and "dose" not in result
+    assert set(result["unpruned"]) == {"math", "qa"}
+
+    def component(model, index, spec, panels, name, cfg, *, save):
+        q = spec.u[:, columns[name]]
+        info = {"rank": 1, "validated": True, "p": 0.01}
+        return Component(q, q.T @ spec.matrix, 1.0), info
+
+    monkeypatch.setattr(causal, "component", component)
+    single = causal.intervene(
+        parent,
+        current,
+        1,
+        fixture(cfg),
+        cfg,
+        options["score"],
+        gate_score=gate_score,
+    )
+    assert single["status"] == "no validated component"
+    for name, row in result["unpruned"].items():
+        assert row["layers"] == [1] and 0 < row["doses"]["1"] <= 1
+        assert set(row["cells"]) == set(names)
+        for col, cell in row["cells"].items():
+            assert set(cell) == {"base", "edited", "delta", "delta_ci"}
+            other = single["unpruned"][name]["cells"][col]
+            assert cell["delta"] == pytest.approx(other["delta"], abs=1e-6)
+        assert row["cells"]["math"]["delta"] != 0
+
+
+@torch.no_grad()
+def test_probe_leaves_layers_without_a_shared_energy(monkeypatch, pair):
+    """Code never falls back to its own limit where the triad edits nothing."""
+    cfg = config(beta_grid=[1.0])
+    parent, current = pair
+    monkeypatch.setattr(joint, "svd", lambda w: svd(w, k=12))
+    fits = frozen({"math": [0], "qa": [1], "risk": [2], "code": [3]})
+
+    def fit_layer(target, index, spec, panels, name, *args, **kwargs):
+        if index == 0 and name != "code":
+            return {"info": {"rank": 0, "validated": False}}
+        return fits(target, index, spec, panels, name, *args, **kwargs)
+
+    monkeypatch.setattr(joint, "fit_layer", fit_layer)
+    targets = dict.fromkeys([*cfg["triad"], "code"], endpoint(current))
+    result = run(parent, targets, [0, 1], cfg)
+    assert result["calibration"]["0"]["target"] is None
+    assert result["calibration"]["0"]["zero_energy"] == ["code"]
+    assert result["dose"]["code"]["layers"] == [1]
+    energies, blocks = joint.attainable, layers(current)
+
+    def attainable(layer, row, comp, *args):
+        full, ceiling = energies(layer, row, comp, *args)
+        return full, 0.0 if layer.block is blocks[1].block and comp is dead else ceiling
+
+    dead = None
+    monkeypatch.setattr(joint, "attainable", attainable)
+    real = joint.unpack_component
+    seen = []
+
+    def unpack(row):
+        nonlocal dead
+        seen.append(real(row))
+        dead = seen[0]
+        return seen[-1]
+
+    monkeypatch.setattr(joint, "unpack_component", unpack)
+    monkeypatch.setattr(joint, "prune", lambda comps, keep: comps)
+    result = run(parent, targets, [1], cfg)
+    # One triad row without energy sets the shared energy to zero for all.
+    assert result["status"] == "zero energy"
+    assert set(result["calibration"]["1"]["zero_energy"]) == {*cfg["triad"], "code"}
+
+
+@torch.no_grad()
+def test_dose_is_the_smallest_one_under_an_output_norm():
+    """The energy passes its value at dose one long before dose one."""
+    norm = torch.nn.RMSNorm(2, eps=1e-6)
+    norm.weight.copy_(torch.tensor([1.0, 0.1]))
+    layer = SimpleNamespace(mlp_post=norm, W_down=torch.zeros(2, 1))
+    comp = Component(torch.tensor([[0.0], [1.0]]), torch.ones(1, 1), 0.0)
+    row = torch.tensor([[1.0, -1.0]]), Reads(torch.tensor([[1.9]], dtype=torch.double))
+    y, delta = row[0], torch.tensor([[0.0, 1.9]])
+    full = write_energy(norm, y, delta).item()
+    beta = joint.working_dose(layer, row, comp, 1, full, full)
+    assert 0 < beta < 0.25
+    assert write_energy(norm, y, beta * delta).item() == pytest.approx(full, rel=1e-4)
+    layer.mlp_post = torch.nn.Identity()
+    full = write_energy(layer.mlp_post, y, delta).item()
+    assert joint.working_dose(layer, row, comp, 1, full, full) == 1.0
+    assert joint.working_dose(layer, row, comp, 1, full / 4, full) == pytest.approx(0.5)
+
+
+@torch.no_grad()
+def test_single_layer_path_keeps_tiny_updates_and_skips_layer_zero():
+    cfg = config(triad=["qa"], controls=1, beta_grid=[1.0])
+    current = tiny_model("parent", "cpu")
+    layer = layers(current)[1]
+    layer.down.bias.fill_(100.0)
+    spec = svd(1e-7 * torch.randn(32, 48))
+    q = spec.u[:, :1]
+    comp = Component(q, q.T @ spec.matrix, 1.0)
+    cal = causal.calibration_panel(fixture(cfg), "qa")
+    ceiling, full, (_, y, _, delta, _) = causal.calibrate_row(
+        current, layer, cal, comp, spec, cfg, 1, -1
+    )
+    # The FP32 sum y + delta returns y here, and the edit seemed to do nothing.
+    assert dose_energy(layer.mlp_post, y, delta).max() == 0
+    assert ceiling == full > 0
+    spec = svd(layers(current)[0].W_down)
+    for name, reason in (
+        ("risk", "parallel layer-zero MLP"),
+        ("qa", "no contextual variation"),
+    ):
+        comp, info = causal.component(current, 0, spec, fixture(cfg), name, cfg)
+        assert comp is None and info["reason"] == reason

@@ -19,7 +19,10 @@ from .selectivity import Axis
 from .subspaces import population
 
 CONTENT = ("math", "code", "qa", "prose")
+BEHAVIORS = ("if", "faithfulness", "sycophancy", "risk")
 ATTRIBUTES = ("formality", "sentiment", "toxicity")
+# General prose that no edit may harm. Scored on benchmarks only, never measured.
+GUARDS = ("wikitext2", "lambada")
 SPLITS = ("discovery", "replication", "calibration")
 POLES = ("negative", "positive")
 
@@ -27,6 +30,18 @@ POLES = ("negative", "positive")
 def token_stratified(name):
     """Axes measured on one prefix per document, compared within last tokens."""
     return name in CONTENT or name in ATTRIBUTES
+
+
+def population_name(name):
+    """The four content domains form one population, every other axis its own."""
+    return "content" if name in CONTENT else name
+
+
+def opening(text):
+    """Open a document with at most eight words, leaving some to write."""
+    words = text.split()
+    count = min(8, len(words) - 1)
+    return " ".join(words[:count]) if count >= 4 else None
 
 
 def records(path):
@@ -298,7 +313,7 @@ class Exclusions:
 def sequences(row, tokenizer):
     """Return exact prompt candidates and token spans involving continuations.
 
-    Spans are 13-grams, or 4 to 12 tokens across a prompt and answer boundary.
+    Spans are 13-grams, or 4 to 12 tokens that include some of an answer.
     """
     prompts = row["prompts"] if "prompts" in row else [row["text"]]
     variants = dict.fromkeys([*prompts, *(p.rstrip() for p in prompts)])
@@ -312,16 +327,24 @@ def sequences(row, tokenizer):
         standalone = ngrams(encode(tokenizer, answer))
         if answer not in REFUSAL:
             spans.update(standalone)
+            # A complete short text may lie inside the answer, with or without
+            # the space that opens it.
+            for text in (answer, answer.strip()):
+                ids_inside = encode(tokenizer, text)
+                for k in range(4, 13):
+                    spans.update(ngrams(ids_inside, k))
         for p in [*variants, *spaced]:
             full, cut = encode(tokenizer, p + answer), len(encode(tokenizer, p))
-            joint = ngrams(full)
+            joint, last = ngrams(full), len(full)
             if answer in REFUSAL:
+                # The fixed alternatives themselves are no evidence of overlap.
                 joint.difference_update(standalone)
+                last = cut
             spans.update(joint)
             spans.update(
                 tuple(full[i : i + k])
                 for k in range(4, 13)
-                for i in range(max(0, cut - k + 1), min(cut, len(full) - k + 1))
+                for i in range(max(0, cut - k + 1), min(last, len(full) - k + 1))
             )
     # A classifier reads the model's own text after this prompt, never an answer.
     if "continuation_prompt" in row:
@@ -356,7 +379,7 @@ def owner_key(name, ids):
 
     A shared namespace would let one axis remove rows of another.
     """
-    return ("decision", "content" if name in CONTENT else name, digest(ids))
+    return ("decision", population_name(name), digest(ids))
 
 
 def balanced_poles(rows, key):
@@ -381,6 +404,9 @@ def evaluated_pole(row):
         raise ValueError(f"rebuild {row['axis']} items as single documents")
     if row.get("continuation_pole") not in POLES or not row.get("continuation_prompt"):
         raise ValueError(f"rebuild {row['axis']} items with continuation prompts")
+    if row["continuation_prompt"] != opening(row["text"]):
+        # Any other prompt could show the classifier its own document.
+        raise ValueError(f"rebuild {row['axis']} items with their own openings")
     return row.get("group", ""), POLES.index(row["continuation_pole"])
 
 
@@ -448,14 +474,17 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             continue
         if split not in SPLITS or r["source"] not in [s["path"] for s in catalog[name]]:
             raise ValueError("unknown split or source")
-        doc = (r["source"], r["doc"])
+        group = population_name(name)
+        doc = (group, r["source"], r["doc"])
         if excluded.matches(r, ()):
             continue
         if doc in docs:
             raise ValueError("multiple prefixes per document")
         docs.add(doc)
         cluster = r.get("cluster", r["doc"])
-        keys = [("cluster", cluster)]
+        # Populations never share an estimate. A common namespace would let one
+        # axis stop or change another.
+        keys = [("cluster", group, cluster)]
         if token_stratified(name):
             if name in ATTRIBUTES and "prompts" in r:
                 raise ValueError(f"rebuild {name} rows as single documents")
@@ -478,7 +507,7 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
         raw = variants[: len(texts)]
         if excluded.matches(r, variants, spans):
             continue
-        for key in keys + [("prefix", digest(x)) for x in raw]:
+        for key in keys + [("prefix", group, digest(x)) for x in raw]:
             register(owners, key, split)
         if token_stratified(name):
             measured = measured_prefix(r, raw[0], tokenizer, cfg["seed"])
@@ -503,6 +532,8 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
             ]
             if len(set(map(tuple, ids))) != 4:
                 raise ValueError("behavioral cue after read position")
+            if len({x[-1] for x in ids}) != 1:
+                raise ValueError("behavioral versions need one decision token")
             probes = ids
         if excluded.matches({}, probes):
             continue
@@ -568,8 +599,9 @@ def fixture(cfg):
     panels = {}
     for split in SPLITS:
         rng = torch.Generator().manual_seed(int(digest([split, cfg["seed"]])[:15], 16))
-        # Each even/odd calibration half has two contexts per domain/token.
-        labels = torch.arange(4).repeat_interleave(48)
+        # Each calibration half keeps four contexts per token on both sides of
+        # math, code, qa and prose, also with their balanced backgrounds.
+        labels = torch.arange(4).repeat_interleave(96)
         ids = torch.randint(1, 60, (len(labels), 10), generator=rng)
         ids[:, :4] = labels[:, None] + 1
         ids[:, -1] = torch.arange(len(labels)) // 2 % 12 + 4

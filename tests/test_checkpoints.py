@@ -177,8 +177,12 @@ def pickled(root, model, *, shards=3):
     root.mkdir(parents=True, exist_ok=True)
     model.config.save_pretrained(root)
     state = {k: v.clone() for k, v in model.state_dict().items()}
-    # Old uploads contain mask buffers that current code ignores.
-    state["gpt_neox.layers.0.attention.masked_bias"] = torch.tensor(-1e9)
+    # Old uploads contain mask buffers that current code ignores. The value is
+    # out of range for FP16 and was published as -inf.
+    dtype = next(model.parameters()).dtype
+    mask = torch.tensor(-1e9).to(dtype)
+    assert torch.isinf(mask) == (dtype == torch.float16)
+    state["gpt_neox.layers.0.attention.masked_bias"] = mask
     if shards is None:
         torch.save(state, root / "pytorch_model.bin")
         return state
@@ -200,9 +204,9 @@ def test_pickled_shards_become_loadable_safetensors(staging, tmp_path, shards, d
     repo, root = "local/model", tmp_path / "models--local--model" / "snapshots" / A
     model = tiny("gpt_neox", depth=2).to(dtype)
     state = pickled(root, model, shards=shards)
-    assert not staging.converted(root)
+    assert not staging.converted(root, repo)
     staging.convert(root, repo)
-    assert staging.converted(root) and not list(root.glob("*.partial"))
+    assert staging.converted(root, repo) and not list(root.glob("*.partial"))
     record = json.loads((root / "conversion.json").read_text())
     for source, row in record.items():
         assert row["sha256"] == hashlib.sha256((root / source).read_bytes()).hexdigest()
@@ -248,7 +252,7 @@ def test_conversion_runs_no_pickled_code_and_checks_its_index(staging, tmp_path)
         with pytest.raises(error, match=match):
             staging.convert(root, "local/model")
         # Without the index the loader finds no complete checkpoint.
-        assert not staging.converted(root)
+        assert not staging.converted(root, "local/model")
         assert not (root / "model.safetensors.index.json").exists()
         assert not list(root.glob("*.partial"))
 
@@ -281,6 +285,94 @@ def test_conversion_runs_no_pickled_code_and_checks_its_index(staging, tmp_path)
     broken(outside, ValueError, "pickled index")
 
 
+@torch.no_grad()
+def test_only_the_negative_infinite_causal_mask_may_be_nonfinite(staging, tmp_path):
+    mask = "gpt_neox.layers.0.attention.masked_bias"
+    cases = [(mask, -torch.inf, True), ("h.0.attn.masked_bias", -torch.inf, True)]
+    cases += [(mask, bad, False) for bad in (torch.inf, torch.nan)]
+    cases += [
+        (name, -torch.inf, False)
+        for name in (
+            "gpt_neox.layers.0.attention.bias",
+            "gpt_neox.layers.0.attention.dense.bias",
+            "gpt_neox.layers.0.mlp.dense_4h_to_h.weight",
+            "masked_bias",
+        )
+    ]
+    for i, (name, value, accepted) in enumerate(cases):
+        root = tmp_path / str(i)
+        root.mkdir()
+        state = {"w": torch.ones(2), name: torch.tensor([value], dtype=torch.float16)}
+        torch.save(state, root / "pytorch_model.bin")
+        if accepted:
+            staging.convert(root, "local/model")
+            assert staging.converted(root, "local/model")
+        else:
+            with pytest.raises(FloatingPointError, match=name):
+                staging.convert(root, "local/model")
+
+
+@torch.no_grad()
+def test_changed_conversions_are_found_and_repeated(staging, tmp_path, monkeypatch):
+    from safetensors.torch import load_file, save_file
+
+    repo = "local/model"
+    pickled(tmp_path, tiny("gpt_neox", depth=2))
+    staging.convert(tmp_path, repo)
+    spec = {"repo": repo, "revision": A}
+    monkeypatch.setattr(pipeline, "snapshot", lambda **spec: tmp_path)
+    clean = pipeline.weight_identity(spec)
+    shard = tmp_path / "model-00001-of-00003.safetensors"
+    assert clean["files"][shard.name] == shard.stat().st_size
+    assert len(clean["files"]) == 4 and clean["conversion"]
+    index = tmp_path / "model.safetensors.index.json"
+    record = tmp_path / "conversion.json"
+
+    def edit_weight():
+        state = load_file(shard)
+        next(v for v in state.values() if v.ndim == 2)[0, 0] += 1
+        save_file(state, shard, metadata={"format": "pt"})
+
+    def edit_source():
+        source = tmp_path / "pytorch_model-00002-of-00003.bin"
+        data = bytearray(source.read_bytes())
+        data[len(data) // 2] ^= 1
+        source.write_bytes(data)
+
+    def rewrite(path, change):
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    for change in (
+        edit_weight,
+        edit_source,
+        shard.unlink,
+        index.unlink,
+        record.unlink,
+        lambda: record.write_text("{"),
+        lambda: rewrite(record, lambda x: x.popitem()),
+        lambda: rewrite(record, lambda x: next(iter(x.values())).pop("sha256")),
+        lambda: rewrite(index, lambda x: x["weight_map"].popitem()),
+    ):
+        backup = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        assert staging.converted(tmp_path, repo)
+        change()
+        assert not staging.converted(tmp_path, repo)
+        for path, data in backup.items():
+            path.write_bytes(data)
+    # Weights of the same size and shape still give another fingerprint, because
+    # the new record states another hash.
+    source = tmp_path / "pytorch_model-00001-of-00003.bin"
+    state = torch.load(source, weights_only=True)
+    next(v for v in state.values() if v.ndim == 2)[0, 0] += 1
+    torch.save(state, source)
+    staging.convert(tmp_path, repo)
+    changed = pipeline.weight_identity(spec)
+    assert changed["files"] == clean["files"]
+    assert changed["conversion"] != clean["conversion"]
+
+
 class Hub:
     """Serve one repository per name with verified metadata."""
 
@@ -310,6 +402,8 @@ class Hub:
 def test_staging_converts_a_pickled_revision_once(staging, tmp_path, monkeypatch):
     remote, cache = tmp_path / "remote", tmp_path / "cache"
     state = pickled(remote, tiny("gpt_neox", depth=2).half())
+    # This file was overwritten by the final model and must not be downloaded.
+    (remote / "model.safetensors").write_bytes(b"another revision")
     (remote / "modeling_custom.py").write_text("raise SystemExit")
     monkeypatch.setattr(staging, "HF_HUB_CACHE", cache)
     repo = "EleutherAI/pythia-12b"
@@ -318,6 +412,7 @@ def test_staging_converts_a_pickled_revision_once(staging, tmp_path, monkeypatch
     staging.stage(hub, spec, weights=True)
     root = cache / "models--EleutherAI--pythia-12b" / "snapshots" / A
     assert not (root / "modeling_custom.py").exists()
+    assert not (root / "model.safetensors").exists()
     # The required index comes from the conversion.
     loaded = load_checkpoint(spec, cache=cache)
     assert loaded.config.num_hidden_layers == 2
@@ -347,6 +442,18 @@ def test_safetensors_are_preferred_and_required_sets_are_complete(staging):
     assert pick(["a", "pytorch_model.bin", bins[1]], "r") == ["a", "pytorch_model.bin"]
     with pytest.raises(ValueError, match="no weights"):
         pick(["config.json"], "r")
+    # Single files of these runs hold the final model at many revisions.
+    for repo in models.SHARDED:
+        names = ["config.json", single, *bins, "pytorch_model.bin"]
+        assert pick(names, repo) == ["config.json", *bins]
+        assert pick([*names, sharded, "model-1"], repo) == [
+            "config.json",
+            sharded,
+            "model-1",
+        ]
+        for names in ([single], ["pytorch_model.bin"], [single, bins[1]], []):
+            with pytest.raises(ValueError, match="no indexed shards"):
+                pick(["config.json", *names], repo)
 
 
 def test_all_staging_covers_stages_shared_rows_and_classifiers(
@@ -377,13 +484,26 @@ def test_all_staging_covers_stages_shared_rows_and_classifiers(
     weights, rewards = run("--only", "track")
     assert set(runs[1:]).isdisjoint(weights) and not rewards
     weights, _ = run("--only", "models", config="configs/olmo3-7b.yaml")
-    assert {f"allenai/Olmo-3-7B-RL-Zero-{x}" for x in ("Math", "General", "IF")} < set(
-        weights
-    )
+    runs = ("Math", "General", "IF", "Code")
+    assert {f"allenai/Olmo-3-7B-RL-Zero-{x}" for x in runs} < set(weights)
     raw["shared_targets"]["toxicity"] = {"target": {"repo": "x/y", "revision": A}}
     path = tmp_path / "explicit.yaml"
     path.write_text(yaml.safe_dump(raw))
     assert "x/y" in run("--only", "models", config=path)[0]
+    # The default triad needs no classifier, but two stages and a shared row do.
+    raw = yaml.safe_load(PILOT.read_text())
+    raw["triad"] = ["math", "qa", "risk"]
+    raw["stages"]["sentiment"]["triad"] = ["math", "qa", "sentiment"]
+    raw["shared_targets"] = {"toxicity": "toxicity"}
+    raw["classifiers"]["toxicity"].update(
+        {key: raw["classifiers"]["sentiment"][key] for key in ("repo", "revision")}
+    )
+    path.write_text(yaml.safe_dump(raw))
+    assert run("--only", "models", config=path)[1] == ["lvwerra/distilbert-imdb"]
+    del raw["shared_targets"]
+    path.write_text(yaml.safe_dump(raw))
+    assert run("--only", "models", config=path)[1] == ["lvwerra/distilbert-imdb"]
+    assert not run("--only", "models", "--stage", "formality", config=path)[1]
 
 
 def test_classifier_staging_accepts_either_weight_format(
@@ -451,6 +571,13 @@ def test_sqnr_uses_the_published_formats():
     # The same update is invisible in BF16 and clear in FP32.
     small = parent + 2e-6 * torch.randn_like(parent)
     assert sqnr(small.to(torch.bfloat16), rounded) < 10 < sqnr(small, parent)
+    # A file of 32 bits may hold values that were rounded to 16 bits.
+    for kind in (torch.bfloat16, torch.float16):
+        a, b = [x.to(kind) for x in (parent, small)]
+        assert sqnr(b.float(), a.float()) == sqnr(b, a)
+        assert spectral.stored_dtype(a.float()) == kind
+    assert spectral.stored_dtype(small) == torch.float32
+    assert spectral.stored_dtype(rounded.double()) == torch.bfloat16
     with pytest.raises(ValueError, match="shape"):
         sqnr(parent[:3], parent)
     with pytest.raises(FloatingPointError):
@@ -492,6 +619,16 @@ def test_large_models_need_one_big_or_two_small_gpus(monkeypatch):
     assert balanced(large, "cuda") and balanced(large, "cuda:1")
     fake_gpus(monkeypatch, 94 * gib)
     assert not balanced(large, "cuda")
+    # Several GPUs have to hold the weights together, next to their activations.
+    for sizes in ((16, 16), (24, 16), (23, 23)):
+        fake_gpus(monkeypatch, *(size * gib for size in sizes))
+        with pytest.raises(RuntimeError, match="44 GiB in FP32"):
+            balanced(large, "cuda")
+    fake_gpus(monkeypatch, 16 * gib, 16 * gib, 24 * gib)
+    assert balanced(large, "cuda")
+    fake_gpus(monkeypatch, 24 * gib)
+    with pytest.raises(RuntimeError, match="27 GiB in FP32"):
+        balanced(7_300_000_000, "cuda")
 
 
 def test_preflight_rejects_a_model_that_cannot_fit(monkeypatch, tmp_path):
@@ -500,8 +637,28 @@ def test_preflight_rejects_a_model_that_cannot_fit(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     fake_gpus(monkeypatch, 40 << 30)
     cfg = {"parent": {"repo": "x/y"}, "target": {"repo": "x/y"}, "triad": []}
-    args = SimpleNamespace(command="track", device="cuda")
+    args = SimpleNamespace(command="track", device="cuda", layers=None)
     pipeline.preflight(args, cfg)
+    # Two copies of this size need 54 GiB. Only some commands hold both.
+    monkeypatch.setattr(pipeline, "parameter_count", lambda *a: 7_300_000_000)
+    pipeline.preflight(args, cfg)
+    for command, layers_, refused in (
+        ("shift", None, True),
+        ("shift", "all", True),
+        ("intervene", None, True),
+        ("intervene", [1], False),
+    ):
+        args = SimpleNamespace(command=command, device="cuda", layers=layers_)
+        if refused:
+            with pytest.raises(RuntimeError, match="54 GiB"):
+                pipeline.preflight(args, cfg)
+        else:
+            pipeline.preflight(args, cfg)
+    monkeypatch.undo()
+    monkeypatch.setattr(pipeline, "snapshot", lambda **spec: tmp_path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    fake_gpus(monkeypatch, 40 << 30)
+    args = SimpleNamespace(command="track", device="cuda", layers=None)
     monkeypatch.setattr(models, "LARGE_MODEL", 1000)
     with pytest.raises(RuntimeError, match="FP32"):
         pipeline.preflight(args, cfg)
@@ -557,8 +714,9 @@ def test_track_and_parent_check_hold_one_model_at_a_time(moves, monkeypatch):
     assert slot.use(parent) is parent and slot.use(current) is current and not events
 
 
-def test_group_gate_borrows_only_the_replaced_modules(monkeypatch):
-    """The parent stays on the CPU. Its modules visit the running model."""
+def test_group_gate_exchanges_only_the_replaced_modules(monkeypatch):
+    """The parent stays on the CPU. Its modules visit the running model, and the
+    ones they replace make room for them until they return."""
     from weight_features.interventions import replace_group
 
     parent, current = tiny("olmo2", depth=2), tiny("olmo2", depth=2).to("meta")
@@ -568,25 +726,49 @@ def test_group_gate_borrows_only_the_replaced_modules(monkeypatch):
     )
     for group, attrs in (("down", ("down", "mlp_post")), ("read", ("up", "gate"))):
         moved.clear()
+        expected = [
+            step
+            for a, b in zip(layers(current), layers(parent), strict=True)
+            for attr in attrs
+            for step in ((getattr(a, attr), "cpu"), (getattr(b, attr), "meta"))
+        ]
         with replace_group(current, parent, group):
-            lent = [module for module, _ in moved]
-            wanted = [getattr(x, a) for x in layers(parent) for a in attrs]
-            assert {id(m) for m in lent} == {id(m) for m in wanted}
-            assert all(device == "meta" for _, device in moved)
-        # Everything returns, in reverse order, after its hook is gone.
-        back = moved[len(lent) :]
-        assert back == [(module, "cpu") for module in reversed(lent)]
+            # A module leaves before its replacement arrives, so the peak never
+            # exceeds the memory of one model.
+            pairs = [moved[i : i + 2] for i in range(0, len(moved), 2)]
+            assert all([d for _, d in pair] == ["cpu", "meta"] for pair in pairs)
+            assert {(id(m), d) for m, d in moved} == {(id(m), d) for m, d in expected}
+        # Everything returns in reverse order, also after an error.
+        home = {"cpu": "meta", "meta": "cpu"}
+        out = moved[: len(expected)]
+        assert moved[len(out) :] == [(m, home[d]) for m, d in reversed(out)]
+        moved.clear()
+        with pytest.raises(RuntimeError), replace_group(current, parent, group):
+            raise RuntimeError
+        assert len(moved) == 2 * len(expected)
+        assert "forward" not in layers(current)[0].down.__dict__
     moved.clear()
     with replace_group(parent, copy.deepcopy(parent), "down"):
         assert not moved
 
 
-def test_alternating_commands_refuse_two_large_models(monkeypatch):
+def test_alternating_commands_need_memory_for_two_models(monkeypatch):
     model = tiny_model("parent", "cpu")
-    monkeypatch.setattr(pipeline, "LARGE_MODEL", 10)
     assert pipeline.hold_pair(model, model, "cpu") == (model, model)
+    size = 8 * sum(p.numel() for p in model.parameters())
+    fake_gpus(monkeypatch, models.HEADROOM + size - 1)
     with pytest.raises(RuntimeError, match="intervene --layers"):
         pipeline.hold_pair(model, model, "cuda")
+    fake_gpus(monkeypatch, models.HEADROOM + size)
+    models.check_pair(size // 8, "cuda")
+    # A pair of 12B models fits only on one very large GPU, and never on two.
+    for sizes, fits in (((48, 48), False), ((94,), True)):
+        fake_gpus(monkeypatch, *(x << 30 for x in sizes))
+        if fits:
+            models.check_pair(11_846_072_320, "cuda")
+        else:
+            with pytest.raises(RuntimeError, match="88 GiB"):
+                models.check_pair(11_846_072_320, "cuda")
 
 
 @torch.no_grad()
@@ -707,10 +889,13 @@ def test_olmo_rl_zero_and_pythia_12b_lineage():
         "revision": "a81bae42db3975be1671e27b9c9a56da1a9f980f",
     }
     shared = configure(path, shared=True)
-    assert shared["triad"] == list(shared["shared_targets"]) == ["math", "qa", "if"]
+    assert shared["triad"] == ["math", "qa", "if"]
+    # Code is a probe for the reverse transfer and no row of the triad.
+    assert list(shared["shared_targets"]) == ["math", "qa", "if", "code"]
     assert shared["parent"] == base and "target" not in shared
     repos = [row["target"]["repo"][-7:] for row in shared["shared_targets"].values()]
-    assert repos == ["ro-Math", "General", "Zero-IF"]
+    assert repos == ["ro-Math", "General", "Zero-IF", "ro-Code"]
+    assert shared["stage_training_coverage"] == "unverified_external_posttraining"
     for name in ("math", "general", "if", "code"):
         cfg = configure(path, f"rl_zero_{name}")
         assert cfg["parent"] == base and cfg["triad"] == ["math", "qa", "if"]
@@ -748,6 +933,10 @@ def test_shared_rows_are_resolved_and_validated(tmp_path):
         "math",
         "code",
     }
+    assert (cfg["stage_training_key"], cfg["stage_training_coverage"]) == (
+        "stage-training",
+        "verified",
+    )
     explicit = {"target": {"repo": "x/y", "revision": A}}
     assert go(shared_targets={"math": explicit})["shared_targets"]["math"] == explicit
     other = {**explicit, "parent": {"repo": "x/z", "revision": B}}
@@ -865,7 +1054,11 @@ def test_shared_endpoints_verify_every_step_zero(monkeypatch):
     assert loads == ["p", "s", "t1"] and targets["math"].model is model
     # Every target is put into the canonical form of the one parent.
     for old, new in zip(layers(found), layers(model), strict=True):
-        torch.testing.assert_close(new.write_norms(), old.write_norms())
+        torch.testing.assert_close(
+            new.write_norms(), old.write_norms(), rtol=1e-6, atol=0
+        )
+        # FP64 sums on the CPU do not depend on where the parent happens to be.
+        assert {x.dtype for x in old.write_norms()} == {torch.float64}
         norms = new.up.weight.norm(dim=1)
         torch.testing.assert_close(norms, torch.ones_like(norms))
     changed.append(True)
@@ -878,3 +1071,150 @@ def test_registry_names_known_axes():
         raw = yaml.safe_load(path.read_text())
         assert set(CONTENT) <= set(raw["axes"])
         assert not any("classifier" in row for row in raw.get("stages", {}).values())
+
+
+def test_shared_transplants_exclude_the_training_data_of_every_stage(tmp_path):
+    raw = yaml.safe_load(PILOT.read_text())
+    raw["stages"]["toxicity"].update(
+        stage_training_key="external-data",
+        stage_training_coverage="unverified_external_posttraining",
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    alone = configure(path, "toxicity")
+    assert pipeline.training_keys(alone) == ["external-data"]
+    cfg = configure(path, shared=True)
+    assert pipeline.stage_training(cfg) == {
+        "key": ["stage-training", "external-data"],
+        "coverage": "unverified_external_posttraining",
+    }
+    common = {"path": "a", "revision": A}
+    catalog = {
+        "stage-training": [common, {"path": "b", "revision": A}],
+        "external-data": [{"path": "c", "revision": A}, common],
+    }
+    specs = pipeline.training_specs(cfg, catalog)
+    assert [spec["path"] for spec in specs] == ["a", "b", "c"]
+    # With every stage verified, the manifest has to list the whole union.
+    raw["stages"]["toxicity"]["stage_training_coverage"] = "verified"
+    path.write_text(yaml.safe_dump(raw))
+    cfg = {**configure(path, shared=True), "catalog": catalog}
+    assert cfg["stage_training_coverage"] == "verified"
+    inputs = {"stage-training": "hash"}
+
+    def coverage(rows):
+        sources = [{**spec, "rows": 1} for spec in rows]
+        manifest = {
+            "files": {"stage-training.jsonl": "hash"},
+            "stage_training": {"sources": sources},
+        }
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+        return pipeline.check_training(tmp_path, cfg, inputs)["coverage"]
+
+    assert coverage(specs) == "verified"
+    assert coverage(specs[:2]) == "unverified_manifest"
+    # The same general label for all stages does not turn into another one.
+    for row in raw["stages"].values():
+        row["stage_training_coverage"] = "unverified_pretraining"
+    path.write_text(yaml.safe_dump(raw))
+    merged = configure(path, shared=True)["stage_training_coverage"]
+    assert merged == "unverified_pretraining"
+
+
+def test_initial_step_has_one_value_in_both_fields(tmp_path, monkeypatch, capsys):
+    raw = yaml.safe_load(Path("configs/tiny.yaml").read_text())
+    path = tmp_path / "config.yaml"
+
+    def go(**changes):
+        path.write_text(yaml.safe_dump({**raw, **changes}))
+        return configure(path)
+
+    assert pipeline.initial_step(go()) == 0
+    assert pipeline.initial_step(go(initial_step=5)) == 5
+    for bad in (True, -1, 1.0, "0"):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            go(initial_step=bad)
+    real = yaml.safe_load(Path("configs/pythia-12b.yaml").read_text())
+    real["initial"] = {"repo": "x/y", "revision": A, "step": 1000}
+    raw = real
+    assert pipeline.initial_step(go()) == 1000
+    assert pipeline.initial_step(go(initial_step=1000)) == 1000
+    for other in (0, 999):
+        with pytest.raises(ValueError, match="contradict"):
+            go(initial_step=other)
+    # The CLI certifies step zero from the resolved value.
+    monkeypatch.setattr(pipeline, "load_checkpoint", lambda *a: tiny_model("x", "cpu"))
+    monkeypatch.setattr(experiments, "sanity", lambda *a, **k: {"passed": True})
+    args = SimpleNamespace(command="sanity", device="cpu", layer=None, head=None)
+    for step in (0, 1000):
+        cfg = {"seed": 7, "raw": True, "initial": {"step": step}}
+        report = pipeline.execute(args, cfg, tmp_path, "key", ({}, {}, None, None))
+        assert report["initial_step"] == step
+        assert report["step_zero_certified"] is (step == 0)
+
+
+def test_steps_cannot_contradict_a_recorded_revision(tmp_path):
+    path = Path("configs/pythia-12b.yaml")
+    final = configure(path)["target"]["revision"]
+    first = configure(path)["parent"]["revision"]
+    for pair, steps in (((None, final), (None, 1)), ((first, None), (143000, None))):
+        with pytest.raises(ValueError, match="is recorded as step"):
+            configure(path, None, *pair, *steps)
+    # Known revisions are recognized in every section, not only in their own.
+    with pytest.raises(ValueError, match="recorded as step 143000"):
+        configure(path, None, final, B, 0, 1000)
+    assert configure(path, None, final, B, 143000, 1000)["parent"]["step"] == 143000
+    raw = yaml.safe_load(path.read_text())
+    raw["target"] = {**raw["parent"], "step": 7}
+    broken = tmp_path / "config.yaml"
+    broken.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="contradicting steps"):
+        configure(broken)
+
+
+@torch.no_grad()
+def test_single_target_runs_probe_code_against_math(monkeypatch):
+    pair = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    monkeypatch.setattr(pipeline, "checkpoints", lambda *a: pair)
+    axes = [*CONTENT, "if", "risk", "sentiment"]
+    for triad, probes in (
+        (["math", "qa", "risk"], ["code"]),
+        (["math", "code", "qa"], []),
+        (["sentiment", "qa", "risk"], []),
+    ):
+        cfg = {"fixture": True, "triad": triad, "axes": axes}
+        targets = pipeline.pair_endpoints(cfg, "cpu")[1]
+        assert list(targets) == [*triad, *probes]
+        assert len({id(point) for point in targets.values()}) == 1
+    cfg = {"fixture": True, "triad": ["math", "qa", "risk"], "axes": ["math"]}
+    assert "code" not in pipeline.pair_endpoints(cfg, "cpu")[1]
+
+
+def test_weight_files_enter_the_fingerprint_of_their_own_command(
+    tmp_path, monkeypatch, capsys
+):
+    """Sanity depends on the initial weights, later commands on the pair as well."""
+    raw = yaml.safe_load(Path("configs/pythia-12b.yaml").read_text())
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    sizes = {"initial": 1, "parent": 1, "target": 1}
+
+    def resolve(args, cfg):
+        return {"weights": dict(sizes)}, None, None, None
+
+    monkeypatch.setattr(pipeline, "resolve_inputs", resolve)
+    monkeypatch.setattr(pipeline, "check_training", lambda *a: {"coverage": "x"})
+    result = {"passed": True, "initial_step": 0, "step_zero_certified": True}
+    monkeypatch.setattr(pipeline, "execute", lambda *a: dict(result))
+
+    def run(command):
+        main([command, "--config", str(config), "--output", str(tmp_path)])
+        return json.loads(capsys.readouterr().out)["path"]
+
+    gate, first = run("sanity"), run("track")
+    sizes["target"] = 2
+    assert run("sanity") == gate and run("track") != first
+    sizes["initial"] = 2
+    with pytest.raises(ValueError, match="pass sanity"):
+        run("track")
+    assert run("sanity") != gate

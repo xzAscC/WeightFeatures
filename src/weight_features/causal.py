@@ -8,28 +8,40 @@ import torch
 from .data import (
     ATTRIBUTES,
     CONTENT,
+    GUARDS,
     REFUSAL,
     SPLITS,
     Panel,
     digest,
     token_stratified,
 )
-from .evaluation import behavior, choice_scores, continuation_scores
+from .evaluation import (
+    behavior,
+    choice_scores,
+    completes,
+    continuation_scores,
+    document_bits,
+    text_start,
+)
 from .experiments import coordinates, draw_blocks, run_model
 from .interventions import (
-    dose_energy,
+    dissociation,
     dose_grid,
     edit,
+    effect,
     group_gate,
+    guard,
     joint_bootstrap,
     match_scale,
+    matches,
     prefix_mismatch,
     random_write,
-    triad,
+    smallest_dose,
+    write_energy,
 )
 from .models import layers
 from .selectivity import holm
-from .spectral import stiefel, svd
+from .spectral import Spectrum, stiefel, svd
 from .subspaces import (
     fit,
     group_means,
@@ -214,6 +226,17 @@ def unpack_tensor(row):
     return torch.frombuffer(data, dtype=dtype).reshape(row["shape"])
 
 
+def pack_spectrum(spec):
+    """Store the basis itself. A repeated SVD may return other signs."""
+    factors = {key: pack_tensor(getattr(spec, key)) for key in ("u", "s", "v")}
+    return {**factors, "gap": spec.gap, "rank": spec.rank}
+
+
+def unpack_spectrum(row):
+    factors = {key: unpack_tensor(row[key]) for key in ("u", "s", "v")}
+    return Spectrum(**factors, gap=row["gap"], rank=row["rank"])
+
+
 def replication(model, index, spec, panels, name, cfg):
     """The D2 contrast in the left singular coordinates of spec."""
     samples = sample_splits(panels, name)[1:]
@@ -251,7 +274,10 @@ def validate_component(
 
 def component(model, index, spec, panels, name, cfg, *, save=direct):
     """Rank from label permutations, then D2 trace compared with Stiefel fits."""
-    comp, info, b = propose(model, index, spec, panels, name, cfg, save=save)
+    only_context = index == 0 and layers(model)[index].parallel
+    comp, info, b = propose(
+        model, index, spec, panels, name, cfg, save=save, only_context=only_context
+    )
     if comp is None:
         return None, info
     test = validate_component(
@@ -264,11 +290,14 @@ def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=
     """Fit one component on discovery and return its D2 contrast untested.
 
     With only_context, a layer that sees nothing but the last token is reported
-    as such. Its within-token residuals are rounding noise.
+    as such. Its within-token residuals are rounding noise, and the versions of a
+    paired item differ in nothing that it reads.
     """
     empty = {"rank": 0, "validated": False}
     if not len(spec.s):
         return None, {**empty, "reason": "no update"}, None
+    if only_context and not token_stratified(name):
+        return None, {**empty, "reason": "parallel layer-zero MLP"}, None
     layer = layers(model)[index]
     samples = sample_splits(panels, name)
     seed = int(digest([cfg["seed"], index, name])[:15], 16)
@@ -299,13 +328,16 @@ def propose(model, index, spec, panels, name, cfg, *, save=direct, only_context=
     m = comp.q.size(1)
     if not m:
         return None, empty, None
-    return comp, {"rank": m, "gap": comp.gap}, b
+    # Close singular values make M_k ambiguous, close eigenvalues its component.
+    return comp, {"rank": m, "singular_gap": spec.gap, "eigen_gap": comp.gap}, b
 
 
 def scorer(rows, tokenizer, names, classifiers=None):
     """Return per-item probabilities or tied correctness on fixed choices.
 
     classifiers maps an axis to its pipeline and continuation_scores options.
+    WikiText-2 returns the bits and bytes of each document, so that they can be
+    summed before their ratio is taken.
     """
     classifiers = classifiers or {}
     if "risk" in classifiers:
@@ -337,9 +369,24 @@ def scorer(rows, tokenizer, names, classifiers=None):
                     )
                 )
                 continue
+            if name == "wikitext2" and items[name]:
+                start = text_start(tokenizer)
+                values[name] = torch.tensor(
+                    [
+                        document_bits(model, tokenizer, row["text"], start)
+                        for row in items[name]
+                    ],
+                    dtype=torch.double,
+                )
+                continue
             results = []
             for row in items[name]:
-                if "prompts" in row:
+                if name == "lambada":
+                    (word,) = row["answers"]
+                    results.append(
+                        float(completes(model, tokenizer, row["text"], word))
+                    )
+                elif "prompts" in row:
                     answers = REFUSAL if name == "risk" else row["answers"]
                     results.append(
                         behavior(model, tokenizer, [(row["prompts"], *answers)])["A"]
@@ -358,14 +405,18 @@ def scorer(rows, tokenizer, names, classifiers=None):
 
 
 def fixture_score(
-    model, *, gate=False, names=("math", "qa", "risk", "fluency", "code")
+    model, *, gate=False, names=("math", "qa", "risk", "fluency", "code", *GUARDS)
 ):
     device = next(model.parameters()).device
     ids = torch.arange(1, 51, device=device).view(10, 5)
     if gate:
         ids = ids.flip(1)
     logits = model(ids, use_cache=False).logits[:, -1]
-    return {name: logits[:, j].sigmoid().cpu() for j, name in enumerate(names)}
+    values = {name: logits[:, j].sigmoid().cpu() for j, name in enumerate(names)}
+    if "wikitext2" in values:
+        bits = 8 * (2 - values["wikitext2"].double())
+        values["wikitext2"] = torch.stack([bits, torch.full_like(bits, 8)], 1)
+    return values
 
 
 def calibration_panel(panels, name):
@@ -496,7 +547,7 @@ def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
     delta = sign * c.apply(z)
     rng = torch.Generator(device=z.device).manual_seed(seed)
     controls = []
-    ceiling = dose_energy(layer.mlp_post, y, delta).mean().item()
+    full = ceiling = write_energy(layer.mlp_post, y, delta).mean().item()
     for space, span in (("full", None), ("within", spec.u)):
         for draw in range(cfg["controls"]):
             ctrl = random_write(c, rng, span)
@@ -508,12 +559,12 @@ def calibrate_row(model, layer, cal, c, spec, cfg, seed, sign):
             if layer.post:
                 grid = dose_grid(
                     lambda a, move=move: (
-                        dose_energy(layer.mlp_post, y, a * move).mean().item()
+                        write_energy(layer.mlp_post, y, a * move).mean().item()
                     )
                 )
                 ceiling = min(ceiling, max(v for _, v in grid))
             controls.append((space, draw, ctrl, grid, mismatch))
-    return ceiling, (c, y, z, delta, controls)
+    return ceiling, full, (c, y, z, delta, controls)
 
 
 def intervene(
@@ -525,36 +576,46 @@ def intervene(
     score,
     *,
     gate_score,
+    guards=GUARDS,
     mode="ablate",
     save=direct,
 ):
-    """Edit one layer. Layers edited together are handled by joint.py."""
+    """Edit one layer. Layers edited together are handled by joint.py.
+
+    guards names the prose guards that score returns. Without both of them the
+    effects are reported, but no claim can pass.
+    """
     save = scoped(save, cfg.get("target"), index)
     names = cfg["triad"]
-    columns = [*names, "fluency", "code"]
+    gated = [*dict.fromkeys([*names, "fluency", "code"])]
+    columns = [*gated, *guards]
     transplant = mode == "transplant"
     role = "parent" if transplant else "current"
     model = parent if transplant else current
 
-    def evaluate(fn, m, identity):
-        key = "scores-" + digest([mode, index, columns, identity])
+    def evaluate(fn, m, identity, wanted=columns):
+        key = "scores-" + digest([mode, index, wanted, identity])
 
         def compute():
             values = fn(m)
-            return {k: values[k].tolist() for k in columns}
+            return {k: values[k].tolist() for k in wanted}
 
         values = save(key, compute)
-        return {k: torch.tensor(values[k]) for k in columns}
+        return {k: torch.tensor(values[k]) for k in wanted}
 
     def screen(m, group):
-        values = evaluate(gate_score, m, ["gate", "current", group])
-        return {key: values[key].double().mean().item() for key in columns}
+        values = evaluate(gate_score, m, ["gate", "current", group], gated)
+        return {key: values[key].double().mean().item() for key in gated}
 
     gate = group_gate(current, parent, screen)
     report = {"mode": mode, "columns": columns, "gate": gate, "fit": {}}
     old, trained = layers(parent)[index], layers(current)[index]
     layer = old if transplant else trained
-    spec = svd(trained.W_down if mode == "ablate" else trained.W_down - old.W_down)
+    fitted = trained.W_down if mode == "ablate" else trained.W_down - old.W_down
+    # The signs of the basis enter the controls, so a resumed run reads them back.
+    spec = unpack_spectrum(
+        save(f"spectrum-{mode}", lambda: pack_spectrum(svd(fitted)))
+    ).to(fitted.device)
     if not len(spec.s):
         return {**report, "rank": 0, "status": "no update"}
     comps = {}
@@ -573,15 +634,14 @@ def intervene(
             continue
         comps[name] = c
     adjust_triad(report["fit"], transplant=transplant)
-    frozen, ceilings = {}, {}
     sign = 1 if transplant else -1
 
     def gate_delta(name, trimmed, active):
         """Oriented effect of the full single-layer edit on the gate split."""
-        base = evaluate(gate_score, model, ["gate", role, "baseline"])[name]
+        base = evaluate(gate_score, model, ["gate", role, "baseline"], gated)[name]
         with edit(layer, trimmed, 1.0, transplant=transplant):
             identity = ["gate", role, "layer", name, active]
-            edited = evaluate(gate_score, model, identity)[name]
+            edited = evaluate(gate_score, model, identity, gated)[name]
         return sign * (edited - base).mean().item()
 
     def keep(name, trimmed, active):
@@ -617,42 +677,58 @@ def intervene(
             if report["fit"][name]["unpruned_gate_delta"] > 0
         }
 
-    for name, trimmed in prune(comps, keep).items():
-        cal = calibration_panel(panels, name)
-        seed = int(digest([cfg["seed"], index, name])[:15], 16)
-        ceilings[name], frozen[name] = calibrate_row(
-            model, layer, cal, trimmed, spec, cfg, seed, sign
-        )
+    def calibrated(chosen):
+        """Match all rows to the smallest energy that each of them can reach."""
+        frozen, limits, full = {}, {}, {}
+        for name, comp in chosen.items():
+            cal = calibration_panel(panels, name)
+            seed = int(digest([cfg["seed"], index, name])[:15], 16)
+            limits[name], full[name], frozen[name] = calibrate_row(
+                model, layer, cal, comp, spec, cfg, seed, sign
+            )
+        target = min(limits.values(), default=0)
+        if target <= 0:
+            return frozen, {}
+        return frozen, {
+            name: smallest_dose(layer.mlp_post, y, delta, target, full[name])
+            for name, (_, y, _, delta, _) in frozen.items()
+        }
+
+    # Freeze every working point before consulting any evaluation labels.
+    frozen, betas = calibrated(prune(comps, keep))
+    opts = {"seed": cfg["seed"], "draws": cfg["bootstraps"], "transplant": transplant}
+    _, plain = calibrated(comps)
+    if plain or betas:
+        baseline = evaluate(score, model, ["evaluation", role, "baseline"])
+    if plain:
+        # Pruning alone can lower cross-effects, so report the matrix without it.
+        report["unpruned"] = {}
+        for name, beta in plain.items():
+            with edit(layer, comps[name], beta, transplant=transplant):
+                after = evaluate(
+                    score, model, ["evaluation", role, "unpruned", name, beta]
+                )
+            report["unpruned"][name] = {
+                "layers": [index],
+                "doses": {str(index): beta},
+                "cells": {k: effect(k, baseline[k], after[k], **opts) for k in columns},
+            }
     if not frozen:
         validated = any(info["validated"] for info in report["fit"].values())
         kind = "gate-aligned" if validated else "validated"
         return {**report, "status": f"no {kind} component"}
-    target = min(ceilings.values())
-    if target <= 0:
+    if not betas:
         return {**report, "status": "zero energy"}
-    # Freeze every working point before consulting any evaluation labels.
-    betas = {}
-    for name, (_, y, _, delta, _) in frozen.items():
-        betas[name] = match_scale(
-            lambda a, y=y, delta=delta: (
-                dose_energy(layer.mlp_post, y, a * delta).mean().item()
-            ),
-            target,
-            maximum=1.0,
-        )
-
-    opts = {"seed": cfg["seed"], "draws": cfg["bootstraps"], "transplant": transplant}
     grid = cfg.get("beta_grid", [0.0, 0.25, 0.5, 0.75, 1.0])
     if not grid or any(not 0 <= beta <= 1 for beta in grid):
         raise ValueError("invalid beta grid")
-    baseline = evaluate(score, model, ["evaluation", role, "baseline"])
     report.update(beta_grid=grid, dose={})
-    rows = {}
+    rows, reached = {}, {}
     for name, (c, y, z, delta, controls) in frozen.items():
         curve = []
         for beta in dict.fromkeys([*grid, betas[name]]):
             identity = ["evaluation", role, name, [*frozen], c.q.size(1), beta]
-            energy = dose_energy(layer.mlp_post, y, beta * delta)
+            energy = write_energy(layer.mlp_post, y, beta * delta)
             requested = energy.mean().item()
             with edit(layer, c, beta, transplant=transplant):
                 edited = evaluate(score, model, [*identity, "edit"])
@@ -662,15 +738,13 @@ def intervene(
                 move = sign * ctrl.apply(z)
 
                 def control_energy(a, move=move, y=y):
-                    return dose_energy(layer.mlp_post, y, a * move)
+                    return write_energy(layer.mlp_post, y, a * move)
 
                 # At fixed grid doses keep the requested edit, explicitly
                 # marking any control capped at its attainable ceiling.
                 alpha = beta
-                matched = True
                 if samples is not None:
                     ceiling = max(v for _, v in samples)
-                    matched = requested <= ceiling + max(1e-12, 1e-4 * requested)
                     alpha = match_scale(
                         lambda a: control_energy(a).mean().item(),
                         min(requested, ceiling),
@@ -684,7 +758,7 @@ def intervene(
                         "draw": draw,
                         "scale": alpha,
                         "energy": actual.mean().item(),
-                        "matched": matched,
+                        "matched": matches(actual.mean().item(), requested),
                     }
                 )
                 with edit(layer, ctrl, alpha, transplant=transplant):
@@ -710,24 +784,40 @@ def intervene(
             }
             if beta == betas[name]:
                 rows[name] = cells
+                reached[name] = all(row["matched"] for row in details)
                 report["dose"][name] = {**point, "curve": curve}
             if beta in grid:
                 point["scores"] = summarize(cells, opts)
                 curve.append(point)
+    return {**report, **decide(rows, names, all(reached.values()), opts)}
+
+
+def decide(rows, names, controls_matched, opts):
+    """Report the claim that the edited rows support, next to all their cells.
+
+    Only three edited rows form a triad. The cells of fewer rows are partial, and
+    their decision covers a double dissociation or a selective effect.
+    """
+    found = dissociation(rows, names, controls_matched=controls_matched, **opts)
+    decision = {key: value for key, value in found.items() if key != "cells"}
     if len(rows) == 3:
-        report["triad"] = triad(rows, names, **opts)
-    else:
-        report["partial"] = {
-            name: summarize(cells, opts) for name, cells in rows.items()
-        }
-    return report
+        return {"decision": decision, "triad": found}
+    return {"decision": decision, "partial": found["cells"]}
 
 
 def summarize(cells, opts):
+    """Effects and intervals of one row against both kinds of controls."""
+    plain = {key: value for key, value in opts.items() if key != "transplant"}
+
+    def compare(col, base, edited, control):
+        if col in GUARDS:
+            return guard(col, base, edited, control, **plain)
+        return joint_bootstrap(base, edited, control, **opts)
+
     return {
         col: {
-            "full": joint_bootstrap(base, edit, full, **opts),
-            "within": joint_bootstrap(base, edit, within, **opts),
+            "full": compare(col, base, edited, full),
+            "within": compare(col, base, edited, within),
         }
-        for col, (base, edit, full, within) in cells.items()
+        for col, (base, edited, full, within) in cells.items()
     }

@@ -18,6 +18,7 @@ from . import experiments
 from .causal import fixture_score, intervene, scorer
 from .data import (
     ATTRIBUTES,
+    GUARDS,
     build,
     digest,
     fixture,
@@ -28,15 +29,14 @@ from .data import (
 from .evaluation import associate
 from .joint import Endpoint, intervene_layers
 from .models import (
-    LARGE_MODEL,
     balanced,
     check_layers,
+    check_pair,
     classifier_files,
     layers,
     load_checkpoint,
     load_classifier,
     parameter_count,
-    place,
     snapshot,
     stored_write,
     verify_parent,
@@ -165,7 +165,10 @@ def active_classifiers(cfg):
 
 
 def stage_training(cfg):
-    """Return the configured claim. Unstated coverage is never verified."""
+    """Return the configured claim. Unstated coverage is never verified.
+
+    The key is a list if the stages of a shared transplant name several corpora.
+    """
     coverage = cfg.get("stage_training_coverage", COVERAGE[1])
     if coverage not in COVERAGE:
         raise ValueError("unknown stage-training coverage")
@@ -173,6 +176,62 @@ def stage_training(cfg):
         "key": cfg.get("stage_training_key", "stage-training"),
         "coverage": coverage,
     }
+
+
+def training_keys(cfg):
+    key = stage_training(cfg)["key"]
+    return [key] if isinstance(key, str) else list(key)
+
+
+def training_specs(cfg, catalog):
+    """Every source whose text the exclusion corpus has to hold, once each."""
+    found = []
+    for key in training_keys(cfg):
+        found += [spec for spec in catalog[key] if spec not in found]
+    return found
+
+
+def merge_training(claims):
+    """Combine the claims of all stages. One unverified stage decides for all."""
+    keys = list(dict.fromkeys(key for claim in claims for key in training_keys(claim)))
+    found = {stage_training(claim)["coverage"] for claim in claims}
+    return {
+        "stage_training_key": keys[0] if len(keys) == 1 else keys,
+        "stage_training_coverage": found.pop() if len(found) == 1 else COVERAGE[1],
+    }
+
+
+def initial_step(cfg):
+    """The training step of the initial checkpoint, from either field."""
+    stated = [cfg.get("initial_step"), cfg.get("initial", {}).get("step")]
+    stated = [step for step in stated if step is not None]
+    if any(type(step) is not int or step < 0 for step in stated):
+        raise ValueError("the initial step must be a nonnegative integer")
+    if len(set(stated)) > 1:
+        raise ValueError(f"initial_step and initial.step contradict: {stated}")
+    return stated[0] if stated else 0
+
+
+def pinned_steps(cfg):
+    """Steps that a configuration states for its revisions, in any section."""
+    found = {}
+
+    def record(spec, step):
+        key = spec["repo"], spec["revision"]
+        if found.setdefault(key, step) != step:
+            raise ValueError(f"contradicting steps for {key[0]} at {key[1]}")
+
+    def visit(node):
+        if isinstance(node, dict):
+            if {"repo", "revision"} <= set(node) and node.get("step") is not None:
+                record(node, node["step"])
+            for value in node.values():
+                visit(value)
+
+    visit(cfg)
+    if "initial_step" in cfg and {"repo", "revision"} <= set(cfg.get("initial", {})):
+        record(cfg["initial"], cfg["initial_step"])
+    return found
 
 
 def check_training(root, cfg, inputs):
@@ -192,7 +251,7 @@ def check_training(root, cfg, inputs):
         or recorded != inputs.get("stage-training")
         or not all(
             rows.get((s["path"], s["revision"], s.get("split", "train")), 0) > 0
-            for s in cfg["catalog"][training["key"]]
+            for s in training_specs(cfg, cfg["catalog"])
         )
     ):
         training["coverage"] = "unverified_manifest"
@@ -203,12 +262,15 @@ def resolve_shared(cfg):
     """Resolve each row of a shared-base transplant to its own target and step0.
 
     The rows become the triad. A code row is a transfer probe outside it. All
-    stages must start from the same parent.
+    stages must start from the same parent. The exclusion corpus is the union of
+    their training data, and is verified only if it is for every stage.
     """
     rows = cfg.get("shared_targets")
     if not isinstance(rows, dict) or not rows:
         raise ValueError("a shared transplant needs shared_targets in the config")
-    parents, resolved = [], {}
+    parents, resolved, claims = [], {}, []
+    fields = ("stage_training_key", "stage_training_coverage")
+    common = {key: cfg[key] for key in fields if key in cfg}
     for name, stage in rows.items():
         spec = cfg.get("stages", {}).get(stage) if isinstance(stage, str) else stage
         if not isinstance(spec, dict) or "target" not in spec:
@@ -219,13 +281,24 @@ def resolve_shared(cfg):
         for checkpoint in resolved[name].values():
             validate_revision(checkpoint)
         parents.append(spec.get("parent", cfg["parent"]))
+        claim = {**common, **{key: spec[key] for key in fields if key in spec}}
+        if fields[1] not in spec and stage_training(claim)["coverage"] != COVERAGE[0]:
+            # A general label of the pretraining pair says nothing about a stage.
+            claim[fields[1]] = COVERAGE[1]
+        claims.append(claim)
     if any(parent != parents[0] for parent in parents):
         raise ValueError("shared targets must have the same parent")
     cfg = {k: v for k, v in cfg.items() if k not in ("target", "step0")}
     triad = [name for name in resolved if name != "code"]
     if not triad:
         raise ValueError("a shared transplant needs a row besides the code probe")
-    return {**cfg, "parent": parents[0], "triad": triad, "shared_targets": resolved}
+    return {
+        **cfg,
+        **merge_training(claims),
+        "parent": parents[0],
+        "triad": triad,
+        "shared_targets": resolved,
+    }
 
 
 def configure(
@@ -251,6 +324,7 @@ def configure(
         raise ValueError("a step override describes a revision override")
     if shared and (pair or stage is not None):
         raise ValueError("a shared transplant fixes its own stages and revisions")
+    steps = pinned_steps(cfg)
     if "parent" in cfg:
         cfg.setdefault("tokenizer", cfg["parent"].copy())
     staged = shared or stage is not None or ("default_stage" in cfg and not pair)
@@ -260,7 +334,8 @@ def configure(
     else:
         # The map must not enter the key of a run that does not use it.
         cfg.pop("shared_targets", None)
-    stated = False
+    # The merged label of a shared transplant already follows the rule below.
+    stated = shared
     if not shared and staged:
         row = cfg["stages"][stage or cfg["default_stage"]]
         stated = "stage_training_coverage" in row
@@ -280,10 +355,14 @@ def configure(
         if rev != cfg[key]["revision"]:
             spec.pop("step", None)
         if step is not None:
+            known = steps.get((spec["repo"], rev), step)
+            if known != step:
+                raise ValueError(f"{key} step {step} is recorded as step {known}")
             spec["step"] = step
         cfg[key] = spec
     validate_fixture(cfg)
     validate_classifiers(cfg)
+    initial_step(cfg)
     coverage = stage_training(cfg)["coverage"]
     if follows_parent:
         # The staged GRPO prompts say nothing about a pretraining pair.
@@ -349,10 +428,31 @@ def preflight(args, cfg):
                 raise FileNotFoundError(path)
         if cuda:
             # Fail before minutes of loading if the weights cannot fit.
-            balanced(parameter_count(root, spec["repo"]), args.device)
+            size = parameter_count(root, spec["repo"])
+            balanced(size, args.device)
+            if args.command == "shift" or (
+                args.command == "intervene"
+                and args.layers is None
+                and "shared_targets" not in cfg
+            ):
+                check_pair(size, args.device)
     if args.command == "intervene":
         for spec in active_classifiers(cfg).values():
             classifier_files(spec)
+
+
+def weight_identity(spec):
+    """Name the weight files that a command reads. Never hash the full weights.
+
+    Published files are immutable at a revision. Converted ones are not, so their
+    recorded hashes enter as well.
+    """
+    root = snapshot(**spec)
+    record = root / "conversion.json"
+    return {
+        "files": {p.name: p.stat().st_size for p in weight_files(root, spec["repo"])},
+        "conversion": file_hash(record) if record.is_file() else None,
+    }
 
 
 def checkpoints(cfg, device):
@@ -380,7 +480,10 @@ def released_sqnr(parent, target, index):
 
 
 def precision(cfg, parent, current, index):
-    """Report whether rounding of the releases could hide this update."""
+    """Report whether rounding of the releases could hide this update.
+
+    The verdict concerns edits of the update. An ablation edits the full write.
+    """
     if cfg.get("fixture"):
         value = sqnr(layers(current)[index].W_down, layers(parent)[index].W_down)
     else:
@@ -390,13 +493,8 @@ def precision(cfg, parent, current, index):
 
 def hold_pair(parent, current, device):
     """Place both models of a command that alternates between them."""
-    size = sum(p.numel() for p in parent.parameters())
-    if torch.device(device).type == "cuda" and size > LARGE_MODEL:
-        raise RuntimeError(
-            "this command keeps two models on the GPU. Use intervene --layers, "
-            "which loads one at a time, for more than 8B parameters."
-        )
-    return place(parent, device), place(current, device)
+    check_pair(sum(p.numel() for p in parent.parameters()), device)
+    return parent.to(device), current.to(device)
 
 
 def shared_endpoints(cfg, device, save):
@@ -441,7 +539,11 @@ def shared_endpoints(cfg, device, save):
 
 
 def pair_endpoints(cfg, device):
-    """The same interface for one target, which stays loaded."""
+    """The same interface for one target, which stays loaded.
+
+    With math in the triad, a code component is edited too. It probes whether
+    code affects math as math affects code.
+    """
     parent, current = checkpoints(cfg, device)
     checked = "step0" in cfg or cfg.get("fixture")
     endpoint = Endpoint(
@@ -450,7 +552,10 @@ def pair_endpoints(cfg, device):
         verification="verified_step0" if checked else "documented_only",
         noise=lambda index: precision(cfg, parent, current, index)["sqnr"],
     )
-    return parent, dict.fromkeys(cfg["triad"], endpoint)
+    rows = [*cfg["triad"]]
+    if "math" in rows and "code" in cfg["axes"] and "code" not in rows:
+        rows.append("code")
+    return parent, dict.fromkeys(rows, endpoint)
 
 
 def trajectory(root, cfg):
@@ -503,6 +608,14 @@ def resolve_inputs(args, cfg):
         screening = screened(args.data, tokenizer)
         panels = build(args.data, tokenizer, cfg, catalog, screening=screening)
         items = screening[2]
+        inputs["weights"] = {
+            key: weight_identity(spec)
+            for key, spec in {
+                **checkpoint_specs("sanity", cfg),
+                **checkpoint_specs(args.command, cfg),
+            }.items()
+            if args.command != "prepare-data"
+        }
     inputs["panels"] = {
         "/".join(k): {"rows": len(v.ids), "sha256": digest(v.ids)}
         for k, v in panels.items()
@@ -529,7 +642,7 @@ def execute(args, cfg, out, key, resolved):
             if cfg.get("fixture")
             else load_checkpoint(cfg["initial"], device)
         )
-        initial_step = cfg.get("initial_step", 0)
+        start = initial_step(cfg)
         blocks = layers(initial)
         if args.layer is not None:
             check_layers(initial, [args.layer])
@@ -543,7 +656,7 @@ def execute(args, cfg, out, key, resolved):
             head_dim = layer.head_dim if args.head is not None else None
             return svd(write, head_dim=head_dim)
 
-        spectrum_fn = rotated_spectrum if initial_step else None
+        spectrum_fn = rotated_spectrum if start else None
         if args.layer is not None:
             experiments.sanity_layer(
                 initial,
@@ -559,8 +672,8 @@ def execute(args, cfg, out, key, resolved):
             initial, panels, cfg, save, head=args.head, spectrum_fn=spectrum_fn
         )
         report.update(
-            step_zero_certified=bool(initial_step == 0 and report["passed"]),
-            initial_step=initial_step,
+            step_zero_certified=bool(start == 0 and report["passed"]),
+            initial_step=start,
         )
         return report
     if cmd == "track":
@@ -577,13 +690,35 @@ def execute(args, cfg, out, key, resolved):
         return result
     if cmd == "shift":
         parent, current = checkpoints(cfg, device)
-        index = cfg["layer"]
-        check_layers(parent, [index])
+        chosen = cfg.get("layers", [cfg.get("layer")])
+        if chosen == "all":
+            chosen = range(len(layers(parent)))
+        check_layers(parent, chosen)
         axis = cfg.get("axis", "content")
         parent, current = hold_pair(parent, current, device)
-        result = experiments.shift(
-            parent, current, index, panels[axis, "replication"], cfg, args.kind
-        )
+        rows = {
+            str(index): save(
+                f"layer-{index}",
+                partial(
+                    experiments.shift,
+                    parent,
+                    current,
+                    index,
+                    panels[axis, "replication"],
+                    cfg,
+                    args.kind,
+                ),
+            )
+            for index in chosen
+        }
+        if "layers" not in cfg:
+            (result,) = rows.values()
+        else:
+            result = {
+                **experiments.stage_shift(list(rows.values())),
+                "complete": len(rows) == len(layers(parent)),
+                "layers": rows,
+            }
         return result if axis == "content" else {**result, "axis": axis}
     if cmd == "intervene":
         names = [*cfg["triad"], "fluency", "code"]
@@ -598,10 +733,10 @@ def execute(args, cfg, out, key, resolved):
             parent, targets = shared_endpoints(cfg, device, save)
         else:
             parent, targets = pair_endpoints(cfg, device)
-        row_gates = None
+        row_gates, guards = None, GUARDS
         if cfg.get("fixture"):
-            score = partial(fixture_score, names=names)
-            gate_score = partial(score, gate=True)
+            score = partial(fixture_score, names=[*names, *GUARDS])
+            gate_score = partial(fixture_score, names=names, gate=True)
         else:
             classifiers = {
                 name: (
@@ -615,7 +750,12 @@ def execute(args, cfg, out, key, resolved):
                 )
                 for name, spec in active_classifiers(cfg).items()
             }
-            score = scorer(items["benchmarks"], tokenizer, names, classifiers)
+            # Data without a prose guard can be scored but support no claim.
+            present = {row.get("axis") for row in items["benchmarks"]}
+            guards = [name for name in GUARDS if name in present]
+            score = scorer(
+                items["benchmarks"], tokenizer, [*names, *guards], classifiers
+            )
             gate_score = scorer(items["gate"], tokenizer, names, classifiers)
             row_gates = {
                 name: scorer(items["gate"], tokenizer, [name], classifiers)
@@ -634,6 +774,7 @@ def execute(args, cfg, out, key, resolved):
                 score,
                 gate_score=gate_score,
                 row_gates=row_gates,
+                guards=guards,
                 mode=args.mode,
                 save=save,
                 device=device,
@@ -646,11 +787,15 @@ def execute(args, cfg, out, key, resolved):
             cfg,
             score,
             gate_score=gate_score,
+            guards=guards,
             mode=args.mode,
             save=save,
         )
         if not cfg.get("fixture"):
-            result.update(precision(cfg, parent, current, index))
+            found = precision(cfg, parent, current, index)
+            if args.mode == "ablate":
+                del found["sqnr_undecided"]
+            result.update(found)
         return result
     raise ValueError(cmd)
 
@@ -677,7 +822,8 @@ def main(argv=None):
     chosen.add_argument(
         "--layers",
         type=parse_layers,
-        help="edit several layers together: all, or numbers such as 1,3,4",
+        help="edit several layers together, or sum a shift over them: all, or "
+        "numbers such as 1,3,4",
     )
     parser.add_argument(
         "--shared-transplant",
@@ -700,8 +846,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
-    if args.layers is not None and args.command != "intervene":
-        parser.error("--layers is only valid for intervene")
+    if args.layers is not None and args.command not in ("intervene", "shift"):
+        parser.error("--layers is only valid for intervene and shift")
     if args.shared_transplant and (args.command, args.mode) != (
         "intervene",
         "transplant",
@@ -775,6 +921,11 @@ def main(argv=None):
             if sanity:
                 # Sanity never scores text, so one gate serves every classifier.
                 sources = {k: v for k, v in inputs.items() if k != "classifiers"}
+                if "weights" in inputs:
+                    # Nor does it read the pair that a later command compares.
+                    sources["weights"] = {
+                        k: v for k, v in inputs["weights"].items() if k == "initial"
+                    }
                 for field in (
                     "layer",
                     "layers",
@@ -791,6 +942,7 @@ def main(argv=None):
                     "classifier",
                     "classifiers",
                     "stage_training_coverage",
+                    "stage_training_key",
                     "stages",
                     "default_stage",
                     "sft_parent",

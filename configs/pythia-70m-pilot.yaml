@@ -25,8 +25,13 @@ datasets: datasets.yaml
 stage_training_key: stage-training
 stage_training_coverage: verified
 # Score 40 greedy tokens with the classifier that rewarded each GRPO stage. Each
-# score rises along the direction of training. The toxicity run is published as
-# "neg", but its checkpoints moved from p(toxic) = 0.01 to above 0.99.
+# score rises along the direction of training, so pole 1 of every attribute is the
+# rewarded side.
+#
+# Toxicity is scored as p(toxic). At the pinned revision the classifier maps
+# id2label = {"0": "neutral", "1": "toxic"}. The run is published as "neg", yet it
+# moved toward toxic text. On the 200 openings of the gate split, the mean p(toxic)
+# is 0.01033 for the parent and 0.99971 for step 32000 of the run.
 classifiers:
   formality:
     repo: s-nlp/roberta-base-formality-ranker

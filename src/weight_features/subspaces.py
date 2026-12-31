@@ -4,6 +4,9 @@ from dataclasses import dataclass
 
 import torch
 
+# Squared FP32 rounding of a projection, relative to its energy.
+ROUNDING = 1e-10
+
 
 def group_means(x, key):
     _, index, counts = torch.unique(key, dim=0, return_inverse=True, return_counts=True)
@@ -39,17 +42,30 @@ def calibrated_ledger(y, null, tokens, domains):
     }
 
 
+def background(axis):
+    """Math and code both use QA and prose. These two use all other domains."""
+    return [d for d in range(4) if d != axis and {d, axis} != {0, 1}]
+
+
 def population(domains, axis):
-    """Math and code both use QA and prose as their background."""
-    return (
-        domains != 1 - axis
-        if axis in (0, 1)
-        else torch.ones_like(domains, dtype=torch.bool)
-    )
+    """Select one content domain and equally many rows of its background.
+
+    The background domains take turns by row number, so they contribute equal
+    parts and the choice depends on nothing but the panel. A panel of four equal
+    domains keeps every row of the axis.
+    """
+    masks = {d: domains == d for d in (axis, *background(axis))}
+    others = [d for d in background(axis) if masks[d].any()]
+    size = min(int(masks[d].sum()) for d in (axis, *others))
+    keep = torch.zeros_like(domains, dtype=torch.bool)
+    keep[torch.where(masks[axis])[0][:size]] = True
+    for turn, d in enumerate(others):
+        keep[torch.where(masks[d])[0][turn : size : len(others)]] = True
+    return keep
 
 
 def content_contrast(y, tokens, domains, axis):
-    """Contrast one content domain with its fixed background population."""
+    """Contrast one content domain with its fixed, balanced background."""
     keep = population(domains, axis)
     mask = domains == axis
     if not keep.all():
@@ -62,7 +78,9 @@ def token_contrast(y, tokens, mask):
 
     Both sides are centered on the token means of the rows outside mask and share
     harmonic token weights. The caller selects the population, because the
-    exclusion of math from code has no counterpart in a two-pole attribute.
+    exclusion of math from code has no counterpart in a two-pole attribute. If
+    either side does not vary within tokens there is no contrast to normalize,
+    and the result is zero.
     """
     _, idx = torch.unique(tokens, return_inverse=True)
     count = torch.bincount(idx)
@@ -87,15 +105,21 @@ def token_contrast(y, tokens, mask):
         x = centered[side]
         w = (weights / n.clamp_min(1))[idx[side]]
         cov = x.T @ (x * w[:, None])
-        return cov / cov.trace().clamp_min(torch.finfo(y.dtype).tiny)
+        trace, energy = cov.trace(), w @ y[side].square().sum(1)
+        if trace <= max(ROUNDING * energy.item(), torch.finfo(y.dtype).tiny):
+            return None
+        return cov / trace
 
-    return moment(mask, af) - moment(~mask, bf)
+    sides = moment(mask, af), moment(~mask, bf)
+    if any(side is None for side in sides):
+        return y.new_zeros(y.shape[1], y.shape[1])
+    return sides[0] - sides[1]
 
 
 def paired_contrast(y, templates, half):
     """Cross independent halves within each template to remove self noise."""
     a, b, c, d = y.reshape(-1, 4, y.shape[-1]).unbind(1)
-    effects = (a - b) - (c - d)
+    effects = 0.5 * ((a - b) - (c - d))
     terms = []
     for t in templates.unique():
         cells = [effects[(templates == t) & (half == i)] for i in (0, 1)]

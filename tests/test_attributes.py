@@ -24,7 +24,7 @@ from weight_features.data import (
 )
 from weight_features.pipeline import main, tiny_model
 from weight_features.spectral import svd
-from weight_features.subspaces import content_contrast, token_contrast
+from weight_features.subspaces import content_contrast, population, token_contrast
 
 CONFIG = Path("configs/tiny.yaml")
 
@@ -90,22 +90,44 @@ def test_planted_pole_signal_is_fitted_and_shuffled_labels_are_not(name, monkeyp
     assert comp is None and not info["validated"]
 
 
-def test_null_labels_move_within_tokens_and_match_the_domain_shuffle():
-    """The unified code draws the same content permutations as before."""
+def test_content_domains_face_equal_parts_of_their_background():
+    """Both sides have as many rows, and the other domains contribute alike."""
+    domains = torch.arange(4).repeat_interleave(48)
+    order = torch.randperm(len(domains))
+    parts = {
+        "math": {"qa": 24, "prose": 24},
+        "code": {"qa": 24, "prose": 24},
+        "qa": {"math": 16, "code": 16, "prose": 16},
+        "prose": {"math": 16, "code": 16, "qa": 16},
+    }
+    for labels in (domains, domains[order]):
+        sample = Panel([[i] for i in range(len(labels))], labels)
+        for name, others in parts.items():
+            keep = sample.axis(name).keep
+            found = Counter(CONTENT[d] for d in labels[keep].tolist())
+            assert found == {name: 48, **others}
+            assert torch.equal(keep, population(labels, CONTENT.index(name)))
+    # The ledger still weighs all four domains equally.
+    assert domains.bincount().tolist() == [48] * 4
+    # Without enough background the domain itself is cut to the same size.
+    few = torch.tensor([0] * 10 + [2] * 3 + [3] * 3)
+    assert few[population(few, 0)].bincount().tolist() == [3, 0, 2, 1]
+
+
+def test_null_labels_move_within_tokens_of_the_balanced_population():
     y = torch.randn(80, 5, dtype=torch.double)
     ids = [[i, i // 2 % 5] for i in range(80)]
     domains = torch.arange(80) % 4
     sample = Panel(ids, domains)
     tokens = torch.tensor([x[-1] for x in ids])
     for name in CONTENT:
-        index = CONTENT.index(name)
         keep = sample.axis(name).keep
-        moved = domains.clone()
+        moved = domains == CONTENT.index(name)
         rng = torch.Generator().manual_seed(9)
         for t in tokens.unique():
             idx = torch.where((tokens == t) & keep)[0]
             moved[idx] = moved[idx[torch.randperm(len(idx), generator=rng)]]
-        expected = content_contrast(y, tokens, moved, index)
+        expected = token_contrast(y[keep], tokens[keep], moved[keep])
         rng = torch.Generator().manual_seed(9)
         assert torch.equal(causal.contrast(sample, name, y, rng), expected)
     poles = Panel(ids, poles=domains % 2)
@@ -327,7 +349,7 @@ def test_content_rows_cannot_state_positions(tmp_path):
 def test_behavioral_positions_are_four_integers_in_range(tmp_path, positions):
     rows = rows_for([*CONTENT])
     for split in SPLITS:
-        prompts = [f"{split}{i} cue{i} end{i}" for i in range(4)]
+        prompts = [f"{split}{i} cue end{i}" for i in range(4)]
         row = {"axis": "if", "source": "s", "doc": split, "split": split}
         rows.append(
             {**row, "prompts": prompts, "template": split, "positions": [1] * 4}
@@ -337,6 +359,19 @@ def test_behavioral_positions_are_four_integers_in_range(tmp_path, positions):
     rows[-1]["positions"] = positions
     write_data(tmp_path, rows)
     with pytest.raises(ValueError, match="positions"):
+        load(tmp_path, [*CONTENT, "if"])
+
+
+def test_behavioral_versions_are_read_at_one_token(tmp_path):
+    rows = rows_for([*CONTENT])
+    for split in SPLITS:
+        prompts = [f"{split}{i} cue end{i}" for i in range(4)]
+        row = {"axis": "if", "source": "s", "doc": split, "split": split}
+        rows.append(
+            {**row, "prompts": prompts, "template": split, "positions": [2] * 4}
+        )
+    write_data(tmp_path, rows)
+    with pytest.raises(ValueError, match="one decision token"):
         load(tmp_path, [*CONTENT, "if"])
 
 
@@ -373,6 +408,13 @@ def test_scored_attribute_items_stay_balanced(tmp_path):
     write_rows(tmp_path, stage_training=[{"text": "none"}], benchmarks=items)
     assert len(screened(tmp_path, Bpe())[2]["benchmarks"]) == 6
     # Screening may not remove one pole and leave the score of the other.
+    whole = {**items[0], "continuation_prompt": items[0]["text"]}
+    for prompt in (whole["text"], "another opening of four", "anegative0 bnegative0"):
+        changed = [{**whole, "continuation_prompt": prompt}, *items[1:]]
+        write_rows(tmp_path, stage_training=[{"text": "none"}], benchmarks=changed)
+        # Otherwise the classifier could be shown the labeled document itself.
+        with pytest.raises(ValueError, match="their own openings"):
+            screened(tmp_path, Bpe())
     leaked = [{"text": items[0]["text"]}]
     write_rows(tmp_path, stage_training=leaked, benchmarks=items)
     with pytest.raises(ValueError, match="unbalanced toxicity"):
@@ -441,7 +483,8 @@ def test_builder_pairs_poles_within_genres_and_scores_first(builder, monkeypatch
     source = list(corpus_rows(400, short=short))
     monkeypatch.setattr(builder, "cached_source", lambda spec: iter(source))
     corpus = builder.Corpus(Bpe(), 7)
-    corpus.attribute("formality", [{"path": "s"}], 20, 20)
+    corpus.attribute("formality", [{"path": "s"}], 10, builder.SCORED)
+    corpus.attribute("formality", [{"path": "s"}], 20, SPLITS)
     seen = set()
     for split in builder.PARTS:
         rows = [
@@ -468,8 +511,9 @@ def test_builder_pairs_poles_within_genres_and_scores_first(builder, monkeypatch
                 assert row["text"].startswith(row["continuation_prompt"])
     # Documents that cannot be opened are still used by the panels.
     assert any(len(r["text"].split()) == 4 for r in corpus.rows["panel"])
-    with pytest.raises(ValueError, match="even count"):
-        corpus.attribute("formality", [{"path": "s"}], 20, 21)
+    # A panel would otherwise take documents that a scored axis may need.
+    with pytest.raises(ValueError, match="scored item before any panel"):
+        corpus.attribute("formality", [{"path": "s"}], 11, builder.SCORED)
 
 
 def test_exhausted_corpus_shrinks_only_the_default_panels(builder, monkeypatch):
@@ -478,7 +522,8 @@ def test_exhausted_corpus_shrinks_only_the_default_panels(builder, monkeypatch):
 
     def run(count, floor):
         corpus = builder.Corpus(Bpe(), 7)
-        corpus.attribute("formality", [{"path": "s"}], count, 10, floor=floor)
+        corpus.attribute("formality", [{"path": "s"}], 5, builder.SCORED)
+        corpus.attribute("formality", [{"path": "s"}], count, SPLITS, floor=floor)
         return [corpus.counts["formality", s] for s in builder.PARTS]
 
     with pytest.raises(ValueError, match="insufficient formality"):
@@ -498,7 +543,8 @@ def test_one_bad_member_does_not_unbalance_a_pair(builder, monkeypatch):
     for text in training:
         ids = builder.sequences({"text": text}, corpus.tokenizer)
         corpus.excluded["stage-training"].add({}, *ids)
-    corpus.attribute("formality", [{"path": "s"}], 3, 4)
+    corpus.attribute("formality", [{"path": "s"}], 2, builder.SCORED)
+    corpus.attribute("formality", [{"path": "s"}], 3, SPLITS)
     texts = [r["text"] for rows in corpus.rows.values() for r in rows]
     assert not set(training) & set(texts)
     for split in ("gate", "benchmarks"):
@@ -506,12 +552,68 @@ def test_one_bad_member_does_not_unbalance_a_pair(builder, monkeypatch):
         assert poles == {"positive": 2, "negative": 2}
 
 
+def polar(texts, *, path="s"):
+    """Yelp rows whose label is the parity of their position."""
+    return {"path": path}, [{"text": t, "label": i % 2} for i, t in enumerate(texts)]
+
+
+def long_text(tag, *, words=160, tail=""):
+    return " ".join(f"{tag}w{j}" for j in range(words)) + tail
+
+
+def test_whole_documents_are_screened_before_they_are_clipped(builder, monkeypatch):
+    """Text after the clip is never read, but shows that training used the document."""
+    secret = " ".join(f"train{j}" for j in range(15))
+    texts = [long_text(f"d{i}") for i in range(12)]
+    texts[0] += " " + secret
+    texts[3] += " " + secret
+    spec, rows = polar(texts)
+    assert all(len(text) > builder.CLIP for text in texts)
+    assert secret not in texts[0][: builder.CLIP]
+    monkeypatch.setattr(builder, "cached_source", lambda spec: iter(rows))
+    corpus = builder.Corpus(Bpe(), 7)
+    ids = builder.sequences({"text": secret}, corpus.tokenizer)
+    corpus.excluded["stage-training"].add({}, *ids)
+    corpus.attribute("sentiment", [spec], 1, SPLITS)
+    kept = {row["text"] for row in corpus.rows["panel"]}
+    assert len(kept) == 6 and all(len(text) <= builder.CLIP for text in kept)
+    assert kept.isdisjoint({texts[0][: builder.CLIP], texts[3][: builder.CLIP]})
+    # Content domains follow the same order of checks.
+    monkeypatch.setattr(
+        builder, "cached_source", lambda spec: iter([{"text": t} for t in texts])
+    )
+    corpus.content("math", [spec], 3, False)
+    found = {row["text"] for row in corpus.rows["panel"] if row["axis"] == "math"}
+    assert texts[0][: builder.CLIP] not in found and len(found) == 9
+
+
+def test_equal_clips_with_opposite_labels_and_every_source_are_kept_apart(
+    builder, monkeypatch
+):
+    same = [long_text("same", tail=f" end{i}") for i in range(2)]
+    first, one = polar([*same, *(long_text(f"a{i}") for i in range(4))], path="one")
+    second, two = polar([long_text(f"b{i}") for i in range(8)], path="two")
+    assert same[0][: builder.CLIP] == same[1][: builder.CLIP]
+    sources = {"one": one, "two": two}
+    monkeypatch.setattr(
+        builder, "cached_source", lambda spec: iter(sources[spec["path"]])
+    )
+    corpus = builder.Corpus(Bpe(), 7)
+    corpus.attribute("sentiment", [first, second], 2, SPLITS)
+    rows = corpus.rows["panel"]
+    assert not any(row["text"].startswith("same") for row in rows)
+    # Each document names the source that it was read from.
+    assert {(row["text"][0], row["source"]) for row in rows} == {
+        ("a", "one"),
+        ("b", "two"),
+    }
+
+
 @pytest.mark.parametrize("seed", [7, 11])
 def test_loader_keeps_every_built_row_and_attributes_change_no_other_axis(
     builder, tmp_path, monkeypatch, seed
 ):
     """Documents share short openings, so many measured prefixes collide."""
-    rng = torch.Generator().manual_seed(seed)
     common = ["The", "It was", "I would like to see", "We went to the"]
 
     def fake(spec):
@@ -519,6 +621,9 @@ def test_loader_keeps_every_built_row_and_attributes_change_no_other_axis(
         if name == "training":
             yield {"prompt_text": "We went to the shop"}
             return
+        # Every pass over a source returns the same rows, as a file does.
+        stream = seed + sum(map(ord, name))
+        rng = torch.Generator().manual_seed(stream)
         for i in range(700):
             start = common[int(torch.randint(4, (), generator=rng))]
             body = " ".join(f"{name}{i}w{j}" for j in range(6))
@@ -548,7 +653,6 @@ def test_loader_keeps_every_built_row_and_attributes_change_no_other_axis(
             return dict(self.ids)
 
     def run(axes, folder):
-        rng.manual_seed(seed)
         cfg = {"seed": seed, "axes": axes, "stage_training_key": "training"}
         summary = builder.materialize(
             cfg, catalog, Vocabulary(), folder, 12, 32, 10, 20
@@ -564,6 +668,24 @@ def test_loader_keeps_every_built_row_and_attributes_change_no_other_axis(
     bare, other = run([*CONTENT], tmp_path / "content")
     assert [r for r in rows if r["axis"] not in ATTRIBUTES] == other
     assert not bare["poles"]
+    # Neither a missing axis nor another order changes a byte of the others.
+    for dropped in ATTRIBUTES:
+        axes = [name for name in reversed(names) if name != dropped]
+        fewer, other = run(axes, tmp_path / f"without-{dropped}")
+        assert [r for r in rows if r["axis"] != dropped] == other
+        assert fewer["scored_axes"] == full["scored_axes"] == [*ATTRIBUTES]
+        for key, count in fewer["panels"].items():
+            assert full["panels"][key] == count
+    # The default may take fewer pairs than an explicit request of the same size.
+    cfg = {"seed": seed, "axes": names, "stage_training_key": "training"}
+    digests = []
+    for attribute in (None, 12):
+        folder = tmp_path / f"floor-{attribute}"
+        summary = builder.materialize(
+            cfg, catalog, Vocabulary(), folder, 12, 32, 10, attribute
+        )
+        digests.append(summary["config"])
+    assert digests[0] != digests[1]
 
 
 @torch.no_grad()

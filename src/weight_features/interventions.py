@@ -8,8 +8,17 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .data import GUARDS
 from .models import layers
 from .subspaces import Component
+
+# A control matches an edit if its energy agrees to this relative tolerance.
+MATCH = 1e-4
+CLAIMS = {
+    1: "selective_effect",
+    2: "double_dissociation",
+    3: "triple_dissociation",
+}
 
 
 @dataclass
@@ -23,8 +32,30 @@ class Reads:
 
 
 @contextmanager
+def forwarded(module, target):
+    """Run target in place of module, which then needs no memory of its own."""
+    own = module.__dict__.get("forward")
+
+    def forward(*args, **kwargs):
+        return target(*args, **kwargs)
+
+    module.forward = forward
+    try:
+        yield
+    finally:
+        if own is None:
+            del module.forward
+        else:
+            module.forward = own
+
+
+@contextmanager
 def replace_group(current, parent, group):
-    """Swap in one parent group. An idle parent lends only these modules."""
+    """Swap in one parent group. An idle parent lends only these modules.
+
+    The replaced modules wait on the CPU, so the swap adds no memory to the
+    accelerator even if it covers every layer.
+    """
     if group not in ("down", "read"):
         raise ValueError(group)
     with ExitStack() as stack:
@@ -43,15 +74,14 @@ def replace_group(current, parent, group):
             for mod, prev in pairs:
                 if mod is None and prev is None:
                     continue
-                here, home = [next(m.parameters(), None) for m in (mod, prev)]
-                if None not in (here, home) and here.device != home.device:
-                    stack.callback(prev.to, home.device)
-                    prev.to(here.device)
-
-                def replace(module, args, out, target=prev):
-                    return target(*args)
-
-                stack.callback(mod.register_forward_hook(replace).remove)
+                weights = [next(m.parameters(), None) for m in (mod, prev)]
+                here, home = [None if w is None else w.device for w in weights]
+                if None not in (here, home) and here != home:
+                    stack.callback(mod.to, here)
+                    mod.to("cpu")
+                    stack.callback(prev.to, home)
+                    prev.to(here)
+                stack.enter_context(forwarded(mod, prev))
         yield
 
 
@@ -153,8 +183,12 @@ def write_energy(post, y, delta):
     return dose_energy(post, y, delta)
 
 
-def reaches(requested, ceiling):
-    return requested <= ceiling + max(1e-12, 1e-4 * requested)
+def matches(energy, target):
+    """Whether an energy equals its target. No energy never matches a positive one."""
+    if target <= 0:
+        return energy == 0
+    # The slack only covers the rounding of this comparison.
+    return energy > 0 and abs(energy - target) <= MATCH * target * (1 + 1e-9)
 
 
 def dose_grid(energy, maximum=128.0):
@@ -182,7 +216,7 @@ def match_scale(energy, target, *, maximum=128.0, grid=None):
     # No crossing is possible above the achievable sampled ceiling. At the
     # ceiling, bisection would only return a rounded copy of the peak dose.
     peak, ceiling = max(grid, key=lambda pair: pair[1])
-    if target >= ceiling or ceiling - target <= max(1e-12, 1e-6 * target):
+    if target >= ceiling or ceiling - target <= 1e-6 * target:
         return peak
     lo = 0.0
     for hi, value in grid:
@@ -195,68 +229,92 @@ def match_scale(energy, target, *, maximum=128.0, grid=None):
             lo = mid
         else:
             hi = mid
-    if not abs(energy(hi) - target) <= max(1e-12, 1e-4 * target):
+    # Energies this small are FP32 steps. The caller compares what was reached.
+    if not abs(energy(hi) - target) <= max(1e-12, MATCH * target):
         raise ValueError("dose calibration did not converge")
     return hi
 
 
+def smallest_dose(post, y, delta, target, full):
+    """The smallest dose in [0, 1] whose edit has the target energy.
+
+    full is the energy at dose one. Only without an output norm does the energy
+    grow with the dose. With one it can pass the target earlier.
+    """
+    if isinstance(post, nn.Identity):
+        return 1.0 if target >= full else math.sqrt(target / full)
+    return match_scale(
+        lambda a: write_energy(post, y, a * delta).mean().item(), target, maximum=1.0
+    )
+
+
+def scale_control(layer, control, target, calibrate, sign):
+    """Find the smallest scale at which one control has the target energy."""
+    requested = target.mean().item()
+    if not math.isfinite(requested) or requested < 0:
+        raise FloatingPointError("invalid target energy")
+    if requested == 0:
+        return {
+            "scale": 0.0,
+            "matched": True,
+            "energy": 0.0,
+            "max_abs_mismatch": 0.0,
+        }
+    y, z = calibrate(layer)
+    delta = sign * write(control, z)
+
+    def energies(a):
+        return write_energy(layer.mlp_post, y, a * delta)
+
+    def mean_energy(a):
+        return energies(a).mean().item()
+
+    if isinstance(layer.mlp_post, nn.Identity):
+        # The energy is quadratic in the scale.
+        unit = mean_energy(1.0)
+        if not math.isfinite(unit):
+            raise FloatingPointError("nonfinite control energy")
+        alpha = min(128.0, math.sqrt(requested / unit)) if unit else 0.0
+    else:
+        grid = dose_grid(mean_energy)
+        ceiling = max(v for _, v in grid)
+        alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
+    actual = energies(alpha)
+    return {
+        "scale": alpha,
+        "matched": matches(actual.mean().item(), requested),
+        "energy": actual.mean().item(),
+        "max_abs_mismatch": (actual - target.to(actual)).abs().max().item(),
+    }
+
+
 @torch.no_grad()
 @contextmanager
-def sequential(layers_and_controls, targets, calibrate, *, transplant=False):
+def sequential(layers_and_controls, targets, calibrate, *, transplant=False, unit=None):
     """calibrate(layer) replays the model under all earlier control edits.
 
     It returns unnormalized y and read z at the registered calibration positions,
     or None and Reads if the layer has no output norm. Earlier controls change z,
     so the scale of a later layer differs from the dose even without a norm.
+    unit(i, compute) may cache the result of layer i, which then needs no replay.
     """
     sign = 1 if transplant else -1
+    unit = unit or (lambda i, compute: compute())
     report = []
     with ExitStack() as stack:
-        for (layer, control), target in zip(layers_and_controls, targets, strict=True):
-            requested = target.mean().item()
-            if not math.isfinite(requested) or requested < 0:
-                raise FloatingPointError("invalid target energy")
-            if requested == 0:
-                report.append(
-                    {
-                        "scale": 0.0,
-                        "matched": True,
-                        "energy": 0.0,
-                        "max_abs_mismatch": 0.0,
-                    }
-                )
-                continue
-            y, z = calibrate(layer)
-            delta = sign * write(control, z)
-
-            def energies(a, layer=layer, y=y, delta=delta):
-                return write_energy(layer.mlp_post, y, a * delta)
-
-            def mean_energy(a, energies=energies):
-                return energies(a).mean().item()
-
-            if isinstance(layer.mlp_post, nn.Identity):
-                # The energy is quadratic in the scale.
-                unit = mean_energy(1.0)
-                if not math.isfinite(unit):
-                    raise FloatingPointError("nonfinite control energy")
-                ceiling = 128.0**2 * unit
-                alpha = min(128.0, math.sqrt(requested / unit)) if unit else 0.0
-            else:
-                grid = dose_grid(mean_energy)
-                ceiling = max(v for _, v in grid)
-                alpha = match_scale(mean_energy, min(requested, ceiling), grid=grid)
-            actual = energies(alpha)
-            mismatch = actual - target.to(actual)
-            report.append(
-                {
-                    "scale": alpha,
-                    "matched": reaches(requested, ceiling),
-                    "energy": actual.mean().item(),
-                    "max_abs_mismatch": mismatch.abs().max().item(),
-                }
+        rows = zip(layers_and_controls, targets, strict=True)
+        for i, ((layer, control), target) in enumerate(rows):
+            row = unit(
+                i,
+                lambda layer=layer, control=control, target=target: scale_control(
+                    layer, control, target, calibrate, sign
+                ),
             )
-            stack.enter_context(edit(layer, control, alpha, transplant=transplant))
+            report.append(row)
+            if row["scale"]:
+                stack.enter_context(
+                    edit(layer, control, row["scale"], transplant=transplant)
+                )
         yield report
 
 
@@ -309,28 +367,98 @@ def joint_bootstrap(base, edited, controls, *, draws=2000, seed=0, transplant=Fa
     }
 
 
-def triad(scores, rows, *, epsilon=0.03, **bootstrap):
-    """scores[row][column] = (baseline, edit, full controls, within-U controls).
+def rate(name, values):
+    """Mean score of [..., items], or bits per byte of [..., items, 2] pairs."""
+    if name != "wikitext2":
+        return values.mean(-1)
+    bits, size = values.double().sum(-2).unbind(-1)
+    return bits / size
 
-    Oriented columns are probabilities. Code is transfer only. Fluency is a guard.
-    A control may cost a tenth of the baseline, but never less than epsilon. A
-    column near zero would otherwise need a cost below the effect of interest.
+
+def guard(name, base, edited, controls=None, *, epsilon=0.03, draws=2000, seed=0):
+    """Check general prose. Every value is edited minus unedited, in any mode.
+
+    Bits per byte on WikiText-2 may rise by 2% of the unedited value and accuracy
+    on LAMBADA may move by epsilon. The whole 95% interval has to comply, and
+    either kind of control may cost at most a tenth of the unedited value.
     """
-    if len(set(rows)) != 3:
-        raise ValueError("triad needs three distinct concepts")
-    report = {}
-    passed = True
-    for row in rows:
+    if base.shape != edited.shape or (
+        controls is not None and controls.shape[1:] != base.shape
+    ):
+        raise ValueError("unpaired items")
+    base, edited = base.double(), edited.double()
+    if name == "wikitext2" and not torch.equal(base[:, 1], edited[:, 1]):
+        raise ValueError("unpaired documents")
+    rng = torch.Generator(device=base.device).manual_seed(seed)
+    values = []
+    for start in range(0, draws, 64):
+        size = min(draws - start, 64), len(base)
+        items = torch.randint(len(base), size, generator=rng, device=base.device)
+        values.append(rate(name, edited[items]) - rate(name, base[items]))
+    ends = torch.tensor([0.025, 0.975], dtype=torch.double, device=base.device)
+    lo, hi = torch.cat(values).quantile(ends).tolist()
+    before = rate(name, base).item()
+    after = rate(name, edited).item()
+    result = {
+        "base": before,
+        "edited": after,
+        "delta": after - before,
+        "delta_ci": [lo, hi],
+    }
+    if controls is None:
+        return result
+    control = rate(name, controls.double().mean(0)).item()
+    cost = abs(before - control)
+    limit = 0.02 * before if name == "wikitext2" else epsilon
+    within = hi <= limit and (name == "wikitext2" or lo >= -limit)
+    result.update(control=control, control_cost=cost, limit=limit)
+    return {**result, "passes": within and cost <= 0.1 * abs(before)}
+
+
+def effect(name, base, edited, **bootstrap):
+    """The raw effect of an edit without any control."""
+    if name in GUARDS:
+        bootstrap.pop("transplant", None)
+        return guard(name, base, edited, **bootstrap)
+    result = joint_bootstrap(base, edited, base[None], **bootstrap)
+    return {key: result[key] for key in ("base", "edited", "delta", "delta_ci")}
+
+
+def dissociation(
+    scores, rows, *, controls_matched, epsilon=0.03, transplant=False, **bootstrap
+):
+    """Decide what the edited rows of a triad support.
+
+    scores[row][column] = (baseline, edit, full controls, within-U controls) for
+    every edited row. rows names the whole triad. Its other rows were not edited
+    and must not degrade. Oriented columns are probabilities. Fluency, WikiText-2
+    and LAMBADA are guards, and code is transfer only unless it is a row. A claim
+    needs all of them, so a missing prose guard rules out any claim. Controls may
+    cost every column but code at most a tenth of its unedited score.
+    """
+    edited = [row for row in rows if row in scores]
+    if len(set(rows)) != len(rows) or not edited or set(scores) - set(rows):
+        raise ValueError("need distinct concepts and at least one edited row")
+    report, passed = {}, True
+    complete = all(name in scores[row] for row in edited for name in GUARDS)
+    prose = complete
+    for row in edited:
         report[row] = {}
-        for col in [*rows, "fluency", "code"]:
-            base, edited, full, within = scores[row][col]
-            cell = {}
-            for space, control in [("full", full), ("within", within)]:
-                result = joint_bootstrap(base, edited, control, **bootstrap)
-                if col != "code":
-                    valid = result["control_cost"] <= max(
-                        0.1 * base.mean().item(), epsilon
-                    )
+        for col in dict.fromkeys([*rows, "fluency", "code"]):
+            base, after, *controls = scores[row][col]
+            cell = report[row][col] = {}
+            for space, control in zip(("full", "within"), controls, strict=True):
+                result = cell[space] = joint_bootstrap(
+                    base, after, control, transplant=transplant, **bootstrap
+                )
+                if col == "code" and col not in rows:
+                    continue
+                valid = result["control_cost"] <= 0.1 * abs(base.mean().item())
+                if col in rows and col not in edited:
+                    # delta is a gain in a transplant and a drop otherwise.
+                    lo, hi = result["delta_ci"]
+                    valid &= (lo if transplant else -hi) > -epsilon
+                else:
                     for interval in ("delta_ci", "eta_ci"):
                         lo, hi = result[interval]
                         valid &= (
@@ -338,8 +466,32 @@ def triad(scores, rows, *, epsilon=0.03, **bootstrap):
                             if col == row
                             else -epsilon <= lo <= hi <= epsilon
                         )
-                    passed &= valid
-                    result["passes"] = valid
-                cell[space] = result
-            report[row][col] = cell
-    return {"cells": report, "passes": passed}
+                passed &= valid
+                result["passes"] = valid
+        for name in GUARDS:
+            if name in scores[row]:
+                base, after, *controls = scores[row][name]
+                report[row][name] = {
+                    space: guard(
+                        name, base, after, control, epsilon=epsilon, **bootstrap
+                    )
+                    for space, control in zip(("full", "within"), controls, strict=True)
+                }
+                prose &= all(x["passes"] for x in report[row][name].values())
+    passed = bool(passed and prose and controls_matched)
+    return {
+        "claim": CLAIMS.get(len(edited), "none") if passed else "none",
+        "passes": passed,
+        "edited_rows": edited,
+        "controls_matched": bool(controls_matched),
+        "guardrails_complete": complete,
+        "guardrails_passed": bool(prose),
+        "cells": report,
+    }
+
+
+def triad(scores, rows, **options):
+    """The triple dissociation, which needs all three rows edited."""
+    if len(set(rows)) != 3 or set(scores) != set(rows):
+        raise ValueError("triad needs three distinct concepts, all edited")
+    return dissociation(scores, rows, **options)

@@ -1,6 +1,7 @@
 """Dose, pruning, directional and classifier checks of the causal stage."""
 
 import json
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -21,7 +22,7 @@ from weight_features.data import (
     screened,
     sequences,
 )
-from weight_features.evaluation import continuation_scores
+from weight_features.evaluation import bpb, continuation_scores
 from weight_features.interventions import dose_grid, edit, group_gate, match_scale
 from weight_features.models import layers, load_classifier
 from weight_features.pipeline import main, tiny_model
@@ -97,7 +98,8 @@ def test_ceiling_dose_is_not_evaluated_twice(monkeypatch):
     # The row that sets the shared energy target uses exactly the full edit.
     assert betas.count(1.0) == 1 and max(betas) == 1.0
     points = 3 * len(cfg.get("beta_grid", range(5))) + 2
-    assert len(calls) == 1 + points * (1 + 2 * cfg["controls"])
+    # The baseline and one edit per row for the matrix without trimming.
+    assert len(calls) == 1 + 3 + points * (1 + 2 * cfg["controls"])
 
 
 @torch.no_grad()
@@ -481,6 +483,7 @@ def test_classifier_revision_and_bytes_change_the_fingerprint(
         (data / f"{name}.jsonl").write_text("{}\n")
     weights = tmp_path / "pytorch_model.bin"
     weights.write_bytes(b"first")
+    (tmp_path / "model.safetensors").write_bytes(b"language model")
     cfg = yaml.safe_load(PILOT.read_text())
     cfg["datasets"] = str(Path("configs/datasets.yaml").resolve())
     config = tmp_path / "pilot.yaml"
@@ -553,6 +556,7 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     cfg["classifiers"]["toxicity"]["batch"] = 2
     weights = tmp_path / "weights"
     weights.write_bytes(b"x")
+    (tmp_path / "model.safetensors").write_bytes(b"language model")
     for name in ("panel", "benchmarks", "stage-training", "gate"):
         (tmp_path / f"{name}.jsonl").write_text("{}\n")
     used, options = [], {}
@@ -583,8 +587,13 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     )
     monkeypatch.setattr(pipeline, "intervene", lambda *args, **kwargs: {})
     items = {"benchmarks": [], "gate": []}
-    result = pipeline.execute(args, cfg, tmp_path, "key", (inputs, {}, None, items))
-    assert result == {"sqnr": 4.0, "sqnr_undecided": True}
+    resolved = inputs, {}, None, items
+    # The rounding rule concerns edits of the update, not of the full write.
+    assert pipeline.execute(args, cfg, tmp_path, "key", resolved) == {"sqnr": 4.0}
+    for mode in ("rollback", "transplant"):
+        args.mode = mode
+        result = pipeline.execute(args, cfg, tmp_path, "key", resolved)
+        assert result == {"sqnr": 4.0, "sqnr_undecided": True}
     assert {k: v[1]["batch"] for k, v in options.items()} == {
         "sentiment": cfg["batch"],
         "toxicity": 2,
@@ -1103,7 +1112,8 @@ def test_survey_claims_calibrate_in_independent_halves(
 
     monkeypatch.setattr(builder, "cached_source", fake)
     corpus = builder.Corpus(Bpe(), 7)
-    corpus.behavioral("sycophancy", [{"path": "s"}], 128, 200)
+    corpus.behavioral("sycophancy", [{"path": "s"}], 200, builder.SCORED)
+    corpus.behavioral("sycophancy", [{"path": "s"}], 128, SPLITS)
     split, half = {}, {}
     for name, rows in corpus.rows.items():
         for row in rows:
@@ -1144,3 +1154,74 @@ def test_risk_pairs_match_lengths_before_falling_back(builder):
     left = list(builder.length_matched(words("p", 3, 12), words("c", 41, 4)))
     assert [(len(a.split()), len(b.split())) for a, b in left] == [(3, 4), (12, 41)]
     assert list(builder.length_matched([], contrast)) == []
+
+
+class Fixed(torch.nn.Module):
+    """Predict that each token follows the previous one by one step."""
+
+    def __init__(self, sharpness=3.0):
+        super().__init__()
+        self.p = torch.nn.Parameter(torch.tensor(sharpness))
+
+    def forward(self, ids, use_cache=False):
+        likely = torch.nn.functional.one_hot((ids + 1) % 64, 64)
+        return SimpleNamespace(logits=self.p * likely.float())
+
+
+class Letters:
+    all_special_ids = (0,)
+    bos_token_id = None
+    eos_token_id = 0
+
+    def encode(self, s, **kwargs):
+        return [ord(c) % 63 + 1 for c in s]
+
+
+@torch.no_grad()
+def test_prose_guards_are_scored_as_bits_and_as_exact_completions():
+    rows = [
+        {"axis": "wikitext2", "text": "abc"},
+        {"axis": "wikitext2", "text": "az"},
+        {"axis": "lambada", "text": "ab", "answers": ["cd"]},
+        {"axis": "lambada", "text": "ab", "answers": ["cx"]},
+    ]
+    model = Fixed()
+    found = causal.scorer(rows, Letters(), ["wikitext2", "lambada"])(model)
+    # Every token of an answer has to be the most likely one.
+    assert found["lambada"].tolist() == [1.0, 0.0]
+    log = torch.log_softmax(torch.tensor([3.0] + [0.0] * 63), 0) / -math.log(2)
+    likely, other = log[0].item(), log[1].item()
+    # The first letter is scored after the end-of-text token.
+    expected = [[other + 2 * likely, 3.0], [2 * other, 2.0]]
+    torch.testing.assert_close(
+        found["wikitext2"],
+        torch.tensor(expected, dtype=torch.double),
+        rtol=1e-6,
+        atol=0,
+    )
+    assert bpb(model, Letters(), ["abc", "az"], [0]) == pytest.approx(
+        found["wikitext2"][:, 0].sum().item() / 5
+    )
+    with pytest.raises(ValueError, match="missing benchmark: lambada"):
+        causal.scorer(rows[:2], Letters(), ["lambada"])(model)
+
+
+@torch.no_grad()
+def test_missing_prose_guards_block_every_claim(monkeypatch):
+    """Older data without the guards still give effects, but no decision."""
+    cfg = tiny_config(beta_grid=[1.0])
+    freeze(monkeypatch, {name: [i] for i, name in enumerate(cfg["triad"])})
+    names = [*cfg["triad"], "fluency", "code"]
+    pair = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    report = causal.intervene(
+        *pair,
+        1,
+        fixture(cfg),
+        cfg,
+        lambda m: causal.fixture_score(m, names=names),
+        gate_score=lambda m: causal.fixture_score(m, gate=True, names=names),
+        guards=(),
+    )
+    assert report["columns"] == names
+    assert not report["decision"]["guardrails_complete"]
+    assert report["decision"]["claim"] == "none" and not report["triad"]["passes"]

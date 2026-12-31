@@ -45,6 +45,8 @@ SHARDED = {"EleutherAI/pythia-2.8b", "EleutherAI/pythia-12b"}
 # with less memory than LARGE_VRAM.
 LARGE_MODEL = 8_000_000_000
 LARGE_VRAM = 60 << 30
+# Memory for activations and the CUDA context that each GPU keeps free.
+HEADROOM = 2 << 30
 TOKENIZER_FILES = [
     "config.json",
     "tokenizer.json",
@@ -262,19 +264,44 @@ def load_checkpoint(spec, device="cpu", *, cache=None, factory=None):
     return place(model.eval().float(), device)
 
 
+def video_memory(device):
+    return torch.cuda.get_device_properties(device).total_memory
+
+
 def balanced(parameters, device):
     """Whether FP32 weights of this size have to be split over the visible GPUs."""
     device = torch.device(device)
-    if device.type != "cuda" or parameters <= LARGE_MODEL:
+    if device.type != "cuda":
         return False
-    if torch.cuda.get_device_properties(device).total_memory >= LARGE_VRAM:
+    needed, single = 4 * parameters, video_memory(device)
+    if single >= needed + HEADROOM and (
+        parameters <= LARGE_MODEL or single >= LARGE_VRAM
+    ):
         return False
-    if torch.cuda.device_count() < 2:
+    count = torch.cuda.device_count()
+    room = sum(video_memory(i) - HEADROOM for i in range(count))
+    if count < 2 or room < needed:
         raise RuntimeError(
-            f"{parameters / 1e9:.1f}B parameters need {parameters * 4 / 2**30:.0f} GiB "
-            "in FP32. Use one GPU with at least 60 GiB or two smaller ones."
+            f"{parameters / 1e9:.1f}B parameters need {needed / 2**30:.0f} GiB in "
+            f"FP32, and {count} visible GPU(s) leave {max(0, room) / 2**30:.0f} GiB "
+            "for weights. Above 8B, use one GPU with at least 60 GiB or several "
+            "smaller ones."
         )
     return True
+
+
+def check_pair(parameters, device):
+    """Refuse two FP32 models of this size that one GPU cannot hold together."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return
+    needed, room = 8 * parameters, video_memory(device) - HEADROOM
+    if needed > room:
+        raise RuntimeError(
+            f"this command keeps two models on one GPU, which need "
+            f"{needed / 2**30:.0f} GiB in FP32 where {max(0, room) / 2**30:.0f} GiB "
+            "are free for weights. intervene --layers loads one at a time."
+        )
 
 
 def place(model, device):
@@ -478,12 +505,17 @@ class Layer:
         return result
 
     def write_norms(self):
+        """Frobenius norms of both writes, whichever device holds the layer.
+
+        A child is rescaled to the norms of its parent. The parent may wait on the
+        CPU or occupy the GPU, so the sums always run on the CPU in FP64.
+        """
         # tr((OV)' OV) = tr((O' O)(V V')). Avoid materializing H dense writes.
         total = 0.0
         for p in range(self.heads):
-            o, v, _ = self.factors(p)
+            o, v = [x.cpu().double() for x in self.factors(p)[:2]]
             total += ((o.T @ o) * (v @ v.T)).sum()
-        return self.W_down.norm(), total.sqrt()
+        return self.W_down.cpu().double().norm(), total.sqrt()
 
     @torch.no_grad()
     def canonicalize(self, parent=None, *, raw=False):

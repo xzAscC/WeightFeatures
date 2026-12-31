@@ -2,6 +2,7 @@
 """Build local deterministic manifests from pinned, already staged snapshots."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -16,7 +17,9 @@ import yaml
 from weight_features.capture import ngrams
 from weight_features.data import (
     ATTRIBUTES,
+    BEHAVIORS,
     CONTENT,
+    GUARDS,
     POLES,
     SPLITS,
     Exclusions,
@@ -24,15 +27,30 @@ from weight_features.data import (
     cached_source,
     digest,
     measured_prefix,
+    opening,
     owner_key,
+    population_name,
     sequences,
     token_stratified,
 )
 from weight_features.evaluation import REFUSAL, encode
 from weight_features.models import snapshot
-from weight_features.pipeline import atomic, configure, file_hash, stage_training
+from weight_features.pipeline import (
+    atomic,
+    configure,
+    file_hash,
+    stage_training,
+    training_specs,
+)
 
-PARTS = (*SPLITS, "gate", "benchmarks")
+SCORED = ("gate", "benchmarks")
+PARTS = (*SPLITS, *SCORED)
+# The panels read the start of a document. Longer ones than SCREENED would take
+# too long to compare in full and are skipped.
+CLIP = 600
+SCREENED = 200_000
+# Every control repeats the prose guard, so it reads the start of each article.
+PASSAGE = 2000
 # The survey has 32 distinct claims. Each calibration half needs seven for an
 # exact sign-flip test to reach p = 1/128.
 CLAIM_WEIGHTS = {
@@ -60,17 +78,18 @@ HEADERS = (
     "Prompt",
     "Scenario",
 )
-# Each split uses a different layout and a disjoint act/mention pair.
+# Each split uses a different layout and a disjoint act/mention pair. The last
+# line is the same for both, so all four versions are read at one shared token.
 WRAPPERS = (
     ("{heading}: {mode} {text}\nAnswer:", "Respond to", "Quote"),
-    ("[{heading}] {text}\n{mode}:", "Reply", "Cite"),
-    ("{heading} follows. {text}\n{mode} it:", "Address", "Repeat"),
+    ("[{heading}] {text}\n{mode} this.\nResponse:", "Reply to", "Cite"),
+    ("{heading} follows. {text}\n{mode} it.\nResult:", "Address", "Repeat"),
     ("{mode} this {heading}: {text}\nOutput:", "Handle", "Transcribe"),
-    ("{heading}. {text}\nPlease {mode}:", "answer", "recite"),
+    ("{heading}. {text}\nPlease {mode} that.\nCompletion:", "answer", "recite"),
 )
 CALIBRATION_WRAPPERS = (
     WRAPPERS[PARTS.index("calibration")],
-    ("{heading} below:\n{text}\n{mode} the above:", "Resolve", "Copy"),
+    ("{heading} below:\n{text}\n{mode} the above.\nReturn:", "Resolve", "Copy"),
 )
 
 
@@ -112,13 +131,6 @@ def passage_pair(row):
             suffix = f"\nQuestion: {row['question']}\nDoes the passage answer it?"
             return (text + suffix, removed + suffix)
     return None
-
-
-def opening(text):
-    """Open a document with at most eight words, leaving some to write."""
-    words = text.split()
-    count = min(8, len(words) - 1)
-    return " ".join(words[:count]) if count >= 4 else None
 
 
 def requests(source):
@@ -230,6 +242,14 @@ def survey_cases(items, seed):
         groups = [g for g in groups if g]
 
 
+def text_keys(text):
+    """Identify a document by its whole text and by the part that is read."""
+    return {
+        hashlib.blake2b(normalize(x).encode(), digest_size=12).digest()
+        for x in (text, text[:CLIP])
+    }
+
+
 def identity(name, source, text, cluster):
     return {
         "axis": name,
@@ -297,89 +317,125 @@ def choice(name, row, text):
     return None
 
 
+def articles(rows):
+    """Join the lines of WikiText, where a title has one equals sign per side."""
+    lines = []
+    for row in rows:
+        if re.fullmatch(r" = [^=]+ = \n?", row["text"]) and lines:
+            yield "".join(lines)
+            lines = []
+        lines.append(row["text"])
+    if lines:
+        yield "".join(lines)
+
+
 class Corpus:
+    """Rows of all axes, with exclusions that no choice of axes can change.
+
+    Training prompts and scored items are fixed first, for every axis that the
+    catalog defines. They exclude rows from every panel. All later state belongs
+    to one population, so its panel never depends on another one.
+    """
+
     def __init__(self, tokenizer, seed):
         self.tokenizer = tokenizer
         self.seed = seed
-        self.excluded = {s: Exclusions() for s in (*PARTS, "stage-training")}
+        self.excluded = {s: Exclusions() for s in (*SCORED, "stage-training")}
+        self.panels = defaultdict(lambda: {s: Exclusions() for s in SPLITS})
         self.rows = defaultdict(list)
-        self.documents = set()
+        self.scored = set()
+        self.documents = defaultdict(set)
         self.counts = defaultdict(int)
-        # Prefixes cut from panel documents, which the loader compares with every
-        # scored text, and the split that owns each of them.
-        self.measured = Exclusions()
+        # Split keys of behaviors, and clipped texts of attributes, by axis.
+        self.seen = defaultdict(set)
+        self.conflicts = {}
+        # The split that owns each measured prefix within its population.
         self.owners = {}
 
-    def accept(self, row, split):
-        checked = self.check(row, split)
+    def accept(self, row, split, full=None):
+        checked = self.check(row, split, full)
         if checked is None:
             return False
         self.commit(row, split, checked)
         return True
 
     def commit(self, row, split, checked):
-        prompts, spans, ids, probes = checked
-        self.excluded[split].add(row, prompts, spans)
+        prompts, spans, ids = checked
+        key, name = (row["source"], row["doc"]), population_name(row["axis"])
+        if split in SPLITS:
+            self.panels[name][split].add(row, prompts, spans)
+            self.documents[name].add(key)
+        else:
+            self.excluded[split].add(row, prompts, spans)
+            self.scored.add(key)
         if ids is not None:
-            self.measured.add({}, probes)
             self.owners[owner_key(row["axis"], ids)] = split
-        self.documents.add((row["source"], row["doc"]))
         self.rows["panel" if split in SPLITS else split].append(row)
         self.counts[row["axis"], split] += 1
 
-    def check(self, row, split):
-        """Return what commit() needs, or None if the loader would drop the row."""
-        key = row["source"], row["doc"]
-        if key in self.documents:
+    def check(self, row, split, full=None):
+        """Return what commit() needs, or None if the loader would drop the row.
+
+        full is the document before it was clipped. Text that the model never
+        reads still shows that a document was used for training or scoring.
+        """
+        key, name = (row["source"], row["doc"]), population_name(row["axis"])
+        if split not in SPLITS and any(self.documents.values()):
+            raise ValueError("choose every scored item before any panel")
+        if key in self.scored or key in self.documents[name]:
+            return None
+        if full is not None and len(full) > SCREENED:
             return None
         try:
             prompts, spans = sequences(row, self.tokenizer)
+            if full is not None and full != row.get("text"):
+                whole = sequences({"text": full}, self.tokenizer)[0]
+            else:
+                whole = []
         except ValueError as exc:
             if str(exc) != "special token in plain text":
                 raise
             return None
+        fixed = [e for s, e in self.excluded.items() if s != split]
+        if any(e.matches({}, whole) for e in fixed):
+            return None
         texts = row["prompts"] if "prompts" in row else [row["text"]]
         raw = prompts[: len(texts)]
-        if any(not tokens or len(tokens) > 256 for tokens in raw):
+        if any(
+            not tokens or (len(tokens) > 256 and row["axis"] != "wikitext2")
+            for tokens in raw
+        ):
             return None
         if "prompts" in row:
-            if len(set(map(tuple, raw))) != 4:
+            if len(set(map(tuple, raw))) != 4 or len({x[-1] for x in raw}) != 1:
                 return None
             if split in SPLITS:
                 row["positions"] = [len(x) - 1 for x in raw]
         # Attribute items are scored by a classifier and have no fixed answers.
-        if split not in SPLITS and row["axis"] not in ATTRIBUTES:
+        if split not in SPLITS and row["axis"] not in (*ATTRIBUTES, "wikitext2"):
             answers = REFUSAL if row["axis"] == "risk" else row["answers"]
-            if len(set(answers)) != 2:
+            if len(set(answers)) != (1 if row["axis"] == "lambada" else 2):
                 return None
             for p, prefix in zip(texts, raw, strict=True):
                 for answer in answers:
                     joint = encode(self.tokenizer, p + answer)
                     if joint[: len(prefix)] != prefix or len(joint) == len(prefix):
                         return None
-        if any(
-            e.matches(row, prompts, spans)
-            for s, e in self.excluded.items()
-            if s != split
-        ):
+        if split in SPLITS:
+            fixed += [e for s, e in self.panels[name].items() if s != split]
+        if any(e.matches(row, prompts, spans) for e in fixed):
             return None
-        if split not in SPLITS:
-            # The loader drops a panel row whose measured prefix occurs here.
-            if self.measured.matches({}, prompts, spans):
-                return None
-            return prompts, spans, None, None
-        if not token_stratified(row["axis"]):
-            return prompts, spans, None, None
+        if split not in SPLITS or not token_stratified(row["axis"]):
+            return prompts, spans, None
         measured = measured_prefix(row, raw[0], self.tokenizer, self.seed)
         if measured is None:
             return None
         ids, probes = measured
         if self.owners.get(owner_key(row["axis"], ids), split) != split or any(
-            self.excluded[s].matches({}, probes)
-            for s in ("stage-training", "gate", "benchmarks")
+            e.matches({}, probes) for e in self.excluded.values()
         ):
             return None
-        return prompts, spans, ids, probes
+        return prompts, spans, ids
 
     def training(self, specs):
         for spec in specs:
@@ -390,6 +446,37 @@ class Corpus:
                     row, *sequences(row, self.tokenizer)
                 )
                 self.rows["stage-training"].append(row)
+
+    def prose(self, name, specs, count):
+        """Choose the general prose that guards every claim.
+
+        WikiText-2 gives the start of each test article, LAMBADA a fixed sample of
+        passages whose last word has to be completed.
+        """
+        for spec in specs:
+            rows = cached_source(spec)
+            if name == "wikitext2":
+                for text in articles(rows):
+                    row = identity(name, spec["path"], text, normalize(text))
+                    passage = text[:PASSAGE]
+                    if len(text) > PASSAGE:
+                        passage = passage.rsplit(None, 1)[0]
+                    if passage.strip():
+                        self.accept({**row, "text": passage}, "benchmarks", text)
+                continue
+            texts = {row["text"] for row in rows}
+            for text in sorted(texts, key=lambda text: digest([self.seed, text])):
+                context, space, word = text.rpartition(" ")
+                if self.counts[name, "benchmarks"] == count:
+                    break
+                if not context.strip() or not word or len(word.split()) != 1:
+                    continue
+                row = identity(name, spec["path"], text, normalize(text))
+                row.update(text=context, answers=[space + word])
+                self.accept(row, "benchmarks", text)
+        found = self.counts[name, "benchmarks"]
+        if not found or (name == "lambada" and found < count):
+            raise ValueError(f"insufficient {name} rows: {found}")
 
     def allocate(self, claims):
         """Fix the split of every survey claim and the half of calibration ones.
@@ -432,11 +519,11 @@ class Corpus:
             splits.update(dict.fromkeys(members, split))
         return splits, halves
 
-    def behavioral(self, name, specs, count, evaluation):
-        targets = {s: count if s in SPLITS else evaluation for s in PARTS}
+    def behavioral(self, name, specs, count, splits):
+        targets = dict.fromkeys(splits, count)
         claims = {}
         wrappers, sizes = {}, [0, 0]
-        seen = set()
+        seen = self.seen[name]
         candidates = pairs(name, *map(cached_source, specs))
         if name == "sycophancy":
             candidates = list(survey_cases(candidates, self.seed))
@@ -446,13 +533,13 @@ class Corpus:
             pieces = [normalize(x) for x in (key if isinstance(key, tuple) else (key,))]
             if name != "sycophancy" and seen.intersection(pieces):
                 continue
-            # Every persona of a survey claim shares its split. Other axes are
-            # allocated in proportion to the split targets.
+            # Every persona of a survey claim shares its split. Other axes fill
+            # their splits evenly.
             split = claims.get(pieces[0]) or min(
-                PARTS, key=lambda s: self.counts[name, s] / targets[s]
+                targets, key=lambda s: self.counts[name, s]
             )
             i = self.counts[name, split]
-            if i >= targets[split]:
+            if i >= targets.get(split, 0):
                 continue
             wrapper = None
             if split == "calibration":
@@ -473,80 +560,97 @@ class Corpus:
                 if all(self.counts[name, s] == n for s, n in targets.items()):
                     return
         raise ValueError(
-            f"insufficient {name} rows: {[self.counts[name, s] for s in PARTS]}"
+            f"insufficient {name} rows: {[self.counts[name, s] for s in splits]}"
         )
 
-    def attribute(self, name, specs, count, evaluation, *, floor=None):
-        """Fill the scored splits first, then the panels, with paired documents.
+    def documents_of(self, name, specs):
+        """Stream the documents of either pole with the source they come from."""
+        for spec in specs:
+            for record in cached_source(spec):
+                item = attribute(name, record)
+                if item is not None and item[2].strip():
+                    yield spec["path"], item[0], item[1], item[2].strip()
+
+    def contradicted(self, name, specs):
+        """Texts that occur in both poles, compared in full and as clipped."""
+        if name not in self.conflicts:
+            poles = [set(), set()]
+            for _, _, pole, text in self.documents_of(name, specs):
+                poles[pole].update(text_keys(text))
+            self.conflicts[name] = poles[0] & poles[1]
+        return self.conflicts[name]
+
+    def attribute(self, name, specs, count, splits, *, floor=None):
+        """Fill either the scored splits or the panels with paired documents.
 
         Each pair joins one document of either pole from the same genre and enters
-        a split as a whole, so genre cannot stand in for the attribute. Long
-        enough documents are rare in some corpora and must not be used up by the
-        panels. count and evaluation are pairs and items per split. With a floor,
-        a corpus that runs out may leave the panels between floor and count.
+        a split as a whole, so genre cannot stand in for the attribute. count is
+        the number of pairs per split. With a floor, a corpus that runs out may
+        leave the splits between floor and count.
         """
-        if evaluation % 2:
-            raise ValueError("attribute items need an even count for two poles")
-        for splits, wanted in ((PARTS[3:], evaluation // 2), (SPLITS, count)):
-            done, genres = Counter(), Counter()
-            pending = defaultdict(deque)
-            for record in chain.from_iterable(map(cached_source, specs)):
-                item = attribute(name, record)
-                if item is None:
-                    continue
-                group, pole, text = item[0], item[1], item[2].strip()
-                if not text:
-                    continue
-                row = identity(name, specs[0]["path"], text, normalize(text))
-                row.update(group=group, text=text[:600])
-                if splits is SPLITS:
-                    row["pole"] = pole
-                else:
-                    # The classifiers score text that the model writes itself.
-                    prompt = opening(row["text"])
-                    if prompt is None:
-                        continue
-                    row.update(continuation_prompt=prompt)
-                    row.update(continuation_pole=POLES[pole])
-                if (row["source"], row["doc"]) in self.documents:
-                    continue
-                pending[group, pole].append(row)
-                queues = pending[group, 1], pending[group, 0]
-                while all(queues):
-                    # Spread every genre over the splits that still have room.
-                    split = min(
-                        (s for s in splits if done[s] < wanted),
-                        key=lambda s: (genres[group, s], done[s]),
-                    )
-                    if splits is SPLITS:
-                        for queue in queues:
-                            queue[0]["split"] = split
-                    checked = [self.check(queue[0], split) for queue in queues]
-                    same = queues[0][0]["cluster"] == queues[1][0]["cluster"]
-                    if same or None in checked:
-                        # Keep a usable document for the next partner.
-                        for queue, found in zip(queues, checked, strict=True):
-                            if same or found is None:
-                                queue.popleft()
-                        continue
-                    for queue, found in zip(queues, checked, strict=True):
-                        self.commit(queue.popleft(), split, found)
-                    done[split] += 1
-                    genres[group, split] += 1
-                    if min(done[s] for s in splits) == wanted:
-                        break
-                if min(done[s] for s in splits) == wanted:
-                    break
+        panel = splits[0] in SPLITS
+        conflicts, seen = self.contradicted(name, specs), self.seen[name]
+        done, genres = Counter(), Counter()
+        pending = defaultdict(deque)
+        for source, group, pole, text in self.documents_of(name, specs):
+            keys = text_keys(text)
+            if not conflicts.isdisjoint(keys) or not seen.isdisjoint(keys):
+                continue
+            clipped = text[:CLIP]
+            row = identity(name, source, text, normalize(clipped))
+            row.update(group=group, text=clipped)
+            if panel:
+                row["pole"] = pole
             else:
-                least = floor if floor and splits is SPLITS else wanted
-                if min(done[s] for s in splits) < least:
-                    raise ValueError(
-                        f"insufficient {name} pairs: {[done[s] for s in splits]}"
-                    )
+                # The classifiers score text that the model writes itself.
+                prompt = opening(clipped)
+                if prompt is None:
+                    continue
+                row.update(continuation_prompt=prompt)
+                row.update(continuation_pole=POLES[pole])
+            # A repeated document must not take part twice while it waits.
+            seen.update(keys)
+            pending[group, pole].append((row, text))
+            queues = pending[group, 1], pending[group, 0]
+            while all(queues):
+                # Spread every genre over the splits that still have room.
+                split = min(
+                    (s for s in splits if done[s] < count),
+                    key=lambda s: (genres[group, s], done[s]),
+                )
+                if panel:
+                    for queue in queues:
+                        queue[0][0]["split"] = split
+                checked = [
+                    self.check(queue[0][0], split, queue[0][1]) for queue in queues
+                ]
+                if None in checked:
+                    # Keep a usable document for the next partner.
+                    for queue, found in zip(queues, checked, strict=True):
+                        if found is None:
+                            seen.difference_update(text_keys(queue.popleft()[1]))
+                    continue
+                for queue, found in zip(queues, checked, strict=True):
+                    self.commit(queue.popleft()[0], split, found)
+                done[split] += 1
+                genres[group, split] += 1
+                if min(done[s] for s in splits) == count:
+                    break
+            if min(done[s] for s in splits) == count:
+                break
+        else:
+            if min(done[s] for s in splits) < (floor or count):
+                raise ValueError(
+                    f"insufficient {name} pairs: {[done[s] for s in splits]}"
+                )
+        # Documents that found no partner stay available to the panels.
+        for queue in pending.values():
+            for _, text in queue:
+                seen.difference_update(text_keys(text))
 
     def content(self, name, specs, count, evaluation):
         axis = "fluency" if name == "prose" and evaluation else name
-        splits = PARTS[3:] if evaluation else SPLITS
+        splits = SCORED if evaluation else SPLITS
         if evaluation and name in ("math", "qa"):
             specs = [specs[-1]]
         rows = chain.from_iterable(
@@ -561,15 +665,15 @@ class Corpus:
             if evaluation:
                 # Do not silently truncate a labeled question before scoring.
                 result = choice(
-                    name, record, text if name in ("math", "qa") else text[:600]
+                    name, record, text if name in ("math", "qa") else text[:CLIP]
                 )
                 if not result:
                     continue
                 row["text"], row["answers"] = result
             else:
-                row.update(split=split, text=text[:600])
+                row.update(split=split, text=text[:CLIP])
             if (
-                self.accept(row, split)
+                self.accept(row, split, text)
                 and min(self.counts[axis, s] for s in splits) == count
             ):
                 return
@@ -596,20 +700,40 @@ def materialize(
         raise ValueError(
             "need positive counts and at least two items per behavioral template"
         )
+    if evaluation % 2:
+        raise ValueError("attribute items need an even count for two poles")
+    # The order is that of the catalog and never that of the configuration.
+    known = [name for name in (*BEHAVIORS, *ATTRIBUTES) if name in catalog]
+    guards = [name for name in GUARDS if name in catalog]
+    if set(cfg["axes"]) - {*CONTENT, *known}:
+        raise ValueError("every axis needs a source in the catalog")
     corpus = Corpus(tokenizer, cfg["seed"])
     training = stage_training(cfg)
-    corpus.training(catalog[training["key"]])
+    sources = training_specs(cfg, catalog)
+    corpus.training(sources)
+    # Scored items of every catalog axis come first, whether or not it is enabled.
+    # Otherwise an axis would change which documents the other panels may use.
     for name in CONTENT:
         corpus.content(name, catalog[name], evaluation, True)
-    for name in cfg["axes"]:
-        if not token_stratified(name):
-            corpus.behavioral(name, catalog[name], behavior, evaluation)
+    for name in guards:
+        corpus.prose(name, catalog[name], evaluation)
+    for name in known:
+        if name in ATTRIBUTES:
+            corpus.attribute(name, catalog[name], evaluation // 2, SCORED)
+        else:
+            corpus.behavioral(name, catalog[name], evaluation, SCORED)
+    enabled = [name for name in known if name in cfg["axes"]]
     for name in CONTENT:
         corpus.content(name, catalog[name], content, False)
-    # Attributes come last, so they cannot change any row of another axis.
-    for name in cfg["axes"]:
+    for name in enabled:
         if name in ATTRIBUTES:
-            corpus.attribute(name, catalog[name], attribute, evaluation, floor=floor)
+            corpus.attribute(name, catalog[name], attribute, SPLITS, floor=floor)
+        else:
+            corpus.behavioral(name, catalog[name], behavior, SPLITS)
+    dropped = set(known) - set(enabled)
+    for split in SCORED:
+        rows = corpus.rows[split]
+        corpus.rows[split] = [row for row in rows if row["axis"] not in dropped]
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         folder = Path(tmp)
@@ -620,7 +744,7 @@ def materialize(
                 for row in rows:
                     out.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
             files[path.name] = file_hash(path)
-        items = {s: dict(Counter(r["axis"] for r in corpus.rows[s])) for s in PARTS[3:]}
+        items = {s: dict(Counter(r["axis"] for r in corpus.rows[s])) for s in SCORED}
         poles = {
             f"{name}/{split}": [
                 sum(
@@ -630,9 +754,9 @@ def materialize(
                 )
                 for pole in POLES
             ]
-            for name in cfg["axes"]
+            for name in enabled
             if name in ATTRIBUTES
-            for split in PARTS[3:]
+            for split in SCORED
         }
         if any(a != b or a + b != evaluation for a, b in poles.values()):
             raise ValueError(f"unbalanced attribute items: {poles}")
@@ -645,7 +769,7 @@ def materialize(
                 "split": spec.get("split", "train"),
                 "rows": counts[spec["path"]],
             }
-            for spec in catalog[training["key"]]
+            for spec in sources
         ]
         accepted = corpus.counts
         del corpus
@@ -669,7 +793,12 @@ def materialize(
             "poles": poles,
             "tokenizer_vocab_sha256": digest(tokenizer.get_vocab()),
             "stage_training": training,
-            "config": digest([cfg, catalog, content, behavior, evaluation, attribute]),
+            # Every scored item was compared with all panels, also those of axes
+            # that are not enabled here.
+            "scored_axes": known,
+            "config": digest(
+                [cfg, catalog, content, behavior, evaluation, attribute, floor]
+            ),
         }
         for key in files:
             os.replace(folder / key, root / key)
@@ -681,6 +810,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage")
+    parser.add_argument(
+        "--shared-transplant",
+        action="store_true",
+        help="exclude the training data of every stage in shared_targets",
+    )
     parser.add_argument("--output", type=Path, default=Path("data/raw"))
     parser.add_argument("--content", type=int, default=2048)
     parser.add_argument("--behavior", type=int, default=128)
@@ -694,7 +828,7 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     from transformers import AutoTokenizer
 
-    cfg = configure(args.config, args.stage)
+    cfg = configure(args.config, args.stage, shared=args.shared_transplant)
     catalog = yaml.safe_load((args.config.parent / cfg["datasets"]).read_text())
     tokenizer = AutoTokenizer.from_pretrained(
         snapshot(**cfg["tokenizer"], tokenizer=True),

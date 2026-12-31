@@ -60,9 +60,22 @@ def svd(matrix, *, head_dim=None, k=None, nested=False):
     ).to(device)
 
 
-def spacing(values):
-    """Distance between neighbouring floats of the stored dtype at each entry."""
-    info = torch.finfo(values.dtype)
+def stored_dtype(values):
+    """The narrowest format that holds every value of a released matrix.
+
+    Files of 32 bits may hold values that were rounded to 16 bits before saving.
+    """
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if torch.finfo(dtype).bits < torch.finfo(values.dtype).bits and torch.equal(
+            values, values.to(dtype).to(values.dtype)
+        ):
+            return dtype
+    return values.dtype
+
+
+def spacing(values, dtype=None):
+    """Distance between neighbouring floats at each entry, by default as stored."""
+    info = torch.finfo(dtype or values.dtype)
     digits = round(-math.log2(info.eps))
     lowest = round(math.log2(info.tiny))
     # frexp returns a mantissa in [0.5, 1), one binade below the usual exponent.
@@ -74,16 +87,19 @@ def spacing(values):
 def sqnr(current, parent, *, rows=512):
     """Energy of an update over the expected rounding energy of both releases.
 
-    Both matrices keep the dtype in which they were published.
+    Both matrices keep the dtype in which they were published. The spacing is
+    that of the values, which can be coarser than the format of the file.
     """
     if current.shape != parent.shape:
         raise ValueError("stored writes differ in shape")
+    formats = stored_dtype(current), stored_dtype(parent)
     signal = noise = 0.0
     for a, b in zip(current.split(rows), parent.split(rows), strict=True):
         if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
             raise FloatingPointError("nonfinite stored write")
         signal += (a.double() - b.double()).square().sum().item()
-        noise += sum(spacing(x).square().sum().item() for x in (a, b)) / 12
+        steps = (spacing(x, kind) for x, kind in zip((a, b), formats, strict=True))
+        noise += sum(step.square().sum().item() for step in steps) / 12
     return signal / noise
 
 

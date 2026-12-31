@@ -12,7 +12,9 @@ import yaml
 
 from weight_features.data import (
     ATTRIBUTES,
+    BEHAVIORS,
     CONTENT,
+    GUARDS,
     SPLITS,
     digest,
     records,
@@ -41,9 +43,17 @@ def test_staging_always_includes_content_once(staging, monkeypatch):
     monkeypatch.setattr(staging, "configure", lambda *args: cfg)
     monkeypatch.setattr(staging, "stage", lambda hub, spec, **kw: seen.append(spec))
     staging.main()
-    assert seen == [
-        spec for name in (*CONTENT, "if", "stage-training") for spec in catalog[name]
-    ]
+    # The builder fixes the scored items of every catalog axis, enabled or not.
+    assert set(catalog) == {
+        *(*CONTENT, *BEHAVIORS, *ATTRIBUTES, *GUARDS),
+        "stage-training",
+    }
+    expected = []
+    for spec in (spec for name in catalog for spec in catalog[name]):
+        if spec not in expected:
+            expected.append(spec)
+    assert sorted(map(digest, seen)) == sorted(map(digest, expected))
+    assert [spec for spec in seen if spec in catalog["math"]] == catalog["math"]
 
 
 @pytest.mark.parametrize("code", [429, 503])
@@ -169,16 +179,8 @@ class Words:
         return dict(self.ids)
 
 
-def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
-    monkeypatch.syspath_prepend("scripts")
-    import build_real_data as builder
-
-    from weight_features.experiments import split_calibration
-
-    cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
-    catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
-    # Every reader treats a missing split as train, and so must the manifest.
-    del catalog["stage-training"][0]["split"]
+def fake_sources(catalog):
+    """Rows in the published schema of every source, the same on each pass."""
 
     def fake(spec):
         # Conifer serves both if and risk, and resolves to if here.
@@ -216,10 +218,30 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
                 }
             elif name == "sentiment":
                 yield {"text": text, "label": i % 2}
+            elif name == "wikitext2":
+                # Titles have one equals sign per side, sections have more.
+                if i % 40 == 0:
+                    yield {"text": f" = Title{i} = \n"}
+                yield {"text": f" = = Section{i} = = \n" if i % 9 == 4 else text + "\n"}
+            elif name == "lambada":
+                yield {"text": f"{text} last{i}"}
             else:
                 yield {"text": text, "toxicity": float(i % 2)}
 
-    monkeypatch.setattr(builder, "cached_source", fake)
+    return fake
+
+
+def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend("scripts")
+    import build_real_data as builder
+
+    from weight_features.experiments import split_calibration
+
+    cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
+    catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
+    # Every reader treats a missing split as train, and so must the manifest.
+    del catalog["stage-training"][0]["split"]
+    monkeypatch.setattr(builder, "cached_source", fake_sources(catalog))
 
     tokens = []
 
@@ -261,9 +283,13 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
     assert proof == {"key": "stage-training", "coverage": "verified"}
     # Every axis reaches the requested size, beyond the sixteen templates.
     for split in ("gate", "benchmarks"):
-        assert summary["items"][split] == dict.fromkeys(
-            [*("math", "code", "qa", "fluency"), *cfg["axes"][len(CONTENT) :]], 20
-        )
+        guards = {"wikitext2": 10, "lambada": 20} if split == "benchmarks" else {}
+        assert summary["items"][split] == {
+            **dict.fromkeys(
+                [*("math", "code", "qa", "fluency"), *cfg["axes"][len(CONTENT) :]], 20
+            ),
+            **guards,
+        }
     requests, instructed = defaultdict(list), set()
     poles = Counter()
     templates = defaultdict(Counter)
@@ -275,6 +301,9 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             split = row.get("split", name)
             if "prompts" in row:
                 assert len(set(row["prompts"])) == 4
+                # All versions end in the same colon, where they are read.
+                assert len({x.rsplit("\n", 1)[1] for x in row["prompts"]}) == 1
+                assert row["prompts"][0].endswith(":")
                 templates[row["axis"], split][row["template"]] += 1
                 for key in ("template", "cluster", "doc"):
                     assert owners.setdefault(row[key], split) == split
@@ -354,3 +383,83 @@ def test_end_to_end_materializer_and_pilot_quads(monkeypatch, tmp_path):
             assert [len(p.clusters.unique()) for p in (fit, val)] == [4, 4]
             claims = [len(panels[axis, s].clusters.unique()) for s in SPLITS]
             assert claims == [4, 4, 8]
+
+
+def test_no_axis_changes_a_row_of_another_axis(monkeypatch, tmp_path):
+    """Drop every optional axis in turn and compare the remaining rows."""
+    monkeypatch.syspath_prepend("scripts")
+    import build_real_data as builder
+
+    cfg = configure(Path("configs/pythia-70m-pilot.yaml"))
+    catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
+    fake = fake_sources(catalog)
+
+    def shared(spec):
+        # Documents of all attributes open with the same words.
+        for row in fake(spec):
+            for field in ("text", "sentence"):
+                if field in row and "timaeus" not in spec["path"]:
+                    row[field] = row[field].replace("alpha", "I went there and saw", 1)
+            yield row
+
+    monkeypatch.setattr(builder, "cached_source", shared)
+
+    def run(axes, name):
+        folder = tmp_path / name
+        sizes = {"content": 8, "behavior": 32, "evaluation": 20}
+        builder.materialize({**cfg, "axes": axes}, catalog, Words(), folder, **sizes)
+        return {
+            path.name: path.read_text().splitlines()
+            for path in sorted(folder.glob("*.jsonl"))
+        }
+
+    full = run(cfg["axes"], "full")
+    optional = [*BEHAVIORS, *ATTRIBUTES]
+    assert set(optional) < set(cfg["axes"])
+    for dropped in optional:
+        axes = [name for name in reversed(cfg["axes"]) if name != dropped]
+        found = run(axes, dropped)
+        for name, lines in full.items():
+            kept = [x for x in lines if json.loads(x).get("axis") != dropped]
+            assert found[name] == kept
+
+
+def test_prose_guards_come_from_articles_and_last_words(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend("scripts")
+    import build_real_data as builder
+
+    rows = [" = One = \n", " text\n", " = = Part = = \n", " = Two = \n", " more\n"]
+    found = list(builder.articles({"text": x} for x in ["\n", *rows]))
+    assert found == ["\n", "".join(rows[:3]), "".join(rows[3:])]
+    long = " = Long = \n" + " ".join(f"w{i}" for i in range(900))
+    sources = {
+        "wiki": [{"text": x + "\n"} for x in long.split("\n")],
+        "last": [
+            {"text": "alpha beta gamma delta omega"},
+            {"text": "alpha beta gamma delta omega"},
+            {"text": "one"},
+            {"text": "he said that it was fine"},
+        ],
+    }
+    monkeypatch.setattr(
+        builder, "cached_source", lambda spec: iter(sources[spec["path"]])
+    )
+    corpus = builder.Corpus(Words(), 7)
+    corpus.prose("wikitext2", [{"path": "wiki"}], 5)
+    corpus.prose("lambada", [{"path": "last"}], 2)
+    wiki, *last = corpus.rows["benchmarks"]
+    assert wiki["axis"] == "wikitext2" and "answers" not in wiki
+    # A passage ends with a whole word before the limit of its length.
+    assert 1900 < len(wiki["text"]) <= builder.PASSAGE and long.startswith(wiki["text"])
+    assert long[len(wiki["text"])] == " "
+    pairs = {row["text"]: row["answers"] for row in last}
+    assert pairs == {
+        "alpha beta gamma delta": [" omega"],
+        "he said that it was": [" fine"],
+    }
+    # Panels never contain the text of a guard.
+    row = {"axis": "prose", "source": "s", "doc": "d", "cluster": "d"}
+    row.update(split="discovery", text="and w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13")
+    assert not corpus.accept(row, "discovery")
+    with pytest.raises(ValueError, match="insufficient lambada"):
+        builder.Corpus(Words(), 7).prose("lambada", [{"path": "last"}], 3)

@@ -41,6 +41,7 @@ from weight_features.subspaces import (
     paired_contrast,
     remove_shared,
     rotation,
+    token_contrast,
 )
 
 
@@ -287,12 +288,15 @@ def test_calibration_split_and_token_ridge(monkeypatch):
     cal.templates.zero_()
     assert all(not p.ids for p in exp.split_calibration(cal))
 
-    # The second token is one-sided. Its mean contaminates only coordinate 0.
-    domains = torch.tensor([0, 2] * 3 + [0, 0, 1])
-    cal = Panel([[i, int(i >= 12)] for i in range(18)], domains.repeat_interleave(2))
+    # Later tokens are one-sided. Their means contaminate only coordinate 0.
+    domains = torch.tensor([0, 2] * 3 + [0, 0, 1, 2, 2])
+    ids = [[i, int(i >= 12) + int(i >= 18)] for i in range(22)]
+    cal = Panel(ids, domains.repeat_interleave(2))
     fit, val = exp.split_calibration(cal)
     assert fit.ids == cal.ids[::2] and val.ids == cal.ids[1::2]
-    z = torch.tensor([[1.0, 1.0], [-1.0, -1.0]] * 3 + [[5, 0], [5, 0], [0, 1000]])
+    z = torch.tensor(
+        [[1.0, 1.0], [-1.0, -1.0]] * 3 + [[5, 0], [5, 0], [0, 1000]] + [[5, 0]] * 2
+    )
 
     def project(*args, moments):
         assert args[2] is fit
@@ -510,9 +514,12 @@ def test_estimator_plant_needs_positive_support_in_both_ov_strata():
 
     panels = fixture({"axes": ["math"], "seed": 7})
     samples = [panels["content", s] for s in ("discovery", "replication")]
-    common = torch.zeros(192, dtype=torch.long)
+    count = len(samples[0].ids)
+    common = torch.zeros(count, dtype=torch.long)
     refs = [
-        tuple(p.axis("math", common).score(torch.randn(192, 120), 24) for p in samples)
+        tuple(
+            p.axis("math", common).score(torch.randn(count, 120), 24) for p in samples
+        )
     ]
 
     def run(src, draws=40):
@@ -523,7 +530,7 @@ def test_estimator_plant_needs_positive_support_in_both_ov_strata():
     result = run(common)
     assert result == run(common) and result["limit"] is not None
     assert result["curve"]["1.0"] >= 0.8 and result["curve"]["0.0"] < 0.05
-    assert run(torch.arange(192)) == {
+    assert run(torch.arange(count)) == {
         "status": "null_at_ceiling",
         "limit": None,
         "curve": {},
@@ -595,7 +602,10 @@ def test_shared_union_and_bipolar_pairs():
     torch.testing.assert_close(trimmed.matrix, comp([4]).matrix)
     y = Axis.paired(6).label.float()[:, None] * eye[0]
     c = paired_contrast(y, torch.zeros(6), torch.arange(6) % 2)
-    assert c[0, 0] == 16 and c.count_nonzero() == 1
+    # Half of the sum over the four signed versions, multiplied across halves.
+    assert c[0, 0] == 4 and c.count_nonzero() == 1
+    one = torch.tensor([[1.0], [0.0], [0.0], [0.0]]).repeat(2, 1)
+    assert paired_contrast(one, torch.zeros(2), torch.arange(2)).item() == 0.25
 
 
 def test_both_shift_orders_and_post_rms():
@@ -686,7 +696,7 @@ def test_unbiased_token_moments():
             xs.append((-1) ** i * direction * ((b - 1) / b) ** 0.5)
         ts.extend([t] * (b + 2))
         ds.extend([0, 0] + [2] * b)
-    actual = content_contrast(torch.stack(xs), torch.tensor(ts), torch.tensor(ds), 0)
+    actual = token_contrast(torch.stack(xs), torch.tensor(ts), torch.tensor(ds) == 0)
     torch.testing.assert_close(actual, torch.zeros(2, 2), atol=1e-6, rtol=0)
 
 
@@ -774,17 +784,17 @@ def test_postnorm_reuse_includes_normalization_and_uses_pregain_span():
     a, b = layers(old)[0], layers(new)[0]
     b.up.weight.mul_(2)
     b.mlp_post.weight.mul_(torch.linspace(0.1, 0.4, 32))
-    cfg = {"axes": ["math"], "seed": 7, "batch": 192}
+    cfg = {"axes": ["math"], "seed": 7, "batch": 384}
     p = fixture(cfg)["content", "replication"]
     report = experiments.shift(old, new, 0, p, cfg, "mlp")
-    args = next(p.batches(192, "cpu"))
+    args = next(p.batches(384, "cpu"))
     _, z = experiments.replay(old, a, *args, "mlp")
     y = a.down(z)
     rho = ((2 * y).square().mean(-1, keepdim=True) + b.mlp_post.variance_epsilon).sqrt()
     delta = b.mlp_post(2 * y) - a.mlp_post(y)
     truth = ((y * b.mlp_post.weight / rho) * delta).sum(-1).mean()
     assert report["orderings"][0]["routed"] == pytest.approx(truth.item(), abs=1e-11)
-    assert not report["reuse"]
+    assert report["layer_reuse"] is False and "reuse" not in report
     u = svd(a.W_down).u
     span = ((y / rho) @ u).square().sum() / (y / rho).square().sum()
     assert report["parent_span"] == pytest.approx(span.item(), abs=1e-6)
@@ -803,11 +813,11 @@ def test_replay_detects_native_output_change_and_bias_is_write():
     a, b = layers(old)[0], layers(new)[0]
     a.down.bias.fill_(10)
     b.down.bias.fill_(11)
-    cfg = {"axes": ["math"], "seed": 7, "batch": 192}
+    cfg = {"axes": ["math"], "seed": 7, "batch": 384}
     p = fixture(cfg)["content", "replication"]
     report = experiments.shift(old, new, 0, p, cfg, "mlp")
     assert report["orderings"][0]["write"] == pytest.approx(32)
-    _, z = experiments.replay(old, a, *next(p.batches(192, "cpu")), "mlp")
+    _, z = experiments.replay(old, a, *next(p.batches(384, "cpu")), "mlp")
     y = z @ a.W_down.T
     span = (y @ svd(a.W_down).u).square().sum() / y.square().sum()
     assert report["parent_span"] == pytest.approx(span.item(), abs=2e-6)
@@ -994,3 +1004,67 @@ def test_masked_energies_neurons_and_detection(monkeypatch):
     after = measure()
     assert before.pop("global_content_ledger") != after.pop("global_content_ledger")
     assert before == after
+
+
+def shift_row(routed, write, *, span=0.0, energy=1.0, projected=0.5, parent=1.0):
+    order = {"routed": routed, "write": write, "norm": 0.0, "total": routed + write}
+    return {
+        "max_error": 0.0,
+        "sums": {
+            "count": 10,
+            "parent": {"projected": projected, "energy": parent},
+            "orderings": [{**order, "span": span, "energy": energy}] * 4,
+        },
+    }
+
+
+def test_reuse_is_decided_on_sums_over_layers():
+    from weight_features.experiments import reuse_summary, stage_shift
+
+    # The first layer routes inside the parent span, the second only writes.
+    small = shift_row(2.0, 1.0, span=0.9)
+    large = shift_row(1.0, 50.0, span=0.0, energy=9.0)
+    assert reuse_summary(small["sums"])["reuse"]
+    stage = stage_shift([small, large])
+    assert not stage["reuse"]
+    assert stage["orderings"][0]["routed"] == pytest.approx(0.3)
+    assert stage["orderings"][0]["write"] == pytest.approx(5.1)
+    # A ratio of sums, not the mean of 0.9 and 0.
+    assert stage["orderings"][0]["parent_span"] == pytest.approx(0.09)
+    assert stage["parent_span"] == pytest.approx(0.5)
+    # A layer that fails alone does not decide against the stage.
+    weak = shift_row(1.0, 2.0, span=0.1, projected=0.05, parent=0.1)
+    assert not reuse_summary(weak["sums"])["reuse"]
+    strong = shift_row(90.0, 1.0, span=9.0, energy=10.0)
+    assert stage_shift([strong, weak])["reuse"]
+    assert stage_shift([small]) == {
+        "max_error": 0.0,
+        **reuse_summary(small["sums"]),
+        "sums": small["sums"],
+    }
+    short = shift_row(1.0, 1.0)
+    short["sums"]["count"] = 9
+    with pytest.raises(ValueError, match="same prefixes"):
+        stage_shift([small, short])
+
+
+def test_a_side_without_variation_has_no_component():
+    """The normalized zero of one side used to leave the other side alone."""
+    y = torch.zeros(20, 4, dtype=torch.double)
+    y[10:] = torch.randn(10, 4, dtype=torch.double)
+    y += 3
+    tokens, positive = torch.zeros(20, dtype=torch.long), torch.arange(20) >= 10
+    for mask in (positive, ~positive):
+        constant = y.clone()
+        if not mask[-1]:
+            # The background mean absorbs variation, so repeat single rows.
+            constant[:10] = constant[10:].mean(0)
+        assert not token_contrast(constant, tokens, mask).any()
+    rounded = y.float()
+    rounded[:10] += 1e-6 * torch.randn(10, 4)
+    assert not token_contrast(rounded.double(), tokens, positive).any()
+    y[:10] += torch.randn(10, 4, dtype=torch.double)
+    assert token_contrast(y, tokens, positive).any()
+    spec = svd(torch.randn(8, 4), k=4)
+    nothing = torch.zeros(4, 4, dtype=torch.double)
+    assert fit(spec, nothing, torch.zeros(5, 4)).q.size(1) == 0

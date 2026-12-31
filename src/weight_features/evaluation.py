@@ -64,25 +64,51 @@ def behavior(model, tokenizer, items):
     }
 
 
-def bpb(model, tokenizer, documents, prefix):
+def document_bits(model, tokenizer, doc, prefix):
+    """Bits and bytes of one document. The prefix is read but not scored."""
+    tokens = encode(tokenizer, doc)
+    window = getattr(
+        getattr(model, "config", None),
+        "max_position_embeddings",
+        len(prefix) + len(tokens),
+    )
+    stride = max(1, window // 2)
     nats = 0.0
-    size = 0
-    for doc in documents:
-        tokens = encode(tokenizer, doc)
-        window = getattr(
-            getattr(model, "config", None),
-            "max_position_embeddings",
-            len(prefix) + len(tokens),
-        )
-        stride = max(1, window // 2)
-        for start in range(0, len(tokens), stride):
-            part = tokens[start : start + stride]
-            history = prefix + tokens[max(0, start - window) : start]
-            nats -= logprob(model, history[-(window + 1 - len(part)) :], part).item()
-        size += len(doc.encode("utf-8"))
+    for start in range(0, len(tokens), stride):
+        part = tokens[start : start + stride]
+        history = prefix + tokens[max(0, start - window) : start]
+        nats -= logprob(model, history[-(window + 1 - len(part)) :], part).item()
+    return nats / math.log(2), len(doc.encode("utf-8"))
+
+
+def bpb(model, tokenizer, documents, prefix):
+    rows = [document_bits(model, tokenizer, doc, prefix) for doc in documents]
+    size = sum(row[1] for row in rows)
     if not size:
         raise ValueError("empty evaluation corpus")
-    return nats / (math.log(2) * size)
+    return sum(row[0] for row in rows) / size
+
+
+def text_start(tokenizer):
+    """One token that marks the start of a text, so that its first word counts."""
+    for field in ("bos_token_id", "eos_token_id"):
+        token = getattr(tokenizer, field, None)
+        if token is not None:
+            return [token]
+    raise ValueError("the tokenizer has no token to start a text")
+
+
+@torch.no_grad()
+def completes(model, tokenizer, prompt, answer):
+    """Whether greedy decoding continues the prompt with exactly this answer."""
+    prefix, full = encode(tokenizer, prompt), encode(tokenizer, prompt + answer)
+    if not prefix or full[: len(prefix)] != prefix or len(full) == len(prefix):
+        raise ValueError("tokenization crosses continuation boundary")
+    x = torch.tensor([full], device=next(model.parameters()).device)
+    logits = model(x[:, :-1], use_cache=False).logits[0, len(prefix) - 1 :].float()
+    if not torch.isfinite(logits).all():
+        raise FloatingPointError("nonfinite continuation logits")
+    return torch.equal(logits.argmax(-1), x[0, len(prefix) :])
 
 
 @torch.no_grad()

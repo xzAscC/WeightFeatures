@@ -34,15 +34,21 @@ matching shard per source by default, and every shard of the stage-training
 prompts. Use `--dry-run` to inspect files
 and sizes, or `--only datasets`, `--only models`, `--only tokenizer`,
 `--only sanity` and `--only track` for separate transfers. `models` and the
-default `all` also stage every configured stage, shared target and triad
-classifier. An explicit `--stage` or revision limits them to that pair. Use the
-same stage or revision arguments for staging and measurement.
+default `all` also stage every configured stage, shared target and the classifiers
+of every triad. An explicit `--stage` or revision limits them to that pair. Use the
+same stage or revision arguments for staging and measurement. The datasets of all
+axes in `configs/datasets.yaml` are staged, also those that a configuration does
+not enable, because the builder needs them to keep the axes independent.
 
 Some early revisions, such as Pythia-12B, only ship `pytorch_model*.bin`. The
 downloader verifies these files, reads them with the restricted tensor
 unpickler, compares every tensor and writes safetensors with a shard index next
-to them. `conversion.json` records the hashes of both. Interrupted conversions
-leave no index and are repeated.
+to them. Values must be finite, apart from the unused causal `masked_bias`, which
+is `-inf` in FP16. `conversion.json` records the sizes and hashes of both. Staging
+checks them again, and repeats a conversion that was interrupted or changed.
+Single weight files of Pythia-2.8B and Pythia-12B were overwritten by the final
+model at many revisions, so only their indexed shards are accepted. The names and
+sizes of all weight files, and the conversion record, enter the fingerprint.
 
 ```bash
 config=configs/pythia-70m-pilot.yaml
@@ -54,7 +60,11 @@ uv run python scripts/run_pipeline.py prepare-data --config "$config"
 Build a separate directory per tokenizer and pass it with `--data`.
 The offline builder excludes all three pinned GRPO prompt sets. It
 uses labeled NuminaMath and OpenBookQA choices, next-word probes for
-code and fluency, and 16 plain-text templates in each behavioral split.
+code and fluency, and 16 plain-text templates in each behavioral split. The last
+line of a template is the same for all four versions of an item, so they are read
+at one shared token. Math and code are contrasted with equal parts of qa and
+prose, qa and prose with equal parts of the three other domains, and both sides
+have the same number of rows.
 Formality, sentiment and toxicity are measured like content domains, on one
 random prefix per document and within the same last token. Pole 1 is the formal,
 positive or toxic side (`avg_score` at least 0.5, label 1, `toxicity` at least
@@ -85,16 +95,25 @@ and in one half of calibration.
 Evaluation rows of `formality`, `sentiment` and `toxicity` are single documents
 with a `continuation_prompt`, their first four to eight words. Half of the
 openings in each split come from each pole. `continuation_pole` records which.
-They are chosen before the panels, because many documents are too short to open.
 Like every other prompt, the opening enters the split and training exclusions.
-Attributes are built after all other axes and cannot change their rows.
+`benchmarks` also holds the two prose guards: the start of every WikiText-2 test
+article and a fixed sample of LAMBADA passages with their last word.
+
+The scored items of all catalog axes are chosen before any panel and exclude rows
+from every panel, whether or not an axis is enabled. All later exclusions belong
+to one population. Adding, removing or reordering axes therefore changes no row of
+another axis. A document is compared with training and scored texts in full, and
+then once more as it is clipped to 600 characters. Documents with the same clip and
+opposite labels are dropped.
 
 `stage_training_key` selects the exclusion corpus in `configs/datasets.yaml`
 and `stage_training_coverage` states what it covers. Only the pilot claims
 `verified`, because all three GRPO prompt sets are pinned. Other
 configurations are `unverified_external_posttraining` or
 `unverified_pretraining`: overlap with their full training data has not been
-excluded. `prepare-data`, `track`, `shift` and `intervene` results report the
+excluded. A shared transplant excludes the union of the corpora of its stages, and
+is `verified` only if every one of them is.
+`prepare-data`, `track`, `shift` and `intervene` results report the
 label. They keep `verified` only if `manifest.json` in the data directory lists
 the hash of `stage-training.jsonl` and every pinned source with its split and
 rows, and report `unverified_manifest` otherwise. `associate` does not read the
@@ -124,20 +143,27 @@ approximate, so verify calibration empirically before interpreting gains.
 
 Revisions of the audited Pythia runs need their `step`, so corrupt uploads and
 loss outliers are refused. `--parent-revision` and `--target-revision` drop the
-configured step. State the new one with `--parent-step` or `--target-step`.
+configured step. State the new one with `--parent-step` or `--target-step`. A step
+that contradicts the one recorded for the same revision anywhere in the
+configuration is refused. The step of the initial checkpoint may be given as
+`initial_step` or `initial.step`, and both must agree.
 Specifications marked `weights_only` are refused by every command that runs a
 model.
 
 Models wait on the CPU. `track`, the parent check and `intervene --layers` put
 one of them on the GPU at a time. Above eight billion parameters, FP32 weights
 need one GPU with at least 60 GiB. On smaller GPUs the model is split over all
-visible ones, and a single small GPU is refused before loading. `shift` and
-`intervene --layer` alternate between two models and refuse this size. Request
-about 192 GB of host memory for Pythia-12B.
+visible ones. Weights that do not fit, with 2 GiB per GPU kept free, are refused
+before loading. `shift` and `intervene --layer` alternate between two models and
+need room for both on one GPU. The whole-group gate moves each module it replaces
+to the CPU, so it needs no more memory than one model. Request about 192 GB of host
+memory for Pythia-12B.
 
 `track` and `intervene` report the `sqnr` of the released update of each layer,
-computed from the published number formats before canonicalization. Below 10,
-`sqnr_undecided` is true and a negative result for the update is undecided.
+computed before canonicalization from the precision of the stored values, which can
+be lower than that of their file. In `track`, `rollback` and `transplant`,
+`sqnr_undecided` is true below 10 and a negative result for the update is
+undecided. An ablation edits the full write, so the rule does not apply to it.
 
 Load model checkpoints only from local safetensors. For CrystalCoder, supply
 a reviewed local `factory` to `load_checkpoint` and converted safetensors. The
@@ -161,7 +187,7 @@ directly, follow the same input schema.
 - Behavioral records instead include a split-specific `template`, four
   plain-text `prompts` in 1-act, 0-act, 1-mention, 0-mention order and
   four zero-based integer token `positions` after the relevant cues, within
-  prompts of at most 256 tokens. Keep at least
+  prompts of at most 256 tokens. All four must read the same token. Keep at least
   two items per template for split-half contrasts. The builder assigns
   calibration clusters to two disjoint act/mention wrapper pairs. Rebuild
   older manifests to record the `wrapper` field, the continuation poles and
@@ -180,6 +206,8 @@ directly, follow the same input schema.
   (correct then foil, or the two alternatives for a paired prompt).
   Begin continuations at a stable token boundary. Risk uses two fixed
   generic alternatives internally. Include fluency and code benchmark rows.
+  Rows of `wikitext2` in `benchmarks.jsonl` hold a `text`, and those of `lambada` a
+  `text` and one answer. Without both, effects are reported but no claim passes.
 - `trajectory.jsonl` is used only by `associate`. Supply increasing positive
   `tokens`, `learned`, `score` and an array of `other_losses` per checkpoint.
   Chains with fewer than 30 points remain descriptive.
@@ -196,7 +224,8 @@ runs. Match the optional OV `--head` between `sanity` and `track`.
 
 Sanity checks layer-averaged calibration and the parallel layer-zero
 identity where applicable. Parallel layer-zero MLPs check behavioral
-interactions on matched read tokens and skip behavioral calibration.
+interactions on matched read tokens and skip behavioral calibration. A behavior
+without any matched item leaves the identity untested and blocks the gate.
 Every applicable layer reports empirical recovery in `planted_by_layer`.
 Each axis saves its empirical and Gaussian recovery curves separately so
 interrupted runs can reuse them.
@@ -242,7 +271,10 @@ unprojected input probe has no random baseline.
 on the pooled content domains, or on one attribute with `--axis toxicity`.
 Each ordering reports the inner products of `routed`, `write` and `norm` with
 the total change, which sum to `total`. `norm` collects the post-norm gain
-and scale changes and is zero for models without a post-norm.
+and scale changes and is zero for models without a post-norm. One layer reports
+its own `layer_reuse` and the additive `sums` behind it. `--layers all` adds these
+sums over the layers and decides `reuse` once for the stage. With a list of layers,
+`complete` is false.
 `intervene` defaults to a full-weight ablation on one specified layer. Use
 `--mode rollback` or `--mode transplant` for gated update components.
 
@@ -256,22 +288,35 @@ each row its own dose per layer (`beta`), both fixed on the unedited model. The
 grid doses use one value for all layers. The targets of the controls are then
 measured in one pass of the jointly edited model. Every control draw is scaled
 layer by layer in a model that already holds its earlier edits, so its scale
-differs from the dose in deeper layers even without an output norm. `triad`
-passes only if every control at the working doses is matched. Fits, null draws,
-gate scores and each control draw are separate resumable units.
+differs from the dose in deeper layers even without an output norm. A control
+without energy never matches an edit that has some. Spectra, fits, null draws, gate
+scores, the scale of each control in each layer and the scores of each draw are
+separate resumable units.
+
+`decision` states what the edited rows support: `triple_dissociation` for three,
+`double_dissociation` for two and `selective_effect` for one, or `none`. An edit has
+to move its own column by more than three points and leave the columns of other
+edited rows within three points. Triad columns that were not edited must not
+degrade. A claim also needs matched controls at the working doses, control costs of
+at most a tenth of the baseline in every column but code, and both prose guards:
+the 95% interval of WikiText-2 bits per byte may rise by at most 2%, and that of
+LAMBADA must stay within three points. `triad` holds the cells of three edited rows,
+and `partial` those of fewer. `unpruned` reports the raw effects of all validated
+components before trimming, at doses set by the same rule, even if trimming leaves
+none.
 
 `--shared-transplant` with `--mode transplant` gives every row in
 `shared_targets` its own endpoint of one parent. The rows form the triad. An
 additional `code` row is a transfer probe that is not trimmed and does not
-affect the common energy or the decision. Targets are loaded one after another.
+affect the common energy or the decision. It is skipped in layers where the triad
+has no common energy. With one target, `--layers` adds this probe whenever math is
+in the triad. Targets are loaded one after another.
 `parent_verification` is `verified_step0` where a stage publishes its step zero
 and `documented_only` where the parent rests on the model card.
 The main triad uses math, knowledge QA and perceived risk, and the RL-Zero runs
 use instruction following in place of risk. The pilot
-uses formality, sentiment and toxicity. Fluency is a guardrail
+uses formality, sentiment and toxicity. Fluency is a further guardrail
 and code is a transfer probe. Failed gates and empty fits stay in the output.
-A control may cost a column a tenth of its baseline score or three points,
-whichever is larger.
 Each validated row reports its calibration-selected `beta` and the full
 `beta_grid` curve (default 0, 0.25, 0.5, 0.75, 1). Grid points report
 paired intervals for edited and control scores. A control that reaches
@@ -286,7 +331,8 @@ support the behavior (`unpruned_gate_delta`) is removed first and never trims
 the others. A transplant refits the null directions on the current model for
 both tests and evaluates them on the tested model.
 `parent_*` and `p` describe the fitted rank, and `trimmed` the latest trimmed
-rank. `holm_p` adjusts across the triad at this layer and counts an axis
+rank. `singular_gap` and `eigen_gap` tell whether the truncated write and the
+component are well separated from the next direction. `holm_p` adjusts across the triad at this layer and counts an axis
 without all required tests as 1. `holm_validated` is a
 record only and does not decide which edits run. `layer_gate_delta` is the
 effect of the full single-layer edit on `gate`, positive when the component

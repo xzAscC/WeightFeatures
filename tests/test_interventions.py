@@ -491,13 +491,18 @@ def test_joint_items_triad_and_fluency():
     scores = {
         a: {
             b: (base, base - 0.08 if a == b or b == "code" else base, ctrl, ctrl)
-            for b in [*rows, "fluency", "code"]
+            for b in [*rows, "fluency", "code", "lambada"]
         }
         for a in rows
     }
-    assert triad(scores, rows, draws=50)["passes"]
+    text = torch.tensor([[24.0, 8.0]], dtype=torch.double).repeat(len(base), 1)
+    for a in rows:
+        scores[a]["wikitext2"] = (text, text, text[None], text[None])
+    options = {"draws": 50, "controls_matched": True}
+    assert triad(scores, rows, **options)["passes"]
+    assert not triad(scores, rows, draws=50, controls_matched=False)["passes"]
     scores["math"]["fluency"] = scores["math"]["math"]
-    assert not triad(scores, rows, draws=50)["passes"]
+    assert not triad(scores, rows, **options)["passes"]
     ci = joint_bootstrap(base, base - 0.08, ctrl, draws=32)
     assert ci["eta_ci"] == pytest.approx([0.08, 0.08])
     varying = ctrl - torch.arange(5)[:, None] / 10

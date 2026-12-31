@@ -76,8 +76,10 @@ stages:
     target:
       repo: allenai/Olmo-3-7B-RL-Zero-Code
       revision: a961af69d75f9c52b3ae4db7b1664d890229b7ca
-# These rows form the triad of a shared transplant into the released base.
+# These rows form the triad of a shared transplant into the released base. Code
+# is a probe outside it, for the reverse transfer from code to math.
 shared_targets:
   math: rl_zero_math
   qa: rl_zero_general
   if: rl_zero_if
+  code: rl_zero_code
