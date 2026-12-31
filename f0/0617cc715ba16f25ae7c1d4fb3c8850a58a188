@@ -1,0 +1,76 @@
+src/weight_features/joint.py
+  s_ffbb27506fc40c::t_1a63a3df0b6981 721,733
+  s_ffbb27506fc40c::t_0104f40a2591b5 17,20,28-29
+  s_ffbb27506fc40c::t_29625e9c393692 381,390-392,416,446,580-582,584,753,763-764,767
+  s_ffbb27506fc40c::t_3fa43f48df62bd 797
+tests/test_protocol.py
+  s_ffbb27506fc40c::t_db4bc67e0b7e7d 596
+  s_ffbb27506fc40c::t_1a63a3df0b6981 159,165-166,175-176,179-180,187-196,198-200,207,210-214,216-217,220-234,236-313,331,335,337-338,1078-1079,1270-1271,1281,1284-1286
+  s_ffbb27506fc40c::t_4bd301b9559ab0 568-569,758,1146-1147
+  s_ffbb27506fc40c::t_d169f8839ea909 6,13,19-27,44,478-481,552-567,570-595,597-757,759-797,901-909,1022-1063,1098-1145,1148-1212,1293-1363
+  s_ffbb27506fc40c::t_bd55ee40e880c1 1064-1065,1364-1365
+src/weight_features/evaluation.py
+  s_f965da6ce8d15c::t_948a35e2ff6fbe 19-24,81-85,87-88
+configs/pythia-70m-pilot.yaml
+  s_ffbb27506fc40c::t_29625e9c393692 57
+tests/test_joint.py
+  s_ffbb27506fc40c::t_1a63a3df0b6981 798-800,803,812-813,1078,1081-1085
+src/weight_features/interventions.py
+  s_ffbb27506fc40c::t_29625e9c393692 22-23
+  s_ffbb27506fc40c::t_a703548f7dbe39 569-570,575-578,586-587,599-600
+src/weight_features/experiments.py
+  s_f965da6ce8d15c::t_279c01a38981d5 53,132-143,172,209-211,215-218,232-233,237-243,245,250-254,499,502,517-519,548-550
+src/weight_features/data.py
+  s_f965da6ce8d15c::t_20fc1b1e31f8c6 10,549-553,557-558,562-582,584,656,726,728-756
+  s_f965da6ce8d15c::t_948a35e2ff6fbe 19,342-360,366,371-372,375-378,465-467,481-482,546-548,554-556,559-561,583,585-587
+src/weight_features/pipeline.py
+  s_ffbb27506fc40c::t_29625e9c393692 6,207-211,218-220,245-270,362,399,685-689,701-706,836,843-847,1008,1013-1015,1068-1076
+tests/test_staging.py
+  s_ffbb27506fc40c::t_1a63a3df0b6981 329-331
+src/weight_features/models.py
+  s_ffbb27506fc40c::t_1a63a3df0b6981 152,156-161
+  s_ffbb27506fc40c::t_29625e9c393692 99-101,146-151,153-155,162-163,174-177
+tests/test_causal.py
+  s_ffbb27506fc40c::t_1a63a3df0b6981 799-800,803,1053,1055
+configs/olmo3-7b.yaml
+  s_ffbb27506fc40c::t_29625e9c393692 28
+README.md
+  s_ffbb27506fc40c::t_e8d095aae3d2ad 339-350
+  s_ffbb27506fc40c::t_f85f4ce73b454a 26-29,94-95,169-171,205-207,332-334
+scripts/stage_hf.py
+  s_ffbb27506fc40c::t_29625e9c393692 222-224,229-232,258
+  s_ffbb27506fc40c::t_0104f40a2591b5 34,48,50,430
+scripts/build_real_data.py
+  s_ffbb27506fc40c::t_a9d246c710ac03 96-127,163-164,168-169,261,263,460-462,592-594
+configs/olmo2-1b.yaml
+  s_ffbb27506fc40c::t_29625e9c393692 28
+src/weight_features/causal.py
+  s_ffbb27506fc40c::t_29625e9c393692 3-4
+  s_f965da6ce8d15c::t_279c01a38981d5 29,100-102,104,106,117,123-125,152-153,160-161,166-179,181,183,189-190
+  s_ffbb27506fc40c::t_a703548f7dbe39 356-358,360,363,366-369,372,374-385,387,405-406,416,418,472,476-497,671,676-677,685,698,743,834,868,904-909,920,927-929,937-940
+  s_ffbb27506fc40c::t_3fa43f48df62bd 875,921-926
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f00617cc715ba16f25ae7c1d4fb3c8850a58a188",
+  "prompts": {},
+  "sessions": {
+    "s_f965da6ce8d15c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2ca2c-e7dc-7224-a115-a4035921c7d8",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    },
+    "s_ffbb27506fc40c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2ca34-bb67-73c1-bd8c-d52c730749af",
+        "model": "opus"
+      },
+      "human_author": "xzascc <xudongzhu3944@gmail.com>"
+    }
+  }
+}
