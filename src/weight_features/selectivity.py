@@ -7,6 +7,9 @@ import torch
 from .spectral import stiefel
 
 INTERACTION_FLOOR = 1e-3
+# Rows among which the top N of a column are chosen: all of them, or only those whose
+# stratum can tell the two sides apart.
+TOP_POOLS = ("all", "eligible")
 
 
 def top_weights(scores, n):
@@ -56,6 +59,11 @@ class Axis:
     source: torch.Tensor | None = None
     minimum: int = 5
     keep: torch.Tensor | None = None
+    top_pool: str = "all"
+
+    def __post_init__(self):
+        if self.top_pool not in TOP_POOLS:
+            raise ValueError(f"unknown top pool: {self.top_pool}")
 
     @classmethod
     def paired(cls, items, device="cpu"):
@@ -86,6 +94,17 @@ class Axis:
             contrast, usable = kappa(label, pair, self.minimum)
             usable &= pair[:, 1] >= 0
             yield contrast * usable, usable
+
+    def pool(self, strata=None):
+        """Kept rows that every contrast can use, or None if all rows are ranked.
+
+        The mask depends on tokens, labels and sources only, never on a direction. All
+        strata are counted before any row is left out.
+        """
+        if self.tokens is None or self.top_pool == "all":
+            return None
+        usable = [ok for _, ok in self.content_contrasts(strata)]
+        return torch.stack(usable).all(0)
 
     def score(self, projection, n):
         if len(projection) != len(self.label):
@@ -150,6 +169,10 @@ class Axis:
         values = []
         coverage = []
         strata = self.content_strata()
+        pool = self.pool(strata)
+        if pool is not None:
+            # A score of zero is never selected, so these rows cannot fill a slot.
+            weights, enough = top_weights(signed * pool[:, None], n)
         for contrast, usable in self.content_contrasts(strata):
             coverage.append(weights.T @ usable.double() / n)
             value = weights.T @ contrast / n

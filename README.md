@@ -146,6 +146,9 @@ parent after verifying the complete step-zero state. The OLMo configurations
 compare pretraining initialization and the released base. The separate OLMo 2
 SFT parent identifies the third mid-training ingredient.
 `pythia-2.8b.yaml` uses the deduplicated initialization and final release.
+Its stages `archangel_sft` and `archangel_dpo` start from the run without
+deduplication and need their own sanity run. `trajectories.yaml` pins twelve
+pretraining checkpoints for each of the six models. No command reads it yet.
 `pythia-12b.yaml` uses the run without deduplication, with the Archangel SFT
 model and the deduplicated run as stages. The latter has its own step zero and needs
 its own `sanity --stage deduped`. `olmo2-1b.yaml`, `olmo3-7b.yaml` and `smollm3-3b.yaml`

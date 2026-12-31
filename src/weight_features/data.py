@@ -270,6 +270,8 @@ class Panel:
     wrappers: torch.Tensor | None = None
     poles: torch.Tensor | None = None
     groups: torch.Tensor | None = None
+    # Rows that may enter a top-N list. See selectivity.TOP_POOLS.
+    top_pool: str = "all"
 
     def axis(self, name, source=None):
         if self.poles is not None:
@@ -280,6 +282,7 @@ class Panel:
                 torch.tensor([x[-1] for x in self.ids]),
                 source,
                 keep=torch.ones(len(self.ids), dtype=torch.bool),
+                top_pool=self.top_pool,
             )
         if self.domains is None:
             return Axis.paired(len(self.ids) // 4)
@@ -288,6 +291,7 @@ class Panel:
             torch.tensor([x[-1] for x in self.ids]),
             source,
             keep=population(self.domains, CONTENT.index(name)),
+            top_pool=self.top_pool,
         )
 
     def batches(self, size, device):

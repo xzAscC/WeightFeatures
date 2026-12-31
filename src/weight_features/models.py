@@ -42,6 +42,34 @@ BAD_STEPS = {
 }
 LOSS_OUTLIERS = {35000, 36000, 44000, 49000, 51000, 59000}
 SHARDED = {"EleutherAI/pythia-2.8b", "EleutherAI/pythia-12b"}
+# Single files of these repositories that several steps share, so that they cannot be
+# the weights of the step that lists them. The first two are the final model.
+OVERWRITTEN = {
+    "ab496f1c3fd79e3c749a9d5414136a2c8e4224f94eecb261970315cdb0f813fe",
+    "36f0f93d1f5d44ca9c48a602c0788001a36ec10db9d1b84a40b81799d724c4f6",
+    "16c5e7ceda7b7254039d7a5894a939ddd01d2381e4552a1626b60751cc0c1abb",
+    "d2f7783726f0fdc1c0b3c6dd5b4155eb5f4df060d4aea43b29f5514d0b1a247a",
+}
+# The only single file of a SHARDED repository that is accepted: the final step of
+# Pythia-2.8B, which ships no index. Its revision, size and hash are all fixed.
+SINGLE_FILES = {
+    ("EleutherAI/pythia-2.8b", "dbe7ae300a54abcdc475a33907b3dff81d25709f"): {
+        "step": 143000,
+        "file": "model.safetensors",
+        "bytes": 5550463728,
+        "sha256": "462f2b960062159c3779eb1cfe5829783ea72da66b020bcbabf86bc6dd33063c",
+    }
+}
+# Causal masks and rotary frequencies that older GPT-NeoX files store. They follow
+# from the configuration and are never trained.
+FIXED_BUFFERS = (
+    ".attention.bias",
+    ".attention.masked_bias",
+    ".attention.rotary_emb.inv_freq",
+    ".attn.bias",
+    ".attn.masked_bias",
+    ".rotary_emb.inv_freq",
+)
 # FP32 weights above this size do not fit next to their activations on a GPU
 # with less memory than LARGE_VRAM.
 LARGE_MODEL = 8_000_000_000
@@ -59,6 +87,7 @@ TOKENIZER_FILES = [
     "vocab.txt",
     "vocab.json",
     "merges.txt",
+    "chat_template.jinja",
 ]
 VOCABULARIES = (
     {"tokenizer.json"},
@@ -112,7 +141,13 @@ def snapshot(
     )
 
 
+def single_file(repo, revision):
+    """The record of an accepted single file, or None if this revision has none."""
+    return SINGLE_FILES.get((repo, revision))
+
+
 def weight_files(root, repo):
+    """The weight files of a snapshot. An index always wins over a single file."""
     index = root / "model.safetensors.index.json"
     if index.is_file():
         files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
@@ -126,7 +161,11 @@ def weight_files(root, repo):
         check_shards({"path": repo}, files, first=1)
         return [index] + [root / f for f in files]
     if repo in SHARDED:
-        raise ValueError(f"require verified shards for {repo}")
+        # A snapshot folder is named by its revision.
+        known = single_file(repo, root.name)
+        path = root / "model.safetensors"
+        if known is None or (path.is_file() and path.stat().st_size != known["bytes"]):
+            raise ValueError(f"require verified shards for {repo}")
     return [root / "model.safetensors"]
 
 
@@ -170,6 +209,11 @@ def intact_files(root, repo):
     """
     files = weight_files(root, repo)
     path = root / "conversion.json"
+    known = single_file(repo, root.name)
+    if known is not None and len(files) == 1:
+        if path.is_file() or content_hash(files[0]) != known["sha256"]:
+            raise ValueError(f"the single file of {repo} is not the recorded one")
+        return files
     if not path.is_file():
         if any(conversion_source(p) for p in files if p.suffix == ".safetensors"):
             raise ValueError(
@@ -181,8 +225,11 @@ def intact_files(root, repo):
         recorded = {
             row["file"]: (row["file_bytes"], row["file_sha256"]) for row in rows
         }
+        sources = {row.get("sha256") for row in rows}
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid conversion record for {repo}") from exc
+    if sources & OVERWRITTEN:
+        raise ValueError(f"{repo} was converted from an overwritten file")
     shards = {p.name: p for p in files if p.suffix == ".safetensors"}
     if set(recorded) != set(shards):
         raise ValueError(f"conversion record of {repo} names other shards")
@@ -219,18 +266,25 @@ def parameter_count(root, repo):
     return total
 
 
-def stored_write(spec, index):
-    """The released MLP write of one block, in its dtype and before canonical form."""
+WRITES = {
+    "down": r"mlp\.(?:dense_4h_to_h|c_proj|down_proj)",
+    "o_proj": r"(?:attention\.dense|attn\.c_proj|self_attn\.o_proj)",
+}
+
+
+def stored_write(spec, index, pathway="down"):
+    """One released write of a block, in its dtype and before canonical form.
+
+    pathway is down for the MLP and o_proj for the output projection of attention.
+    """
     from safetensors import safe_open
 
     owners = tensors(snapshot(**spec), spec["repo"])
-    pattern = re.compile(
-        rf"(?:.*\.)?(?:layers|h)\.{index}\.mlp"
-        r"\.(dense_4h_to_h|c_proj|down_proj)\.weight"
-    )
+    pattern = re.compile(rf"(?:.*\.)?(?:layers|h)\.{index}\.{WRITES[pathway]}\.weight")
     names = [name for name in owners if pattern.fullmatch(name)]
     if len(names) != 1:
-        raise ValueError(f"no unique MLP write for layer {index} in {spec['repo']}")
+        kind = "MLP" if pathway == "down" else "attention"
+        raise ValueError(f"no unique {kind} write for layer {index} in {spec['repo']}")
     with safe_open(owners[names[0]], framework="pt") as stored:
         value = stored.get_tensor(names[0])
     if not value.is_floating_point():
@@ -435,7 +489,17 @@ def verify_parent(parent, step0, device=None):
         step0.config, "use_parallel_residual", None
     ):
         raise ValueError("stage step0 residual architecture differs from parent")
-    left, right = parent.state_dict(), step0.state_dict()
+
+    def learned(model):
+        """Every tensor of a model except fixed buffers that some files omit."""
+        parameters = {name for name, _ in model.named_parameters()}
+        return {
+            name: value
+            for name, value in model.state_dict().items()
+            if name in parameters or not name.endswith(FIXED_BUFFERS)
+        }
+
+    left, right = learned(parent), learned(step0)
     if left.keys() != right.keys():
         raise ValueError("parent parameter sets differ")
     for key, value in left.items():

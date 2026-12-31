@@ -35,7 +35,11 @@ from weight_features.pipeline import configure, main, tiny_model
 from weight_features.spectral import spacing, sqnr, stiefel, svd
 
 PILOT = Path("configs/pythia-70m-pilot.yaml")
-CONFIGS = sorted(p for p in Path("configs").glob("*.yaml") if p.stem != "datasets")
+CONFIGS = sorted(
+    p
+    for p in Path("configs").glob("*.yaml")
+    if p.stem not in ("datasets", "trajectories")
+)
 A, B = "a" * 40, "b" * 40
 
 

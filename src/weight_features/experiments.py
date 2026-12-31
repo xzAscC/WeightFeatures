@@ -291,6 +291,14 @@ def achievable_bounds(samples, actual_sources, name, n):
                 1 / INTERACTION_FLOOR + sqrt(cells / n - 1) if cells >= n else 0.0
             )
             continue
+        pool = axis.pool()
+        if pool is not None:
+            found = [c[pool] for c, _ in axis.content_contrasts()]
+            enough = int(pool.sum()) >= n
+            bounds.append(
+                min(c.topk(n).values.mean().item() for c in found) if enough else 0.0
+            )
+            continue
         contrasts = axis.content_contrasts()
         token, usable = next(contrasts)
         required = (n + 1) // 2
@@ -763,6 +771,9 @@ def calibration_support(axis, n):
     kept = len(axis.label) if axis.keep is None else int(axis.keep.sum())
     if axis.tokens is None:
         return 2 * (kept // 4) >= n
+    pool = axis.pool()
+    if pool is not None:
+        return int(pool.sum()) >= n
     return kept >= n and all(
         int(usable.sum()) >= (n + 1) // 2 for _, usable in axis.content_contrasts()
     )

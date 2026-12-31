@@ -116,6 +116,121 @@ def token_contrast(y, tokens, mask):
     return sides[0] - sides[1]
 
 
+def token_factors(y, tokens, mask):
+    """token_contrast() as p.T @ p - n.T @ n, without a square matrix.
+
+    Returns None where token_contrast() is zero. The factors have one row per prefix,
+    so they stay small for a band with thousands of directions.
+    """
+    y = y.double()
+    _, idx = torch.unique(tokens, return_inverse=True)
+    count = torch.bincount(idx)
+    a = torch.bincount(idx[mask], minlength=len(count))
+    b = count - a
+    valid = (a >= 2) & (b >= 2)
+    if not valid.any():
+        raise ValueError("no matched tokens")
+    af, bf, countf = a.to(y), b.to(y), count.to(y)
+    means = (
+        y.new_zeros(len(count), y.shape[1]).index_add_(0, idx[~mask], y[~mask])
+        / bf.clamp_min(1)[:, None]
+    )
+    weights = valid.to(y) * af * bf / countf
+    centered = y - means[idx]
+    centered[mask] *= (bf / (bf + 1)).sqrt()[idx[mask], None]
+    centered[~mask] *= (bf / (bf - 1).clamp_min(1)).sqrt()[idx[~mask], None]
+    sides = []
+    for side, n in ((mask, af), (~mask, bf)):
+        w = (weights / n.clamp_min(1))[idx[side]]
+        rows = centered[side] * w.sqrt()[:, None]
+        trace, energy = rows.square().sum(), w @ y[side].square().sum(1)
+        if trace <= max(ROUNDING * energy.item(), torch.finfo(y.dtype).tiny):
+            return None
+        sides.append(rows[w > 0] / trace.sqrt())
+    return tuple(sides)
+
+
+def paired_factors(y, templates, half):
+    """paired_contrast() as p.T @ p - n.T @ n, relative to the interaction energy.
+
+    The division makes the contrast independent of the scale of the write.
+    """
+    a, b, c, d = y.double().reshape(-1, 4, y.shape[-1]).unbind(1)
+    effects = 0.5 * ((a - b) - (c - d))
+    energy = effects.square().sum(1).mean()
+    if energy <= ROUNDING * y.double().square().sum(1).mean():
+        return None
+    _, index = torch.unique(templates, return_inverse=True)
+    count = int(index.max()) + 1
+    means = []
+    for i in (0, 1):
+        rows = index[half == i]
+        size = torch.bincount(rows, minlength=count)
+        if not size.all():
+            raise ValueError("template missing a split")
+        total = effects.new_zeros(count, effects.size(1))
+        total.index_add_(0, rows, effects[half == i])
+        means.append(total / size[:, None])
+    scale = 2 * (count * energy).sqrt()
+    return (means[0] + means[1]) / scale, (means[0] - means[1]) / scale
+
+
+def top_eigen(p, n, k, *, seed=0, tolerance=1e-6, rounds=40):
+    """Leading k eigenpairs of p.T @ p - n.T @ n, in falling algebraic order.
+
+    Small problems are solved densely. Larger ones use a block Krylov space with
+    restarts, and fall back to the dense solver if a residual stays too large.
+    """
+    size = p.size(1)
+    k = min(k, size)
+
+    def dense():
+        values, basis = torch.linalg.eigh(p.T @ p - n.T @ n)
+        return values.flip(0)[:k], basis.flip(1)[:, :k]
+
+    if size <= 512:
+        return dense()
+    if len(p) + len(n) <= size // 2 and len(p) + len(n) >= k:
+        # Every nonzero eigenvector lies in the span of the rows.
+        q, r = torch.linalg.qr(torch.cat([p, n]).T)
+        a, b = r[:, : len(p)], r[:, len(p) :]
+        values, basis = torch.linalg.eigh(a @ a.T - b @ b.T)
+        return values.flip(0)[:k], q @ basis.flip(1)[:, :k]
+
+    def apply(x):
+        return p.T @ (p @ x) - n.T @ (n @ x)
+
+    rng = torch.Generator(device=p.device).manual_seed(seed)
+    width = min(size, k + 8)
+    x = torch.randn(size, width, dtype=p.dtype, device=p.device, generator=rng)
+    x = torch.linalg.qr(x).Q
+    for _ in range(rounds):
+        blocks = [x]
+        for _ in range(5):
+            step = apply(blocks[-1])
+            for _ in range(2):
+                for old in blocks:
+                    step = step - old @ (old.T @ step)
+            blocks.append(torch.linalg.qr(step).Q)
+        space = torch.linalg.qr(torch.cat(blocks, 1)).Q
+        small = space.T @ apply(space)
+        values, basis = torch.linalg.eigh((small + small.T) / 2)
+        values = values.flip(0)[:width]
+        x = space @ basis.flip(1)[:, :width]
+        residual = (apply(x[:, :k]) - x[:, :k] * values[:k]).norm(dim=0)
+        if residual.max() <= tolerance * values.abs().max().clamp_min(1e-300):
+            return values[:k], x[:, :k]
+    return dense()
+
+
+def factor_trace(factors, basis):
+    """tr(basis.T @ (p.T @ p - n.T @ n) @ basis), zero without a contrast."""
+    if factors is None:
+        return 0.0
+    p, n = (x @ basis for x in factors)
+    return (p.square().sum() - n.square().sum()).item()
+
+
 def template_halves(templates):
     """Split the items of every template at random, but always in the same way."""
     half = torch.zeros_like(templates)

@@ -1068,7 +1068,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     from weight_features import pipeline
 
     for path in Path("configs").glob("*.yaml"):
-        if path.stem in ("tiny", "datasets"):
+        if path.stem in ("tiny", "datasets", "trajectories"):
             continue
         cfg = pipeline.configure(path)
         for name in ("parent", "initial", "target", "tokenizer"):

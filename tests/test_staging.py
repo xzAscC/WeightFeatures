@@ -469,3 +469,37 @@ def test_prose_guards_come_from_articles_and_last_words(monkeypatch, tmp_path):
     assert not corpus.accept(row, "discovery")
     with pytest.raises(ValueError, match="insufficient lambada"):
         builder.Corpus(Words(), 7).prose("lambada", [{"path": "last"}], 3)
+
+
+def test_staging_checks_single_files_before_a_download(staging):
+    from weight_features.models import OVERWRITTEN, SINGLE_FILES
+
+    (((repo, revision), known),) = SINGLE_FILES.items()
+    names = ["config.json", "model.safetensors", "pytorch_model.bin"]
+    kept = staging.published_weights(names, repo, revision)
+    assert kept == ["config.json", "model.safetensors"]
+    with pytest.raises(ValueError, match="no indexed shards"):
+        staging.published_weights(names, repo, "0" * 40)
+
+    def info(size, sha):
+        return {"model.safetensors": {"size": size, "lfs": {"sha256": sha}}}
+
+    staging.check_published(repo, revision, info(known["bytes"], known["sha256"]))
+    with pytest.raises(ValueError, match="not the recorded file"):
+        staging.check_published(repo, revision, info(1, known["sha256"]))
+    for sha in OVERWRITTEN:
+        with pytest.raises(ValueError, match="another step"):
+            staging.check_published(repo, "0" * 40, info(1, sha))
+
+
+def test_post_training_of_pythia_2_8b_starts_from_its_own_run():
+    path = Path("configs/pythia-2.8b.yaml")
+    sft, dpo = (configure(path, f"archangel_{name}") for name in ("sft", "dpo"))
+    for cfg in (sft, dpo):
+        assert cfg["initial"]["repo"] == "EleutherAI/pythia-2.8b"
+        assert cfg["stage_training_coverage"] == "unverified_external_posttraining"
+    assert (sft["parent"]["repo"], sft["parent"]["step"]) == (
+        "EleutherAI/pythia-2.8b",
+        143000,
+    )
+    assert dpo["parent"] == sft["target"]

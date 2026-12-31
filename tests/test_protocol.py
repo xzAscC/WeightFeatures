@@ -306,7 +306,7 @@ def test_step_zero_is_certified_only_where_a_step_is_stated(monkeypatch, tmp_pat
     assert unstated["step_zero_certified"] is False
     # Every shipped configuration states its first step.
     for path in Path("configs").glob("*.yaml"):
-        if path.name in ("tiny.yaml", "datasets.yaml"):
+        if path.stem in ("tiny", "datasets", "trajectories"):
             continue
         cfg = configure(path)
         assert cfg["initial"]["step"] == pipeline.initial_step(cfg)

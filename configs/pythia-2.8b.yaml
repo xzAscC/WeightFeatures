@@ -32,12 +32,30 @@ parent:
   step: 0
 # The main revision. Its weights are those of the step143000 branch, which only
 # ships them pickled. A single file is the complete upload here.
-#
-# No post-training stage is listed. The public SFT models of this size start from
-# the run without deduplication (ContextualAI/archangel_sft_pythia2-8b) or do not
-# name their parent, and the final weights of that other run have no shard index,
-# which the loader requires because its single files were overwritten elsewhere.
 target:
   repo: EleutherAI/pythia-2.8b-deduped
   revision: 7d977fed8c4ce9649816af8cd5fe36a639cbe5b2
   step: 143000
+# The public post-training runs of this size start from the run without
+# deduplication. Its final step ships one file without an index, which the loader
+# accepts at this revision only. The cards name the base model but no revision, so
+# results label the parent documented_only.
+stages:
+  archangel_sft:
+    initial: &plain_initial
+      repo: EleutherAI/pythia-2.8b
+      revision: bd55df2208f3b31d01673d546f786be9cc3c4ba5
+      step: 0
+    parent:
+      repo: EleutherAI/pythia-2.8b
+      revision: dbe7ae300a54abcdc475a33907b3dff81d25709f
+      step: 143000
+    target: &sft
+      repo: ContextualAI/archangel_sft_pythia2-8b
+      revision: b231adb8695c7844e2f48b185c0034c37aee2bfd
+  archangel_dpo:
+    initial: *plain_initial
+    parent: *sft
+    target:
+      repo: ContextualAI/archangel_sft-dpo_pythia2-8b
+      revision: 03a658c5edd09209ac6f1bfee59d7fc6f5349566

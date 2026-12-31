@@ -32,12 +32,14 @@ from weight_features.data import (
 )
 from weight_features.models import (
     CONVERTED,
+    OVERWRITTEN,
     PICKLED_FILES,
     SHARDED,
     TOKENIZER_FILES,
     VOCABULARIES,
     WEIGHT_FILES,
     check_step,
+    single_file,
 )
 from weight_features.pipeline import (
     active_classifiers,
@@ -142,11 +144,12 @@ def download(hub, url, path, info, prompt_only=False):
             tmp.unlink(missing_ok=True)
 
 
-def published_weights(names, repo):
+def published_weights(names, repo, revision=None):
     """Choose one complete weight set, preferring safetensors over pickles.
 
     Single files of the SHARDED repositories were overwritten by the final model,
-    and the loader refuses them. Only an indexed set identifies their revision.
+    and the loader refuses them. Only an indexed set identifies their revision,
+    apart from the few revisions whose single file is on record.
     """
     if "model.safetensors.index.json" in names:
         return [
@@ -154,6 +157,10 @@ def published_weights(names, repo):
             for name in names
             if name != "model.safetensors" and not name.startswith("pytorch_model")
         ]
+    if single_file(repo, revision) is not None:
+        if "model.safetensors" not in names:
+            raise ValueError(f"missing single file for {repo}")
+        return [name for name in names if not name.startswith("pytorch_model")]
     if repo in SHARDED:
         if "pytorch_model.bin.index.json" not in names:
             raise ValueError(f"no indexed shards for {repo}")
@@ -176,6 +183,21 @@ def published_weights(names, repo):
         for name in names
         if name in pickled or not name.startswith("pytorch_model")
     ]
+
+
+def check_published(repo, revision, files):
+    """Compare the listed hashes with the record before anything is downloaded."""
+    known = single_file(repo, revision)
+    for name, info in files.items():
+        listed = info.get("lfs", {}).get("sha256")
+        if listed in OVERWRITTEN:
+            raise ValueError(f"{name} of {repo} holds the weights of another step")
+        if (
+            known is not None
+            and name == known["file"]
+            and (info["size"], listed) != (known["bytes"], known["sha256"])
+        ):
+            raise ValueError(f"{name} of {repo} is not the recorded file")
 
 
 def read_pickle(path):
@@ -385,9 +407,11 @@ def stage(
         if "config.json" not in selected or (tokenizer and not vocabulary):
             raise ValueError(f"missing config or tokenizer for {repo}")
         if weights or classifier:
-            selected = published_weights(selected, repo)
+            selected = published_weights(selected, repo, rev)
             if classifier and any("index.json" in name for name in selected):
                 raise ValueError(f"sharded classifiers are not supported: {repo}")
+        if weights:
+            check_published(repo, rev, {name: files[name] for name in selected})
     if not selected:
         raise ValueError(f"no matching files for {repo}")
     for name in selected:
