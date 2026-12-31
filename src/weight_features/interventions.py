@@ -18,7 +18,7 @@ MATCH = 1e-4
 # ties with a threshold of 0.03 and must not fall on either side of it.
 EDGE = 1e-12
 # Built-in choices between two answers stand in for the benchmarks of a claim.
-TIERS = ("full_benchmark", "proxy")
+TIERS = ("full_benchmark", "likelihood_benchmark", "proxy")
 # Draws of either kind of control in the protocol.
 REQUIRED_CONTROLS = 20
 CLAIMS = {
@@ -566,23 +566,24 @@ def certify(
     evaluation_tier="proxy",
     full_layer_coverage=False,
     step_zero_certified=False,
+    haar_rotation_certified=False,
     data_verified=False,
     control_draws=0,
 ):
     """Let a statistical claim stand only if the whole protocol supports it.
 
     The matrix and its statistical claim are always kept. A formal claim needs the
-    benchmarks of the concepts, an edit of every layer, a calibration at the real
-    step zero, data whose manifest proves the exclusion of all training text, and
+    benchmarks of the concepts, an edit of every layer, a calibration at step zero or by Haar rotation, data whose manifest proves the exclusion of all training text, and
     REQUIRED_CONTROLS draws of either control. exploratory_reasons names what is
     missing.
     """
     if evaluation_tier not in TIERS:
         raise ValueError(f"unknown evaluation tier: {evaluation_tier}")
     conditions = {
-        "proxy_evaluation": evaluation_tier == "full_benchmark",
+        "proxy_evaluation": evaluation_tier
+        in ("full_benchmark", "likelihood_benchmark"),
         "partial_layer_coverage": bool(full_layer_coverage),
-        "step_zero_not_certified": bool(step_zero_certified),
+        "step_zero_not_certified": bool(step_zero_certified or haar_rotation_certified),
         "data_not_verified": bool(data_verified),
         "too_few_controls": control_draws >= REQUIRED_CONTROLS,
     }
@@ -595,6 +596,7 @@ def certify(
         "statistical_passes": found["passes"],
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": bool(full_layer_coverage),
+        "haar_rotation_certified": haar_rotation_certified,
         "step_zero_certified": bool(step_zero_certified),
         "data_verified": bool(data_verified),
         "control_draws": control_draws,

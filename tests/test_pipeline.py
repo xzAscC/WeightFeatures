@@ -403,7 +403,8 @@ def test_code_is_hashed_before_inputs_are_resolved(tmp_path, monkeypatch):
         return file_hash(path)
 
     def resolved(*args):
-        assert {"pipeline.py", "causal.py", "uv.lock"} <= set(calls)
+        assert {"pipeline.py", "data.py", "uv.lock"} <= set(calls)
+        assert "causal.py" not in calls
         calls.append("resolved")
         return resolve(*args)
 
@@ -1068,7 +1069,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     from weight_features import pipeline
 
     for path in Path("configs").glob("*.yaml"):
-        if path.stem in ("tiny", "datasets", "trajectories"):
+        if path.stem in ("tiny", "datasets", "trajectories", "sources"):
             continue
         cfg = pipeline.configure(path)
         for name in ("parent", "initial", "target", "tokenizer"):

@@ -23,3 +23,6 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+weight-features = "weight_features.pipeline:main"

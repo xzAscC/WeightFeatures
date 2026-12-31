@@ -154,3 +154,107 @@ def nested_readout(spec, weight, calibration, fit, axis, predict, draws, seed):
             "gain": raw - baseline,
         }
     return result
+
+
+RIDGES = (1e-3, 1e-2, 1e-1, 1.0)
+
+
+def ridge_weights(x, label, penalties=RIDGES):
+    """Solve all scaled ridge systems in the smaller of feature and sample space."""
+    x = x.double()
+    x = x - x.mean(0)
+    dual = x.size(1) > len(x)
+    design = x if dual else x.T
+    gram = design @ design.T / len(x)
+    tau = gram.trace() / x.size(1)
+    if not torch.isfinite(tau):
+        raise FloatingPointError("nonfinite training covariance")
+    if tau <= 0:
+        return None
+    eig, q = torch.linalg.eigh(gram)
+    right = label.to(x) if dual else x.T @ label.to(x)
+    solution = q @ (
+        (q.T @ right)[:, None]
+        / (eig.clamp_min(0)[:, None] + tau * x.new_tensor(penalties))
+    )
+    return x.T @ solution if dual else solution
+
+
+def ridge_readout(x1, x2, axis1, axis2, clusters=None, *, seed=0):
+    """Five grouped discovery folds. x1 and x2 are unscaled band coordinates."""
+    from .selectivity import kappa
+
+    if not x1.size(1):
+        return None
+    paired = axis1.tokens is None
+    keep = torch.ones(len(x1), dtype=torch.bool) if paired else axis1.keep
+    x = x1[keep].float()
+    if clusters is None:
+        clusters = torch.arange(len(x1) // (4 if paired else 1))
+    ids = clusters.repeat_interleave(4) if paired else clusters[keep]
+    groups, index = ids.unique(return_inverse=True)
+    if len(groups) < 5:
+        return None
+    folds = (
+        torch.randperm(len(groups), generator=torch.Generator().manual_seed(seed))[
+            index
+        ]
+        % 5
+    )
+    label = axis1.label[keep]
+
+    def target(rows):
+        if paired:
+            return label[rows].float() / 4
+        return kappa(label[rows], axis1.tokens[keep][rows], axis1.minimum)[0].float()
+
+    scores, traces = [], []
+    for fold in range(5):
+        train = folds != fold
+        y = target(train)
+        # Restrict the validation contrast to the fold. A token may be sparse here.
+        val = (
+            label[~train].float() / 4
+            if paired
+            else kappa(label[~train], axis1.tokens[keep][~train], 2)[0].float()
+        )
+        if not y.any() or not val.any():
+            return None
+        w = ridge_weights(x[train], y)
+        if w is None:
+            return None
+        preds = x[~train].double() @ w
+        scores.append(
+            torch.nn.functional.cosine_similarity(
+                preds - preds.mean(0), val.to(preds)[:, None], dim=0
+            )
+        )
+        # Each held-out contrast spans at most one dimension.
+        r = x[~train].double().T @ val.to(preds)
+        if not r.norm():
+            return None
+        traces.append(
+            torch.nn.functional.cosine_similarity(w, r[:, None], dim=0).square()
+        )
+    cv = torch.stack(scores)
+    best = int(cv.mean(0).argmax())
+    y = contrast(axis1)[keep]
+    w = ridge_weights(x, y, [RIDGES[best]])
+    if w is None or not y.any():
+        return None
+    raw = x.double().T @ y.to(w)
+    scores = heldout(axis2, (x2.double() @ torch.cat((raw[:, None], w), 1)).cpu())
+    if scores is None:
+        return None
+    rank = x.size(1)
+    t = torch.stack(traces)[:, best]
+    return {
+        "rank": rank,
+        "lambda": RIDGES[best],
+        "cv": cv.mean(0).tolist(),
+        "raw": scores[0].item(),
+        "ridge": scores[1].item(),
+        "T_f": t.tolist(),
+        "chance": 1 / rank,
+        "T_f_adj": ((t - 1 / rank) / (1 - 1 / rank)).tolist() if rank > 1 else None,
+    }

@@ -171,3 +171,71 @@ class ProjectionStream:
             g[0] += 1
             g[1] += row
             g[2] += row.square()
+
+
+@torch.no_grad()
+def site_inputs(model, selected, panel, batch, *, residuals=None):
+    """One backbone pass per batch. Only in-memory, last-position FP32 buffers."""
+    from .experiments import run_model
+    from .models import bias
+
+    buffers = {s.name: torch.empty(len(panel.ids), s.W_down.size(1)) for s in selected}
+    if residuals is not None:
+        for s in selected:
+            if s.kind == "down":
+                residuals[s.name] = torch.empty(len(panel.ids), len(s.W_down))
+    offset = 0
+    for ids, positions, mask in panel.batches(batch, "cpu"):
+        seen = set()
+
+        def collect(
+            site,
+            module,
+            args,
+            output,
+            ids=ids,
+            positions=positions,
+            offset=offset,
+            seen=seen,
+        ):
+            device = output.device
+            rows = torch.arange(len(ids), device=device), positions.to(device)
+            z = args[0][rows].float()
+            actual = output[rows].float()
+            if not torch.isfinite(z).all() or not torch.isfinite(actual).all():
+                raise FloatingPointError("nonfinite write")
+            if offset == 0:
+                torch.testing.assert_close(
+                    z @ site.W_down.T + bias(module), actual, atol=1e-4, rtol=1e-4
+                )
+            buffers[site.name][offset : offset + len(ids)].copy_(z)
+            seen.add(site.name)
+
+        from functools import partial
+
+        handles = []
+        try:
+
+            def remember(
+                site, module, args, ids=ids, positions=positions, offset=offset
+            ):
+                h = args[0]
+                residuals[site.name][offset : offset + len(ids)].copy_(
+                    h[torch.arange(len(ids), device=h.device), positions.to(h.device)]
+                )
+
+            for s in selected:
+                if residuals is not None and s.kind == "down":
+                    target = s.block.mlp if s.post else s.layer.read_norm
+                    handles.append(
+                        target.register_forward_pre_hook(partial(remember, s))
+                    )
+                handles.append(s.down.register_forward_hook(partial(collect, s)))
+            run_model(model, ids, mask)
+            if seen != buffers.keys():
+                raise ValueError("missing write site")
+        finally:
+            for handle in handles:
+                handle.remove()
+        offset += len(ids)
+    return buffers

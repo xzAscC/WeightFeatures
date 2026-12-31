@@ -378,6 +378,7 @@ def intervene_layers(
     device=None,
     evaluation_tier="proxy",
     step_zero_certified=False,
+    haar_rotation_certified=False,
     data_verified=False,
 ):
     """Fit, trim, dose and score every row on all layers where it survives.
@@ -412,6 +413,7 @@ def intervene_layers(
     provenance = {
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": list(indices) == list(range(len(layers(parent)))),
+        "haar_rotation_certified": haar_rotation_certified,
         "step_zero_certified": step_zero_certified,
         "data_verified": data_verified,
     }

@@ -16,11 +16,9 @@ import torch
 import yaml
 
 from . import experiments
-from .causal import evaluation_tier, fixture_score, intervene, scorer
 from .data import (
     GUARDS,
     build,
-    concept_panel,
     digest,
     fixture,
     records,
@@ -28,7 +26,6 @@ from .data import (
     validate_revision,
 )
 from .evaluation import associate
-from .joint import Endpoint, intervene_layers
 from .models import (
     balanced,
     check_layers,
@@ -44,11 +41,59 @@ from .models import (
     verify_parent,
     weight_files,
 )
+from .selectivity import TOP_POOLS
 from .spectral import sqnr, svd
 
-COMMANDS = ("sanity", "prepare-data", "track", "shift", "associate", "intervene")
+COMMON = {
+    "__init__",
+    "pipeline",
+    "models",
+    "experiments",
+    "capture",
+    "data",
+    "evaluation",
+    "readout",
+    "selectivity",
+    "shift",
+    "spectral",
+    "subspaces",
+}
+TRACE = COMMON | {"sites", "panelstats", "trace"}
+CODE_SCOPE = {
+    "sanity": TRACE,
+    "track": COMMON,
+    "shift": COMMON | {"sites", "routing"},
+    "intervene": COMMON | {"causal", "interventions", "joint", "sites"},
+    "associate": COMMON,
+    "prepare-data": COMMON,
+    "trace": TRACE,
+    "analyze-trajectories": TRACE | {"trajectories"},
+}
+COMMANDS = tuple(CODE_SCOPE)
+
+
+def code_hash(command):
+    root = Path(__file__).resolve().parent
+    return {
+        **{f"{m}.py": file_hash(root / f"{m}.py") for m in sorted(CODE_SCOPE[command])},
+        "uv.lock": file_hash(root.parents[1] / "uv.lock"),
+    }
+
+
 # Whether the exclusion corpus holds all training text between parent and target.
 COVERAGE = ("verified", "unverified_external_posttraining", "unverified_pretraining")
+
+
+def scorer(*args, **kwargs):
+    from .causal import scorer
+
+    return scorer(*args, **kwargs)
+
+
+def intervene(*args, **kwargs):
+    from .causal import intervene
+
+    return intervene(*args, **kwargs)
 
 
 def atomic(path, payload):
@@ -346,6 +391,9 @@ def configure(
     shared=False,
 ):
     cfg = yaml.safe_load(path.read_text())
+    if cfg.get("top_pool", "all") not in TOP_POOLS:
+        raise ValueError("unknown top pool")
+    cfg.pop("_verified_rotation", None)
     validate_fixture(cfg)
     overrides = {
         "parent": (parent_revision, parent_step),
@@ -440,6 +488,8 @@ def checkpoint_keys(command, cfg):
         return ()
     if command == "sanity":
         return ("initial",)
+    if command == "trace":
+        return ("target",)
     if command == "intervene" and "shared_targets" in cfg:
         return ("parent",)
     return ("parent", "step0", "target") if "step0" in cfg else ("parent", "target")
@@ -453,6 +503,8 @@ def accessed_specs(command, cfg):
     """
     if command in ("prepare-data", "associate"):
         return {}
+    if command == "trace":
+        return checkpoint_specs(command, cfg)
     return {**checkpoint_specs("sanity", cfg), **checkpoint_specs(command, cfg)}
 
 
@@ -586,6 +638,8 @@ def shared_endpoints(cfg, device, save):
             new.canonicalize(old, raw=cfg["raw"])
         return model
 
+    from .joint import Endpoint
+
     found = {}
     for row in cfg["shared_targets"].values():
         key = digest(row)[:16]
@@ -608,6 +662,8 @@ def pair_endpoints(cfg, device):
     code affects math as math affects code.
     """
     parent, current = checkpoints(cfg, device)
+    from .joint import Endpoint
+
     endpoint = Endpoint(
         cfg.get("target", "fixture"),
         lambda: current,
@@ -742,7 +798,13 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
         report.update(
             step_zero_certified=bool(start == 0 and report["passed"]),
             initial_step=start,
+            haar_rotation_certified=False,
         )
+        if panels and start and report["passed"] and args.head is None:
+            from .trace import verify_rotation
+
+            report["haar"] = verify_rotation(initial, panels, cfg)
+            report["haar_rotation_certified"] = report["haar"]["passed"]
         return report
     if cmd == "track":
         parent, current = checkpoints(cfg, device)
@@ -763,32 +825,16 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
             chosen = range(len(layers(parent)))
         check_layers(parent, chosen)
         axis = cfg.get("axis", "content")
-        panel = panels["content", "replication"]
-        if axis != "content":
-            panel = concept_panel(panels, axis, "replication")
-        rows = {
-            str(index): save(
-                f"layer-{index}",
-                partial(
-                    experiments.shift,
-                    parent,
-                    current,
-                    index,
-                    panel,
-                    cfg,
-                    args.kind,
-                    device=device,
-                    save=save,
-                ),
-            )
-            for index in chosen
-        }
-        if "layers" not in cfg:
+        from .routing import shift_layers
+
+        pathway = cfg.get("pathway", "down" if args.kind == "mlp" else "o_proj")
+        rows = shift_layers(parent, current, chosen, panels, cfg, pathway, device, save)
+        if "layers" not in cfg and len(rows) == 1:
             (result,) = rows.values()
         else:
             result = {
                 **experiments.stage_shift(list(rows.values())),
-                "complete": len(rows) == len(layers(parent)),
+                "complete": len(chosen) == len(layers(parent)),
                 "layers": rows,
             }
         return {
@@ -797,6 +843,9 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
             "parent_verification": parent_verification(cfg),
         }
     if cmd == "intervene":
+        from .causal import evaluation_tier, fixture_score
+        from .joint import intervene_layers
+
         names = [*cfg["triad"], "fluency", "code"]
         shared = "shared_targets" in cfg
         joint = shared or "layers" in cfg
@@ -843,6 +892,7 @@ def execute(args, cfg, out, key, resolved, *, certified=False, verified=False):
         provenance = {
             "evaluation_tier": tier,
             "step_zero_certified": certified,
+            "haar_rotation_certified": cfg.get("_verified_rotation", False),
             "data_verified": verified,
         }
         if joint:
@@ -901,6 +951,12 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--stage")
+    parser.add_argument("--model")
+    points = parser.add_mutually_exclusive_group()
+    points.add_argument("--step", type=int)
+    points.add_argument("--grid-n", type=int)
+    points.add_argument("--tier", choices=("A0", "A", "B", "C", "all"))
+    parser.add_argument("--pathway", choices=("down", "o_proj", "all", "down+o_proj"))
     parser.add_argument("--parent-revision")
     parser.add_argument("--target-revision")
     parser.add_argument("--parent-step", type=int, help="step of --parent-revision")
@@ -938,6 +994,7 @@ def main(argv=None):
         "--mode", choices=("ablate", "rollback", "transplant"), default="ablate"
     )
     parser.add_argument("--raw", action="store_true")
+    parser.add_argument("--top-pool", choices=TOP_POOLS)
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
@@ -948,15 +1005,19 @@ def main(argv=None):
         "transplant",
     ):
         parser.error("--shared-transplant needs intervene --mode transplant")
-    cfg = configure(
-        args.config,
-        args.stage,
-        args.parent_revision,
-        args.target_revision,
-        args.parent_step,
-        args.target_step,
-        shared=args.shared_transplant,
-    )
+    if args.command == "analyze-trajectories":
+        cfg = yaml.safe_load(args.config.read_text())
+        cfg.setdefault("seed", 7)
+    else:
+        cfg = configure(
+            args.config,
+            args.stage,
+            args.parent_revision,
+            args.target_revision,
+            args.parent_step,
+            args.target_step,
+            shared=args.shared_transplant,
+        )
     if args.axis != "content":
         if args.command != "shift":
             parser.error("--axis is only valid for shift")
@@ -965,8 +1026,10 @@ def main(argv=None):
         cfg["axis"] = args.axis
     # The plant layer override is for direct sanity calls only.
     cfg.pop("plant_layer", None)
+    if args.pathway:
+        cfg["pathway"] = args.pathway
     reject_weights_only(args.command, cfg)
-    if args.preflight:
+    if args.preflight and args.command not in ("trace", "analyze-trajectories"):
         preflight(args, cfg)
     if args.layer is not None:
         cfg["layer"] = args.layer
@@ -975,6 +1038,8 @@ def main(argv=None):
         cfg.pop("layer", None)
         cfg["layers"] = args.layers
     cfg["raw"] = args.raw
+    if args.top_pool:
+        cfg["top_pool"] = args.top_pool
     if args.command not in ("track", "sanity") and args.head is not None:
         parser.error("--head is only valid for track and sanity")
     if args.command != "shift" and args.kind != "mlp":
@@ -1001,8 +1066,22 @@ def main(argv=None):
         torch.set_float32_matmul_precision("highest")
         torch.backends.cudnn.allow_tf32 = False
         # Hash the imported code before the slow input stage, not after it.
-        code = {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")}
-        code["uv.lock"] = file_hash(Path(__file__).resolve().parents[2] / "uv.lock")
+        code = code_hash(args.command)
+        if args.command == "analyze-trajectories":
+            from .trajectories import analyze
+
+            print(
+                json.dumps(
+                    analyze(args, code, cfg.get("fixture", False)), allow_nan=False
+                )
+            )
+            return
+        if args.command == "trace":
+            from .trace import run_trace
+
+            for report in run_trace(args, cfg, code):
+                print(json.dumps(report, allow_nan=False))
+            return
         resolved = resolve_inputs(args, cfg)
         inputs = resolved[0]
         training, verified = None, False
@@ -1049,7 +1128,19 @@ def main(argv=None):
             dev = args.device
             if dev.startswith("cuda"):
                 dev = torch.device(dev).type
-            return digest([config, sources, code, args.head, kind, mode, dev])
+            if sanity:
+                config.pop("pathway", None)
+            return digest(
+                [
+                    config,
+                    sources,
+                    code_hash("sanity") if sanity else code,
+                    args.head,
+                    kind,
+                    mode,
+                    dev,
+                ]
+            )
 
         key = fingerprint(args.kind, args.mode, sanity=args.command == "sanity")
         folder = args.output / key
@@ -1065,9 +1156,12 @@ def main(argv=None):
 
         def compute():
             certified = gate is not None and gate["step_zero_certified"]
+            run_config = cfg
+            if gate and gate.get("haar_rotation_certified"):
+                run_config = {**cfg, "_verified_rotation": True}
             result = execute(
                 args,
-                cfg,
+                run_config,
                 folder,
                 key,
                 resolved,

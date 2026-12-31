@@ -800,6 +800,8 @@ def build(root, tokenizer, cfg, catalog, *, screening=None):
                 clusters=codes(clusters),
                 wrappers=None if None in wrappers else codes(wrappers),
             )
+    for panel in panels.values():
+        panel.top_pool = cfg.get("top_pool", "all")
     return panels
 
 
@@ -841,4 +843,6 @@ def fixture(cfg):
                     templates=torch.arange(48) % 16,
                     clusters=torch.arange(48),
                 )
+    for panel in panels.values():
+        panel.top_pool = cfg.get("top_pool", "all")
     return panels

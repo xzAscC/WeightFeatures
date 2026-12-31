@@ -106,6 +106,20 @@ class Axis:
         usable = [ok for _, ok in self.content_contrasts(strata)]
         return torch.stack(usable).all(0)
 
+    def counts(self, scores, n):
+        label = self.label if self.keep is None else self.label[self.keep]
+        pool = self.pool()
+        eligible = label if pool is None else label[pool]
+        return {
+            "top_pool": self.top_pool,
+            "n_total": len(label),
+            "n_eligible": len(eligible),
+            "n_selected": (scores.eligible.long() * n).tolist(),
+            "background_frequency": (eligible > 0).double().mean().item()
+            if len(eligible)
+            else None,
+        }
+
     def score(self, projection, n):
         if len(projection) != len(self.label):
             raise ValueError("panel size")

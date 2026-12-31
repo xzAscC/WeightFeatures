@@ -38,7 +38,7 @@ PILOT = Path("configs/pythia-70m-pilot.yaml")
 CONFIGS = sorted(
     p
     for p in Path("configs").glob("*.yaml")
-    if p.stem not in ("datasets", "trajectories")
+    if p.stem not in ("datasets", "trajectories", "sources")
 )
 A, B = "a" * 40, "b" * 40
 

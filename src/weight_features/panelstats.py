@@ -6,7 +6,7 @@ import torch
 from torch.nn.functional import normalize
 
 # Grid sizes that all models complete together. Fewer points support no conclusion.
-GRID_SIZES = (6, 9, 12)
+GRID_SIZES = (3, 6, 9, 12)
 CONFIRMATORY = 9
 FAMILY_LEVEL, LEAVE_OUT_LEVEL = 0.01, 0.05
 
@@ -193,6 +193,7 @@ def concept_test(dx, dy, families):
     return {
         "models": models,
         "combined": combined,
+        "intersection_union_p": max(row["p"] for row in models.values()),
         "leave_one_family_out": left,
         "holds_jointly": joint,
         "holds_in_each_model": all(row["rank"] == 1 for row in models.values()),
@@ -212,6 +213,8 @@ def grade(points, complete):
     """What a grid of this size may be used for."""
     if points not in GRID_SIZES:
         raise ValueError(f"no complete tier has {points} checkpoints")
+    if points == 3:
+        return "three-anchor provenance"
     if points < CONFIRMATORY or not complete:
         return "interim"
     return "confirmatory"
@@ -239,6 +242,8 @@ def common_grid(finished, tiers):
         if not set(tiers[name]) <= shared:
             break
         grid += tiers[name]
+    if not grid and set(tiers["A0"]) <= shared:
+        return sorted(tiers["A0"])
     return sorted(grid)
 
 
@@ -268,6 +273,8 @@ def provenance(steps, bands, *, rng=None, draws=8):
             share = (part.square().sum() / norm).item() if norm else 0.0
             rows.append(
                 {
+                    "numerator": part.square().sum().item(),
+                    "denominator": norm.item(),
                     "share": share,
                     "excess": share - rank / size,
                     "credit": ((part * whole).sum() / energy).item()

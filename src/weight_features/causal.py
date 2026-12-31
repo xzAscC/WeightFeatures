@@ -668,6 +668,7 @@ def intervene(
     save=direct,
     evaluation_tier="proxy",
     step_zero_certified=False,
+    haar_rotation_certified=False,
     data_verified=False,
 ):
     """Edit one layer. Layers edited together are handled by joint.py.
@@ -681,6 +682,7 @@ def intervene(
     provenance = {
         "evaluation_tier": evaluation_tier,
         "full_layer_coverage": len(layers(parent)) == 1,
+        "haar_rotation_certified": haar_rotation_certified,
         "step_zero_certified": step_zero_certified,
         "data_verified": data_verified,
     }

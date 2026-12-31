@@ -578,8 +578,11 @@ def measure(
             result = compare(primary)
             gates[name] = result
             row = result.summary()
-            for split, scores in zip(SPLITS[:2], primary, strict=True):
+            for split, scores, panel, source in zip(
+                SPLITS[:2], primary, samples, sources, strict=True
+            ):
                 row[split] = {
+                    **panel.axis(name, source).counts(scores, n),
                     "raw": scores.raw.tolist(),
                     "contextual": scores.value.tolist(),
                     "coverage": scores.coverage.tolist(),
@@ -1487,7 +1490,7 @@ def shift(parent, current, index, panel, cfg, kind, *, device=None, save=None):
     }
 
 
-def shift_sums(old, new, u, inputs, kind):
+def shift_sums(old, new, u, inputs, kind, *, consume=None):
     """Additive sums of one chunk. inputs yields z0, zt and both counterfactuals.
 
     counter is the input of the parent weights on the current residual stream, and
@@ -1582,6 +1585,8 @@ def shift_sums(old, new, u, inputs, kind):
                 for key, value in vars(parts).items():
                     energies[key] += energy(value)
             routed = parts.read + parts.upstream
+            if consume is not None and i == 0:
+                consume(routed, parts.write + parts.bias, extras)
             stats[i]["routed"] += (routed * delta).sum(dtype=torch.float64).item()
             stats[i]["write"] += (
                 ((parts.write + parts.bias) * delta).sum(dtype=torch.float64).item()

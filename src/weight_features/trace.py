@@ -1,0 +1,402 @@
+"""Per-checkpoint measurements. Keep contrasts and null statistics, never activations."""
+
+import math
+from functools import partial
+from pathlib import Path
+
+import torch
+import yaml
+from scipy.stats import kstest
+
+from .capture import site_inputs
+from .data import CONTENT, SPLITS, digest, pack_tensor, validate_revision
+from .evaluation import REFUSAL, behavior, text_start
+from .experiments import content_permutation_blocks, groups
+from .models import layers, load_checkpoint, weight
+from .panelstats import band_alignment, max_t, rotation_null
+from .readout import contrast, ridge_readout
+from .sites import canonical, canonical_input, site_gauge, sites
+from .spectral import band_range, fast_svd, null_basis, stiefel
+
+WRITE_BANDS = ("full", "leading", "subleading", "band10_20")
+TABLE = Path(__file__).resolve().parents[2] / "configs/trajectories.yaml"
+
+
+def schedule(path=TABLE):
+    table = yaml.safe_load(path.read_text())
+    models = table["models"]
+    if len(models) != 6 or {m["family"] for m in models.values()} != {
+        "pythia",
+        "olmo",
+        "smollm3",
+    }:
+        raise ValueError("the trajectory requires all six models")
+    for model in models.values():
+        rows = model["checkpoints"]
+        if len({r["revision"] for r in rows}) != 12:
+            raise ValueError("expected twelve distinct checkpoints")
+        for row in rows:
+            validate_revision(row)
+    return table
+
+
+def select_points(model, tiers, *, step=None, grid_n=None, tier=None):
+    points = list(model["checkpoints"])
+    if "initial" in model:
+        points.insert(0, {"n": 0, **model["initial"]})
+    if tier:
+        keep = {
+            n for name, ns in tiers.items() if tier == "all" or name == tier for n in ns
+        }
+        if tier in ("A0", "A", "all"):
+            keep.add(0)
+        rows = [p for p in points if p["n"] in keep]
+    else:
+        rows = [p for p in points if p["step"] == step or p["n"] == grid_n]
+    if not rows:
+        raise ValueError("select a published --step, --grid-n or --tier")
+    return rows
+
+
+def seed(*parts):
+    return int(digest(parts)[:15], 16)
+
+
+def model_at(cfg, point, device):
+    if cfg.get("fixture"):
+        from .pipeline import tiny_model
+
+        model = tiny_model("initial" if point["n"] == 0 else "target", device)
+        rng = torch.Generator(device=device).manual_seed(seed(point))
+        for p in model.parameters():
+            p.add_(torch.randn(p.shape, generator=rng, device=device) * 0.002)
+        return model
+    return load_checkpoint(cfg["target"], device)
+
+
+def permutations(sample, name, draws, key):
+    """Exchange equal-sized clusters inside tokens, or flip whole paired items."""
+    axis = sample.axis(name)
+    y = contrast(axis)
+    rng = torch.Generator().manual_seed(key)
+    if axis.tokens is None:
+        _, idx = sample.clusters.unique(return_inverse=True)
+        signs = 2 * torch.randint(2, (draws, int(idx.max()) + 1), generator=rng) - 1
+        return signs[:, idx].repeat_interleave(4, 1) * y
+    shuffled = y.repeat(draws, 1)
+    for block in content_permutation_blocks(axis, sample.clusters):
+        order = torch.rand(draws, len(block), generator=rng).argsort(1)
+        shuffled[:, block] = y[block[order]]
+    return shuffled
+
+
+def pvalue(x, null):
+    return (1 + (null >= x - 1e-12).sum(0)).double() / (1 + len(null))
+
+
+def haar_gate(p_values, draws):
+    """One independent, preselected full-band rank per site, against fresh draws."""
+    if not p_values or draws < 199:
+        return {"passed": False, "p": None, "sites": len(p_values)}
+    if any(not 0 < p <= 1 for p in p_values):
+        raise ValueError("invalid rotation p-value")
+    p = float(kstest(p_values, "uniform").pvalue)
+    return {"passed": p >= 0.01, "p": p, "sites": len(p_values), "draws": draws}
+
+
+def adjusted(observed, perm, rot):
+    """Model-wide step-down on each null, conservatively intersect both tests."""
+    result = []
+    for draws in (perm, rot):
+        if not torch.isfinite(draws).all() or not torch.isfinite(observed).all():
+            raise FloatingPointError("nonfinite null")
+        valid = draws.std(0) > 1e-14
+        p = torch.ones_like(observed)
+        if valid.any():
+            p[valid] = max_t(observed[valid], draws[:, valid])[1]
+        result.append(p)
+    return torch.maximum(*result)
+
+
+def measure_site(site, buffers, samples, names, labels, cfg, scale):
+    matrix = site.W_down
+    gauge = site_gauge(site)
+    m = canonical(matrix, gauge)
+    _, s, v = fast_svd(m)
+    if not len(s):
+        raise ValueError("zero write")
+    d = m.size(1)
+    ranges = {b: slice(*band_range(len(s), min(m.shape), b)) for b in WRITE_BANDS}
+    masks = s.new_zeros(len(WRITE_BANDS), len(s))
+    for mask, rows in zip(masks, ranges.values(), strict=True):
+        mask[rows] = s[rows].square()
+    x = [canonical_input(z[site.name].to(matrix).T, gauge).T.float() for z in buffers]
+    out = {}
+    for name in names:
+        key = seed(cfg["seed"], site.name, name)
+        rng = torch.Generator(device=m.device).manual_seed(key)
+        y = labels[name]
+        nu = [z.T @ l.to(z) for z, l in zip(x, y, strict=True)]
+        a, b = [torch.nn.functional.normalize(w.double(), dim=0) for w in nu]
+        coords = [s[:, None] * (v.T @ h) for h in (a, b)]
+        values = band_alignment(
+            *coords, (a * b).sum(0), {"ranges": ranges, "all": s.square()}, d
+        )
+        values = torch.stack(list(values.values()), 1)
+        draws = cfg.get("rotation_draws", 1000)
+        null = rotation_null(masks, d, a[:, :1], b[:, :1], draws + 1, rng)[:, :, 0]
+        observed, perm, rot = values[0], values[1:], null[1:]
+        pp, pr = (pvalue(observed, t) for t in (perm, rot))
+        axes = [p.axis(name) for p in samples]
+        row = {
+            "nu": pack_tensor(torch.stack([n[:, 0] for n in nu])),
+            "A": dict(zip(WRITE_BANDS, observed.tolist(), strict=True)),
+            "p_perm": pp.tolist(),
+            "p_rot": pr.tolist(),
+            "p": torch.maximum(pp, pr).tolist(),
+            "permutation": pack_tensor(perm[:, 0]),
+            "rotation": pack_tensor(rot[:, 0]),
+            "haar_rank": pvalue(null[0, 0], rot[:, 0]).item()
+            if rot[:, 0].std() > 1e-14
+            else None,
+            "readout": {},
+        }
+        if not all(n[:, 0].norm() for n in nu):
+            row["status"] = "unresolved by this panel"
+        for band, basis in [(k, v[:, sl]) for k, sl in ranges.items()] + [
+            ("read_nullspace", null_basis(v, ranges["leading"].stop, key))
+        ]:
+            rank = basis.size(1)
+            if rank == 0:
+                row["readout"][band] = None
+                continue
+
+            def fit(q, axes=axes, key=key):
+                return ridge_readout(
+                    *(z @ q.float() for z in x), *axes, samples[0].clusters, seed=key
+                )
+
+            row["readout"][band] = {
+                "observed": fit(basis),
+                "random": fit(stiefel(d, rank, rng)),
+            }
+        out[name] = row
+    # These factors reconstruct canonical weights from one offline shard at a time.
+    return {
+        "axes": out,
+        "rank": len(s),
+        "scale": pack_tensor(scale) if scale is not None else None,
+        "gauge": pack_tensor(gauge) if gauge is not None else None,
+    }
+
+
+def document_losses(model, panel, tokenizer, batch):
+    """Paired nats, tokens and bytes per calibration prefix, including the first token."""
+    device = next(model.parameters()).device
+    bos = 0 if tokenizer is None else text_start(tokenizer)[0]
+    found = []
+    for ids, _, mask in panel.batches(batch, device):
+        history = torch.cat([ids.new_full((len(ids), 1), bos), ids[:, :-1]], dim=1)
+        logits = model(history, use_cache=False).logits.float()
+        loss = torch.nn.functional.cross_entropy(
+            logits.transpose(1, 2), ids, reduction="none"
+        )
+        for nats, length, row in zip(
+            (loss * mask).sum(1).tolist(),
+            mask.sum(1).tolist(),
+            ids.tolist(),
+            strict=True,
+        ):
+            size = (
+                length
+                if tokenizer is None
+                else len(
+                    tokenizer.decode(
+                        row[:length], clean_up_tokenization_spaces=False
+                    ).encode()
+                )
+            )
+            found.append([nats, length, size])
+    result = torch.tensor(found, dtype=torch.double)
+    if not torch.isfinite(result).all() or not (result[:, 2] > 0).all():
+        raise ValueError("invalid document losses")
+    return result
+
+
+def log_bpb(loss):
+    return (loss[..., 0].sum(-1) / (math.log(2) * loss[..., 2].sum(-1))).log()
+
+
+def capability(model, panels, tokenizer, items, cfg):
+    panel = panels["content", "calibration"]
+    losses = document_losses(model, panel, tokenizer, cfg["batch"])
+    result = {
+        name: -log_bpb(losses[panel.domains == i]).item()
+        for i, name in enumerate(CONTENT)
+    }
+    for name in ("if", "faithfulness", "risk"):
+        if name not in cfg["axes"]:
+            continue
+        if items is None:
+            sample = panels[name, "calibration"]
+            scores = []
+            for ids, pos, mask in sample.batches(
+                cfg["batch"], next(model.parameters()).device
+            ):
+                logits = model(ids, attention_mask=mask, use_cache=False).logits
+                last = logits[torch.arange(len(ids)), pos]
+                scores.append((last[:, 1] - last[:, 2]).cpu())
+            effects = torch.cat(scores).view(-1, 4) @ torch.tensor(
+                [1.0, -1.0, -1.0, 1.0]
+            )
+        else:
+            rows = [
+                r for r in items["benchmarks"] if r["axis"] == name and "prompts" in r
+            ][:200]
+            if not rows:
+                result[name] = None
+                continue
+            pairs = [
+                (r["prompts"], *(REFUSAL if name == "risk" else r["answers"]))
+                for r in rows
+            ]
+            effects = torch.tensor(behavior(model, tokenizer, pairs)["items"])
+        rms = effects.square().mean().sqrt()
+        result[name] = (effects.mean() / rms).item() if rms else None
+    return result
+
+
+@torch.no_grad()
+def trace(cfg, point, resolved, device, save):
+    _, panels, tokenizer, items = resolved
+    model = model_at(cfg, point, device)
+    scales = {}
+    for i, layer in enumerate(layers(model)):
+        if layer.gate is not None and not cfg["raw"]:
+            scales[i] = weight(layer.up).float().norm(dim=1)
+        layer.canonicalize(raw=cfg["raw"])
+    chosen = [s for s in sites(model, "down+o_proj") if not s.token_only]
+    found = {}
+    for population, names, samples in groups(cfg, panels):
+        buffers = [site_inputs(model, chosen, p, cfg["batch"]) for p in samples]
+        labels = {
+            name: [
+                torch.cat(
+                    (
+                        contrast(p.axis(name))[None],
+                        permutations(
+                            p,
+                            name,
+                            cfg.get("permutation_draws", 256),
+                            seed(cfg["seed"], name, split),
+                        ),
+                    )
+                ).T
+                for p, split in zip(samples, SPLITS[:2], strict=True)
+            ]
+            for name in names
+        }
+        for site in chosen:
+            scale = scales.get(site.index) if site.kind == "down" else None
+            part = save(
+                f"{population}-{site.index}-{site.kind}",
+                partial(
+                    measure_site, site, buffers, samples, names, labels, cfg, scale
+                ),
+            )
+            found.setdefault(site.name, {**part, "axes": {}})["axes"].update(
+                part["axes"]
+            )
+        del buffers
+    ranks = [r["axes"]["math"]["haar_rank"] for r in found.values()]
+    gate = haar_gate(
+        [p for p in ranks if p is not None], cfg.get("rotation_draws", 1000)
+    )
+    return {
+        "sites": found,
+        "Y": capability(model, panels, tokenizer, items, cfg),
+        "haar": gate,
+        "step_zero": point["step"] == 0,
+        "point": point,
+    }
+
+
+def verify_rotation(model, panels, cfg):
+    chosen = [s for s in sites(model, "down+o_proj") if not s.token_only]
+    samples = [panels["content", part] for part in SPLITS[:2]]
+    nu = []
+    for sample in samples:
+        buffers = site_inputs(model, chosen, sample, cfg["batch"])
+        label = contrast(sample.axis("math"))
+        nu.append({k: z.T @ label[:, None] for k, z in buffers.items()})
+        del buffers
+    values = []
+    draws = cfg.get("rotation_draws", 1000)
+    for site in chosen:
+        gauge = site_gauge(site)
+        m = canonical(site.W_down, gauge)
+        a, b = [canonical_input(row[site.name].to(m), gauge) for row in nu]
+        rng = torch.Generator(device=m.device).manual_seed(
+            seed(cfg["seed"], site.name, "verify")
+        )
+        squares = fast_svd(m)[1].square()[None]
+        null = rotation_null(squares, len(a), a, b, draws + 1, rng).flatten()
+        if null.std() > 1e-14:
+            values.append(pvalue(null[0], null[1:]).item())
+    return haar_gate(values, draws)
+
+
+def run_trace(args, cfg, code):
+    from .pipeline import preflight, resolve_inputs, shard
+
+    table = schedule()
+    fixture = cfg.get("fixture", False)
+    model = args.model or (
+        "pythia-70m" if fixture else args.config.stem.removesuffix("-pilot")
+    )
+    spec = table["models"][model]
+    if not fixture and cfg["initial"]["repo"] != spec["repo"]:
+        raise ValueError("configuration and trajectory refer to different models")
+    points = select_points(
+        spec, table["tiers"], step=args.step, grid_n=args.grid_n, tier=args.tier
+    )
+    for point in points:
+        run = cfg.copy()
+        if not fixture:
+            run["target"] = {
+                "repo": spec["repo"],
+                "revision": point["revision"],
+                "step": point["step"],
+            }
+            if args.preflight:
+                preflight(args, run)
+        resolved = resolve_inputs(args, run)
+        inputs = {k: v for k, v in resolved[0].items() if k != "weights"}
+        protocol = digest([cfg, inputs, code, args.device])
+        key = digest([protocol, model, point, resolved[0].get("weights")])
+
+        def save(label, fn, key=key):
+            return shard(args.output / key / "parts" / f"{label}.json", label, key, fn)
+
+        def compute(
+            run=run, point=point, resolved=resolved, protocol=protocol, save=save
+        ):
+            settings = {
+                k: run[k] for k in ("rotation_draws", "seed", "raw") if k in run
+            }
+            return {
+                **trace(run, point, resolved, args.device, save),
+                "model": model,
+                "fixture": fixture,
+                "settings": settings,
+                "protocol": protocol,
+                "code": digest(code),
+                "repo": spec["repo"],
+            }
+
+        path = args.output / "trace" / model / f"{point['n']}.json"
+        result = shard(path, "trace", key, compute)
+        yield {
+            "path": str(path),
+            "result": {k: v for k, v in result.items() if k != "sites"},
+        }

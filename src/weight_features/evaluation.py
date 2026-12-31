@@ -26,6 +26,11 @@ BPB_WINDOW = 2048
 
 @torch.no_grad()
 def logprob(model, prefix, continuation):
+    limit = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    window = min(limit or BPB_WINDOW, BPB_WINDOW)
+    if len(continuation) > window:
+        raise ValueError("continuation exceeds evaluation window")
+    prefix = prefix[-(window + 1 - len(continuation)) :]
     if not prefix or not continuation:
         raise ValueError("empty prefix or continuation")
     device = next(model.parameters()).device
@@ -118,6 +123,12 @@ def completes(model, tokenizer, prompt, answer):
     prefix, full = encode(tokenizer, prompt), encode(tokenizer, prompt + answer)
     if not prefix or full[: len(prefix)] != prefix or len(full) == len(prefix):
         raise ValueError("tokenization crosses continuation boundary")
+    limit = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    window = min(limit or BPB_WINDOW, BPB_WINDOW)
+    cut = max(0, len(full) - window - 1)
+    prefix, full = prefix[cut:], full[cut:]
+    if not prefix:
+        raise ValueError("continuation exceeds evaluation window")
     x = torch.tensor([full], device=next(model.parameters()).device)
     logits = model(x[:, :-1], use_cache=False).logits[0, len(prefix) - 1 :].float()
     if not torch.isfinite(logits).all():
