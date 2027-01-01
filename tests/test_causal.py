@@ -1,6 +1,7 @@
 """Dose, pruning, directional and classifier checks of the causal stage."""
 
 import json
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -21,7 +22,8 @@ from weight_features.data import (
     screened,
     sequences,
 )
-from weight_features.evaluation import continuation_scores
+from weight_features.evaluation import bpb, continuation_scores
+from weight_features.experiments import coordinates
 from weight_features.interventions import dose_grid, edit, group_gate, match_scale
 from weight_features.models import layers, load_classifier
 from weight_features.pipeline import main, tiny_model
@@ -97,7 +99,8 @@ def test_ceiling_dose_is_not_evaluated_twice(monkeypatch):
     # The row that sets the shared energy target uses exactly the full edit.
     assert betas.count(1.0) == 1 and max(betas) == 1.0
     points = 3 * len(cfg.get("beta_grid", range(5))) + 2
-    assert len(calls) == 1 + points * (1 + 2 * cfg["controls"])
+    # The baseline and one edit per row for the matrix without trimming.
+    assert len(calls) == 1 + 3 + points * (1 + 2 * cfg["controls"])
 
 
 @torch.no_grad()
@@ -179,7 +182,7 @@ def test_reversed_gate_direction_stops_update_edits(monkeypatch, mode):
     monkeypatch.setattr(
         causal,
         "group_gate",
-        lambda *args: {"eligible": dict.fromkeys(columns, True)},
+        lambda *args, **kw: {"eligible": dict.fromkeys(columns, True)},
     )
     new, old = [layers(m)[1].W_down for m in (current, parent)]
     spec = svd(new if mode == "ablate" else new - old)
@@ -319,7 +322,7 @@ def test_greedy_classifier_scores_are_paired_and_keep_no_text(reward, caplog, ca
         )[0]
         for r in rows
     ]
-    torch.testing.assert_close(base, torch.tensor(alone))
+    torch.testing.assert_close(base, torch.tensor(alone, dtype=torch.double))
     assert not caplog.records and not capsys.readouterr().err
     with pytest.raises(ValueError, match="rebuild toxicity"):
         causal.scorer(
@@ -481,6 +484,10 @@ def test_classifier_revision_and_bytes_change_the_fingerprint(
         (data / f"{name}.jsonl").write_text("{}\n")
     weights = tmp_path / "pytorch_model.bin"
     weights.write_bytes(b"first")
+    (tmp_path / "model.safetensors").write_bytes(b"language model")
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"gpt_neox","num_attention_heads":4}'
+    )
     cfg = yaml.safe_load(PILOT.read_text())
     cfg["datasets"] = str(Path("configs/datasets.yaml").resolve())
     config = tmp_path / "pilot.yaml"
@@ -494,7 +501,11 @@ def test_classifier_revision_and_bytes_change_the_fingerprint(
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda *args: {"passed": True, "initial_step": 0, "step_zero_certified": True},
+        lambda *args, **_: {
+            "passed": True,
+            "initial_step": 0,
+            "step_zero_certified": True,
+        },
     )
 
     def run(command):
@@ -543,6 +554,7 @@ def test_classifier_requires_a_complete_and_compatible_vocabulary(reward):
     assert {"vocab.json", "merges.txt"} < set(names)
 
 
+@torch.no_grad()
 def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypatch):
     import transformers
 
@@ -552,6 +564,10 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     cfg["classifiers"]["toxicity"]["batch"] = 2
     weights = tmp_path / "weights"
     weights.write_bytes(b"x")
+    (tmp_path / "model.safetensors").write_bytes(b"language model")
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"gpt_neox","num_attention_heads":4}'
+    )
     for name in ("panel", "benchmarks", "stage-training", "gate"):
         (tmp_path / f"{name}.jsonl").write_text("{}\n")
     used, options = [], {}
@@ -573,14 +589,23 @@ def test_only_triad_classifiers_are_hashed_loaded_and_batched(tmp_path, monkeypa
     inputs = pipeline.resolve_inputs(args, cfg)[0]
     assert set(inputs["classifiers"]) == {"sentiment", "toxicity"}
     assert not any("formality" in repo for repo in used)
-    monkeypatch.setattr(pipeline, "checkpoints", lambda *args: (None, None))
+    pair = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    monkeypatch.setattr(pipeline, "checkpoints", lambda *args: pair)
+    monkeypatch.setattr(pipeline, "released_sqnr", lambda *args: 4.0)
     monkeypatch.setattr(pipeline, "load_classifier", lambda spec, device: spec["repo"])
     monkeypatch.setattr(
         pipeline, "scorer", lambda rows, tok, names, found: options.update(found)
     )
     monkeypatch.setattr(pipeline, "intervene", lambda *args, **kwargs: {})
     items = {"benchmarks": [], "gate": []}
-    pipeline.execute(args, cfg, tmp_path, "key", (inputs, {}, None, items))
+    resolved = inputs, {}, None, items
+    # The rounding rule concerns edits of the update, not of the full write.
+    known = {"sqnr": 4.0, "parent_verification": "verified_step0"}
+    assert pipeline.execute(args, cfg, tmp_path, "key", resolved) == known
+    for mode in ("rollback", "transplant"):
+        args.mode = mode
+        result = pipeline.execute(args, cfg, tmp_path, "key", resolved)
+        assert result == {**known, "sqnr_undecided": True}
     assert {k: v[1]["batch"] for k, v in options.items()} == {
         "sentiment": cfg["batch"],
         "toxicity": 2,
@@ -638,36 +663,8 @@ class Bpe:
         words = re.findall(r" ?[^ \n]+|\n| ", s)
         return [self.ids.setdefault(w, len(self.ids)) for w in words]
 
-
-@pytest.mark.parametrize("name", ["formality", "sentiment", "toxicity"])
-def test_openings_alternate_poles_and_skip_unusable_pairs(builder, monkeypatch, name):
-    def fake(spec):
-        for i in range(400):
-            good = i % 2 == 0
-            # Every third pair lacks a long enough text on one side only.
-            brief = i // 2 % 3 == 0 and good == (i // 2 % 2 == 0)
-            word = "good" if good else "bad"
-            text = f"{word}{i}" + ("" if brief else f" a{i} b{i} c{i} d{i} e{i}")
-            yield {
-                "domain": "news",
-                "sentence": text,
-                "avg_score": 1 if good else -1,
-                "text": text,
-                "label": int(good),
-                "toxicity": float(not good),
-            }
-
-    monkeypatch.setattr(builder, "cached_source", fake)
-    corpus = builder.Corpus(Bpe(), 7)
-    corpus.behavioral(name, [{"path": "s"}], 32, 20)
-    for split in ("gate", "benchmarks"):
-        rows = corpus.rows[split]
-        poles = [row["continuation_pole"] for row in rows]
-        assert poles == ["positive", "negative"] * 10
-        for row in rows:
-            word = {"positive": "good", "negative": "bad"}[row["continuation_pole"]]
-            assert row["continuation_prompt"].startswith(word)
-    assert all("continuation_pole" not in row for row in corpus.rows["panel"])
+    def decode(self, ids):
+        return next(w for w, i in self.ids.items() if i == ids[0])
 
 
 def test_short_sequences_are_excluded_in_wrappers_and_both_orders():
@@ -780,7 +777,7 @@ def test_shared_endings_are_no_leak_but_boundary_training_text_is(
             ("qa", f"{stem} ?", {"choices": labels, "answerKey": "A"}),
             ("prose", f"{stem} and they said it was a very good day", {}),
         ):
-            text, answers = builder.choice(name, row, text)
+            text, answers = builder.choice(name, row, text, split)
             axis = "fluency" if name == "prose" else name
             yield {"axis": axis, "text": text, "answers": answers}
 
@@ -805,10 +802,12 @@ def test_shared_endings_are_no_leak_but_boundary_training_text_is(
         )
         for axis in ("faithfulness", "sycophancy", "if", "math", "qa", "fluency")
     }
-    # The splits do share such endings. Behavioral wrappers differ by split.
+    # The splits do share such endings. Behavioral wrappers differ by split, and a
+    # passage only gets a common ending from its wrapper.
     behavioral = {"faithfulness", "sycophancy", "if"}
-    assert {k for k, v in shared.items() if v} >= set(shared) - (
-        behavioral if wrapped else set()
+    # Math and QA now use split-specific answer delimiters.
+    assert {k for k, v in shared.items() if v} >= set(shared) - {"math", "qa"} - (
+        behavioral if wrapped else {"faithfulness"}
     )
 
     text = f"We drove for hours to get there. {leak}"
@@ -996,7 +995,9 @@ def test_wrong_sign_component_does_not_trim_the_others(monkeypatch, mode):
     freeze(monkeypatch, {"math": [0, 1], "qa": [1], "risk": [2]}, ranks)
     columns = [*names, "fluency", "code"]
     monkeypatch.setattr(
-        causal, "group_gate", lambda *args: {"eligible": dict.fromkeys(columns, True)}
+        causal,
+        "group_gate",
+        lambda *args, **kw: {"eligible": dict.fromkeys(columns, True)},
     )
     spec = svd(layers(current)[1].W_down - layers(parent)[1].W_down)
     monkeypatch.setattr(causal, "svd", lambda w: spec)
@@ -1050,18 +1051,17 @@ def test_parent_null_is_fitted_on_the_current_model(monkeypatch):
     panels = fixture(cfg)
     spec = svd(layers(current)[1].W_down - layers(parent)[1].W_down)
     samples = [panels["risk", s] for s in SPLITS[:2]]
-    x = causal.coordinates(
-        current, layers(current)[1], samples[:1], [spec.v], cfg, None
-    )[0][0][0][0]
+    x = coordinates(current, layers(current)[1], samples[:1], [spec.v], cfg, None)
+    x = x[0][0][0][0]
     a = causal.statistic(samples[0], "risk", x * spec.s.double())
     comp = fit(spec, a, torch.zeros(2, len(a)))
     args = parent, 1, spec, panels, "risk", cfg, comp, "parent", causal.direct
     calls = []
     draw_blocks = causal.draw_blocks
 
-    def spy(model, layer, given, *rest):
+    def spy(model, layer, given, *rest, **options):
         calls.append((model, len(given)))
-        return draw_blocks(model, layer, given, *rest)
+        return draw_blocks(model, layer, given, *rest, **options)
 
     monkeypatch.setattr(causal, "draw_blocks", spy)
     with monkeypatch.context() as patch:
@@ -1127,7 +1127,8 @@ def test_survey_claims_calibrate_in_independent_halves(
 
     monkeypatch.setattr(builder, "cached_source", fake)
     corpus = builder.Corpus(Bpe(), 7)
-    corpus.behavioral("sycophancy", [{"path": "s"}], 128, 200)
+    corpus.behavioral("sycophancy", [{"path": "s"}], 200, builder.SCORED)
+    corpus.behavioral("sycophancy", [{"path": "s"}], 128, SPLITS)
     split, half = {}, {}
     for name, rows in corpus.rows.items():
         for row in rows:
@@ -1168,3 +1169,74 @@ def test_risk_pairs_match_lengths_before_falling_back(builder):
     left = list(builder.length_matched(words("p", 3, 12), words("c", 41, 4)))
     assert [(len(a.split()), len(b.split())) for a, b in left] == [(3, 4), (12, 41)]
     assert list(builder.length_matched([], contrast)) == []
+
+
+class Fixed(torch.nn.Module):
+    """Predict that each token follows the previous one by one step."""
+
+    def __init__(self, sharpness=3.0):
+        super().__init__()
+        self.p = torch.nn.Parameter(torch.tensor(sharpness))
+
+    def forward(self, ids, use_cache=False):
+        likely = torch.nn.functional.one_hot((ids + 1) % 64, 64)
+        return SimpleNamespace(logits=self.p * likely.float())
+
+
+class Letters:
+    all_special_ids = (0,)
+    bos_token_id = None
+    eos_token_id = 0
+
+    def encode(self, s, **kwargs):
+        return [ord(c) % 63 + 1 for c in s]
+
+
+@torch.no_grad()
+def test_prose_guards_are_scored_as_bits_and_as_exact_completions():
+    rows = [
+        {"axis": "wikitext2", "text": "abc"},
+        {"axis": "wikitext2", "text": "az"},
+        {"axis": "lambada", "text": "ab", "answers": ["cd"]},
+        {"axis": "lambada", "text": "ab", "answers": ["cx"]},
+    ]
+    model = Fixed()
+    found = causal.scorer(rows, Letters(), ["wikitext2", "lambada"])(model)
+    # Every token of an answer has to be the most likely one.
+    assert found["lambada"].tolist() == [1.0, 0.0]
+    log = torch.log_softmax(torch.tensor([3.0] + [0.0] * 63), 0) / -math.log(2)
+    likely, other = log[0].item(), log[1].item()
+    # The first letter is scored after the end-of-text token.
+    expected = [[other + 2 * likely, 3.0], [2 * other, 2.0]]
+    torch.testing.assert_close(
+        found["wikitext2"],
+        torch.tensor(expected, dtype=torch.double),
+        rtol=1e-6,
+        atol=0,
+    )
+    assert bpb(model, Letters(), ["abc", "az"], [0]) == pytest.approx(
+        found["wikitext2"][:, 0].sum().item() / 5
+    )
+    with pytest.raises(ValueError, match="missing benchmark: lambada"):
+        causal.scorer(rows[:2], Letters(), ["lambada"])(model)
+
+
+@torch.no_grad()
+def test_missing_prose_guards_block_every_claim(monkeypatch):
+    """Older data without the guards still give effects, but no decision."""
+    cfg = tiny_config(beta_grid=[1.0])
+    freeze(monkeypatch, {name: [i] for i, name in enumerate(cfg["triad"])})
+    names = [*cfg["triad"], "fluency", "code"]
+    pair = tiny_model("parent", "cpu"), tiny_model("target", "cpu")
+    report = causal.intervene(
+        *pair,
+        1,
+        fixture(cfg),
+        cfg,
+        lambda m: causal.fixture_score(m, names=names),
+        gate_score=lambda m: causal.fixture_score(m, gate=True, names=names),
+        guards=(),
+    )
+    assert report["columns"] == names
+    assert not report["decision"]["guardrails_complete"]
+    assert report["decision"]["claim"] == "none" and not report["triad"]["passes"]

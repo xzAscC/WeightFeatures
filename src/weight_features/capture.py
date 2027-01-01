@@ -8,6 +8,8 @@ import torch
 
 def read_position(ids, tokenizer, *, decision=None, seed=0):
     if decision is not None:
+        if type(decision) is not int:
+            raise TypeError("a read position must be an integer")
         if not 0 <= decision < len(ids):
             raise IndexError(decision)
         return decision
@@ -57,6 +59,13 @@ def head_inputs(h, alpha, ids, positions, bos=None, mask=None):
     return z, source.masked_fill(~valid.any(-1), -1)
 
 
+def verify_write(expected, actual):
+    if not torch.isfinite(actual).all():
+        raise FloatingPointError("nonfinite native output")
+    scale = max(1.0, actual.detach().abs().amax().item())
+    torch.testing.assert_close(expected, actual, atol=1e-4 * scale, rtol=1e-4)
+
+
 @contextmanager
 def capture(
     layer,
@@ -70,29 +79,30 @@ def capture(
     mlp=True,
     verify=False,
 ):
-    """consume(kind, head, z, source) is called with batch-major vectors."""
+    """consume(kind, head, z, source) is called with batch-major vectors.
+
+    A model split over several GPUs runs each block on its own device, so the
+    index tensors follow the hooked activations and not the input batch.
+    """
     handles = []
     rows = torch.arange(len(ids), device=ids.device)
 
     native = {}
 
-    def remember(module, args, output):
-        native[module] = output[rows, positions].float()
+    def read(x):
+        return x[rows.to(x.device), positions.to(x.device)].float()
 
-    def verify_write(expected, actual):
-        if not torch.isfinite(actual).all():
-            raise FloatingPointError("nonfinite native output")
-        scale = max(1.0, actual.detach().abs().amax().item())
-        torch.testing.assert_close(expected, actual, atol=1e-4 * scale, rtol=1e-4)
+    def remember(module, args, output):
+        native[module] = read(output)
 
     def check_mlp(module, args, output):
         from .models import bias
 
-        expected = args[0][rows, positions].float() @ layer.W_down.T + bias(module)
-        verify_write(expected, output[rows, positions].float())
+        expected = read(args[0]) @ layer.W_down.T + bias(module)
+        verify_write(expected, read(output))
 
     def on_mlp(module, args):
-        consume("mlp", None, args[0][rows, positions].float(), None)
+        consume("mlp", None, read(args[0]), None)
 
     def on_attn(module, args, kwargs, out):
         h = args[0] if args else kwargs["hidden_states"]
@@ -100,7 +110,10 @@ def capture(
             raise ValueError(
                 "use eager attention with output_attentions=True and use_cache=False"
             )
-        z, src = head_inputs(h, out[-1], ids, positions, bos, mask)
+        local = [
+            None if x is None else x.to(out[-1].device) for x in (ids, positions, mask)
+        ]
+        z, src = head_inputs(h, out[-1], *local[:2], bos, local[2])
         if verify:
             expected = layer.attention_bias().expand(len(ids), -1).clone()
             for p in range(layer.heads):
@@ -159,3 +172,163 @@ class ProjectionStream:
             g[0] += 1
             g[1] += row
             g[2] += row.square()
+
+
+@torch.no_grad()
+def site_inputs(model, selected, panel, batch, *, residuals=None):
+    """One backbone pass per batch. Only in-memory, last-position FP32 buffers."""
+    from .experiments import run_model
+    from .models import bias
+
+    buffers = {s.name: torch.empty(len(panel.ids), s.W_down.size(1)) for s in selected}
+    if residuals is not None:
+        for s in selected:
+            if s.kind == "down":
+                residuals[s.name] = torch.empty(len(panel.ids), len(s.W_down))
+    offset = 0
+    for ids, positions, mask in panel.batches(batch, "cpu"):
+        seen = set()
+
+        def collect(
+            site,
+            module,
+            args,
+            output,
+            ids=ids,
+            positions=positions,
+            offset=offset,
+            seen=seen,
+        ):
+            device = output.device
+            rows = torch.arange(len(ids), device=device), positions.to(device)
+            z = args[0][rows].float()
+            actual = output[rows].float()
+            if not torch.isfinite(z).all() or not torch.isfinite(actual).all():
+                raise FloatingPointError("nonfinite write")
+            if offset == 0:
+                verify_write(z @ site.W_down.T + bias(module), actual)
+            buffers[site.name][offset : offset + len(ids)].copy_(z)
+            seen.add(site.name)
+
+        from functools import partial
+
+        handles = []
+        try:
+
+            def remember(
+                site, module, args, ids=ids, positions=positions, offset=offset
+            ):
+                h = args[0]
+                residuals[site.name][offset : offset + len(ids)].copy_(
+                    h[torch.arange(len(ids), device=h.device), positions.to(h.device)]
+                )
+
+            for s in selected:
+                if residuals is not None and s.kind == "down":
+                    target = s.block.mlp if s.post else s.layer.read_norm
+                    handles.append(
+                        target.register_forward_pre_hook(partial(remember, s))
+                    )
+                handles.append(s.down.register_forward_hook(partial(collect, s)))
+            last = max(selected, key=lambda s: s.index)
+            stop = (
+                last.block if last.index + 1 < model.config.num_hidden_layers else None
+            )
+            run_model(model, ids, mask, stop_after=stop)
+            if seen != buffers.keys():
+                raise ValueError("missing write site")
+        finally:
+            for handle in handles:
+                handle.remove()
+        offset += len(ids)
+    return buffers
+
+
+def windows(selected, cfg):
+    size = cfg.get("site_window", 16)
+    for i in range(0, len(selected), size):
+        yield selected[i : i + size]
+
+
+def ranges(panel, cfg):
+    from .data import Panel
+
+    size = cfg.get("capture_rows", 1024)
+    for start in range(0, len(panel.ids), size):
+        yield start, Panel(panel.ids[start : start + size])
+
+
+def projection_digest(plan):
+    """Bind projections to the actual spectrum, basis signs, gauge and random frames."""
+    import hashlib
+
+    from .data import digest
+    from .spectral import Spectrum
+
+    def identity(value):
+        if isinstance(value, torch.Tensor):
+            data = value.detach().cpu().contiguous().numpy()
+            return [str(data.dtype), data.shape, hashlib.sha256(data).hexdigest()]
+        if isinstance(value, Spectrum):
+            return identity(vars(value))
+        if isinstance(value, dict):
+            return {k: identity(v) for k, v in value.items()}
+        if isinstance(value, tuple):
+            return [identity(v) for v in value]
+        return value
+
+    # The first element is the live site. Its checkpoint is already in the run key.
+    return digest(identity(plan[1:] if plan is not None else None))
+
+
+def projected_sites(
+    model, selected, samples, cfg, save, label, prepare, project, finish
+):
+    """Resume bounded site windows, retaining only projections and sufficient statistics.
+
+    Each range has its own immutable key. A complete site needs neither a forward
+    nor a spectrum, even if another site of the same window still needs work.
+    """
+    from functools import partial
+
+    exists = getattr(save, "exists", lambda name: False)
+    for window in windows(selected, cfg):
+        pending = [s for s in window if not exists(label(s))]
+        plans = {s.name: prepare(s) for s in pending}
+        tags = {name: projection_digest(plan) for name, plan in plans.items()}
+        parts = {s.name: [[] for _ in samples] for s in pending}
+        for i, sample in enumerate(samples):
+            for start, batch in ranges(sample, cfg):
+                keys = {
+                    s.name: f"projection-{label(s)}-{tags[s.name]}-{i}-{start}-{len(batch.ids)}"
+                    for s in pending
+                }
+                missing = [s for s in pending if not exists(keys[s.name])]
+                raw = (
+                    site_inputs(model, missing, batch, cfg["batch"]) if missing else {}
+                )
+                for s in pending:
+                    key = keys[s.name]
+                    fn = partial(
+                        project, plans[s.name], raw.pop(s.name, None), i, start
+                    )
+                    # Reopen disk-backed projections one site at a time.
+                    if hasattr(save, "exists"):
+                        if s in missing:
+                            save(key, fn)
+                        parts[s.name][i].append(key)
+                    else:
+                        parts[s.name][i].append(save(key, fn))
+                del raw
+        for s in window:
+
+            def compute(s=s, parts=parts, plans=plans):
+                chunks = parts.pop(s.name)
+                if hasattr(save, "exists"):
+                    chunks = [[save(k, None) for k in split] for split in chunks]
+                return finish(plans.pop(s.name), chunks)
+
+            result = save(label(s), compute)
+            if hasattr(save, "discard"):
+                save.discard(f"projection-{label(s)}-")
+            yield s, result

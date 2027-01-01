@@ -11,6 +11,7 @@ dependencies = [
     "scipy>=1.13",
     "numpy>=2",
     "pyyaml>=6",
+    "accelerate>=1",
 ]
 
 [dependency-groups]
@@ -22,3 +23,6 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+weight-features = "weight_features.pipeline:main"

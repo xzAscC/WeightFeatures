@@ -1,15 +1,26 @@
 """Native forward experiments. Only projected coordinates survive a batch."""
 
+import hashlib
 from collections import defaultdict
 from contextlib import nullcontext
-from functools import partial
+from copy import deepcopy
+from functools import cache, partial
+from itertools import islice
 from math import sqrt
 
 import torch
 
 from .capture import capture
-from .data import CONTENT, SPLITS, Panel, digest
-from .models import bias, layers
+from .data import (
+    CONTENT,
+    SPLITS,
+    Panel,
+    digest,
+    pack_tensor,
+    token_stratified,
+    unpack_tensor,
+)
+from .models import Layer, Slot, bias, layers
 from .readout import Discovery, contrast, nested_readout
 from .selectivity import (
     INTERACTION_FLOOR,
@@ -26,10 +37,31 @@ from .selectivity import (
 )
 from .shift import norm_split, residual_input
 from .shift import split as split_write
-from .spectral import neuron_basis, overlap, stiefel, svd
-from .subspaces import content_contrast, ledger, rotation
+from .spectral import (
+    neuron_basis,
+    noise_floor,
+    ov_rounding_energy,
+    overlap,
+    stiefel,
+    svd,
+)
+from .subspaces import (
+    ledger,
+    paired_contrast,
+    rotation,
+    template_halves,
+    token_contrast,
+)
 
 STRENGTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
+# FP32 entries of the projections, and of the bases, that are alive at once.
+PROJECTION_ENTRIES = 176 << 20
+BASIS_ENTRIES = 256 << 20
+# Rows of a forward pass that are stored as one unit. A whole pass over a deep
+# layer of a 12B model can take longer than the process limit.
+OBSERVED_ROWS = 2048
+# Host memory for the hidden states that shift() carries from one model to another.
+SHIFT_BYTES = 8 << 30
 
 
 class _StopForward(Exception):
@@ -40,6 +72,9 @@ def run_model(model, ids, mask, attention=False, *, stop_after=None):
     def stop(*_):
         raise _StopForward
 
+    # A split model embeds on its first device, whichever block is measured.
+    device = next(model.parameters()).device
+    ids, mask = ids.to(device), mask.to(device)
     hook = (
         stop_after.register_forward_hook(stop)
         if stop_after is not None
@@ -65,9 +100,10 @@ def project(model, layer, panel, basis, cfg, head=None, *, moments=None):
             nonlocal offset
             if source is not None:
                 sources.append(source.cpu())
+            z = z.float().to(basis.device)
             if moments is not None:
-                moments(offset, z.float())
-            x = z.float() @ basis
+                moments(offset, z)
+            x = z @ basis
             if not torch.isfinite(x).all():
                 raise FloatingPointError("nonfinite projection")
             projected[offset : offset + len(ids)].copy_(x)
@@ -100,15 +136,127 @@ def coordinates(model, layer, panels, matrices, cfg, head, *, moments=None):
     ], moments
 
 
-def draw_blocks(model, layer, samples, matrices, cfg, head):
-    """Keep at most 704 MiB per half or one indivisible rotation at a time."""
+def range_rows(cfg):
+    """Rows per stored range, which always ends between two batches."""
+    return max(1, OBSERVED_ROWS // cfg["batch"]) * cfg["batch"]
+
+
+def discard(save, prefix):
+    """Delete stored units that a finished one replaces, if save() keeps any."""
+    remove = getattr(save, "discard", None)
+    if remove is not None:
+        remove(prefix)
+
+
+def basis_tag(basis):
+    """Name a basis by its values. A repeated SVD may return other signs."""
+    data = basis.detach().cpu().contiguous().numpy().tobytes()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def observe(
+    model,
+    layer,
+    samples,
+    matrices,
+    cfg,
+    head,
+    save,
+    label,
+    *,
+    moments=None,
+    splits=SPLITS,
+):
+    """coordinates() in ranges of rows that save() stores one by one.
+
+    An interrupted pass resumes at its first missing range. Ranges end between
+    batches, so every row keeps the batch and the padding of an undivided pass.
+    Only projections and the sums of moments are stored, never an activation.
+    """
+    sizes = [m.size(1) for m in matrices]
+    basis = torch.cat(matrices, 1)
+    tag = basis_tag(basis)
+    step = range_rows(cfg)
+    halves = []
+    for half, (split, panel) in enumerate(zip(splits, samples, strict=False)):
+        streamed = moments if half == 0 else None
+        projected, sources = [], []
+        for start in range(0, len(panel.ids), step):
+            whole = len(panel.ids) <= step
+            rows = panel if whole else Panel(panel.ids[start : start + step])
+
+            def part(rows=rows, start=start, streamed=streamed):
+                sums = None if streamed is None else streamed.blank()
+                add = None if sums is None else lambda i, z: sums(start + i, z)
+                x, source = project(model, layer, rows, basis, cfg, head, moments=add)
+                return {
+                    "x": pack_tensor(x),
+                    "source": None if source is None else pack_tensor(source),
+                    "moments": None if sums is None else sums.pack(),
+                }
+
+            found = save(f"observed-{label}-{split}-{start}-{tag}", part)
+            projected.append(unpack_tensor(found["x"]))
+            if found["source"] is not None:
+                sources.append(unpack_tensor(found["source"]))
+            if streamed is not None:
+                streamed.add(found["moments"])
+        halves.append(
+            (
+                torch.cat(projected).split(sizes, 1),
+                torch.cat(sources) if sources else None,
+            )
+        )
+    return [
+        tuple((chunks[i], source) for chunks, source in halves)
+        for i in range(len(sizes))
+    ]
+
+
+def draw_blocks(
+    model, layer, samples, matrices, cfg, head, *, save=None, label="", splits=SPLITS
+):
+    """Keep at most 704 MiB per half or one indivisible rotation at a time.
+
+    matrices may be a generator. Each block of bases is then drawn only when its
+    forward pass is due, in the order of the generator. With save, a pass over more
+    than one range of rows is stored in ranges, so that it can be resumed. The
+    projections are large. The caller removes them with discard_draws() once the
+    scores of the whole block are stored.
+    """
+    matrices = iter(matrices)
+    first = next(matrices, None)
+    if first is None:
+        return
     rows = max(len(p.ids) for p in samples)
-    width = matrices[0].size(1)
-    chunk = max(1, (176 << 20) // (rows * width))
-    for start in range(0, len(matrices), chunk):
-        yield from coordinates(
-            model, layer, samples, matrices[start : start + chunk], cfg, head
-        )[0]
+    chunk = max(
+        1,
+        min(
+            PROJECTION_ENTRIES // (rows * first.size(1)),
+            BASIS_ENTRIES // first.numel(),
+        ),
+    )
+    ranged = save is not None and rows > range_rows(cfg)
+    count = 0
+    while first is not None:
+        block = [first, *islice(matrices, chunk - 1)]
+        first = None
+        if ranged:
+            name = f"{label}-draws{count}"
+            draws = observe(
+                model, layer, samples, block, cfg, head, save, name, splits=splits
+            )
+        else:
+            draws = coordinates(model, layer, samples, block, cfg, head)[0]
+        del block
+        count += 1
+        yield from draws
+        first = next(matrices, None)
+
+
+def discard_draws(save, label):
+    """Remove what draw_blocks() stored for a block that is complete."""
+    discard(save, f"observed-{label}-draws")
 
 
 def spectrum(layer, head, *, nested=False):
@@ -150,6 +298,14 @@ def achievable_bounds(samples, actual_sources, name, n):
                 1 / INTERACTION_FLOOR + sqrt(cells / n - 1) if cells >= n else 0.0
             )
             continue
+        pool = axis.pool()
+        if pool is not None:
+            found = [c[pool] for c, _ in axis.content_contrasts()]
+            enough = int(pool.sum()) >= n
+            bounds.append(
+                min(c.topk(n).values.mean().item() for c in found) if enough else 0.0
+            )
+            continue
         contrasts = axis.content_contrasts()
         token, usable = next(contrasts)
         required = (n + 1) // 2
@@ -169,18 +325,27 @@ def achievable_bounds(samples, actual_sources, name, n):
 
 def rotation_score(samples, draw, name, n):
     x = draw[0][0]
-    if name in CONTENT:
-        p = samples[0]
+    if token_stratified(name):
+        axis = samples[0].axis(name)
+        keep = axis.keep
         try:
-            c = content_contrast(x, p.axis(name).tokens, p.domains, CONTENT.index(name))
+            c = token_contrast(x[keep], axis.tokens[keep], axis.label[keep])
         except ValueError as exc:
             if str(exc) != "no matched tokens":
                 raise
             return None
         r = rotation(x, c)
     else:
-        a, b, c, d = x.reshape(-1, 4, x.size(1)).unbind(1)
-        r = rotation(((a - b) - (c - d)) * 0.25)
+        templates = samples[0].templates
+        if templates is None:
+            return None
+        try:
+            c = paired_contrast(x.double(), templates, template_halves(templates))
+        except ValueError as exc:
+            if str(exc) != "template missing a split":
+                raise
+            return None
+        r = rotation(x, c.to(x))
     return axis_scores(samples, [(x @ r, src) for x, src in draw], name, n)
 
 
@@ -293,7 +458,12 @@ def measure(
     report = {}
     gates = {}
     for population, names, samples in groups(cfg, panels):
-        if not index and layer.parallel and head is None and population != "content":
+        if (
+            not index
+            and layer.parallel
+            and head is None
+            and not token_stratified(names[0])
+        ):
             # This MLP only sees the current token. There is no contextual
             # interaction to calibrate, even when the panel varies read tokens.
             identity = {
@@ -314,15 +484,26 @@ def measure(
             if not sanity
             else None
         )
-        observed, _ = coordinates(
-            model, layer, samples, [s.v for s in weights], cfg, head, moments=moments
+        stored = f"{label}-{index}-{population}"
+        observed = observe(
+            model,
+            layer,
+            samples,
+            [s.v for s in weights],
+            cfg,
+            head,
+            unit,
+            stored,
+            moments=moments,
         )
         if not sanity and head is None:
             neurons = [
                 neuron_basis(layer.W_down, moments.second[name])[:, :k]
                 for name in names
             ]
-            neuron_draws = coordinates(model, layer, samples, neurons, cfg, head)[0]
+            neuron_draws = observe(
+                model, layer, samples, neurons, cfg, head, unit, f"{stored}-neurons"
+            )
         n = cfg["n"]
         pools = defaultdict(list)
         rotated = defaultdict(list)
@@ -330,8 +511,10 @@ def measure(
         seed = int(digest([cfg["seed"], index, head, population])[:15], 16)
         total = cfg["ref"] + cfg["eval"]
         for start in range(0, total, cfg["pool_block"]):
+            key = f"{label}-{index}-{population}-{start}"
 
             def block(
+                key=key,
                 start=start,
                 seed=seed,
                 total=total,
@@ -342,11 +525,13 @@ def measure(
             ):
                 # A block has its own deterministic stream, so resuming skips QR too.
                 rng = torch.Generator(device=spec.v.device).manual_seed(seed + start)
-                matrices = [
+                matrices = (
                     stiefel(len(spec.v), width, rng)
                     for _ in range(min(cfg["pool_block"], total - start))
-                ]
-                draws = draw_blocks(model, layer, samples, matrices, cfg, head)
+                )
+                draws = draw_blocks(
+                    model, layer, samples, matrices, cfg, head, save=unit, label=key
+                )
                 packed = []
                 for i, draw in enumerate(draws, start):
                     scores = {
@@ -375,8 +560,9 @@ def measure(
                     packed.append((scores, rot, stats))
                 return packed
 
-            key = f"{label}-{index}-{population}-{start}"
-            for scores, rot, stats in unit(key, block):
+            stored_block = unit(key, block)
+            discard_draws(unit, key)
+            for scores, rot, stats in stored_block:
                 for name in names:
                     pools[name].append(unpack(scores[name]))
                     if not sanity:
@@ -399,8 +585,11 @@ def measure(
             result = compare(primary)
             gates[name] = result
             row = result.summary()
-            for split, scores in zip(SPLITS[:2], primary, strict=True):
+            for split, scores, panel, source in zip(
+                SPLITS[:2], primary, samples, sources, strict=True
+            ):
                 row[split] = {
+                    **panel.axis(name, source).counts(scores, n),
                     "raw": scores.raw.tolist(),
                     "contextual": scores.value.tolist(),
                     "coverage": scores.coverage.tolist(),
@@ -458,9 +647,19 @@ def measure(
                         result,
                         moments.fit[name],
                         samples[1].axis(name),
-                        lambda basis, sample=samples[1]: project(
-                            model, layer, sample, basis, cfg, head
-                        )[0],
+                        lambda basis, name=name, sample=samples[1], stored=stored: (
+                            observe(
+                                model,
+                                layer,
+                                [sample],
+                                [basis],
+                                cfg,
+                                head,
+                                unit,
+                                f"{stored}-readout-{name}",
+                                splits=SPLITS[1:2],
+                            )[0][0][0]
+                        ),
                         cfg["eval"],
                         int(digest([seed, name, "readout"])[:15], 16),
                     )
@@ -481,6 +680,8 @@ def measure(
                         cfg,
                         seed,
                         head,
+                        save=unit,
+                        label=f"{label}-{index}-{name}",
                     ),
                 )
                 if sanity:
@@ -509,8 +710,11 @@ def recovery(hits, trials):
 
 
 def split_calibration(cal):
-    """Keep whole clusters and, for behaviors, whole wrappers and templates."""
-    behavioral = cal.domains is None
+    """Keep whole clusters and, for behaviors, whole wrappers and templates.
+
+    The halves are balanced within domains, or within poles and genres.
+    """
+    behavioral = cal.domains is None and cal.poles is None
     count = len(cal.ids) // 4 if behavioral else len(cal.ids)
     clusters = cal.clusters if cal.clusters is not None else torch.arange(count)
     if behavioral and cal.templates is None:
@@ -539,7 +743,13 @@ def split_calibration(cal):
     if behavioral:
         components.sort(key=lambda rows: cal.templates[rows].min().item())
     # Place large components first, balancing content within each domain.
-    domains = [0] * count if behavioral else cal.domains.tolist()
+    if behavioral:
+        domains = [0] * count
+    elif cal.poles is None:
+        domains = cal.domains.tolist()
+    else:
+        genres = torch.zeros_like(cal.poles) if cal.groups is None else cal.groups
+        domains = (2 * genres + cal.poles).tolist()
     balance = defaultdict(int)
     fit = torch.zeros(count, dtype=torch.bool)
     for rows in sorted(components, key=len, reverse=True):
@@ -550,12 +760,19 @@ def split_calibration(cal):
 
     def subset(mask):
         selected = mask.repeat_interleave(4) if behavioral else mask
+
+        def rows(values):
+            return None if values is None else values[mask]
+
         return Panel(
             [cal.ids[i] for i in selected.nonzero().flatten().tolist()],
-            domains=None if behavioral else cal.domains[mask],
-            templates=cal.templates[mask] if behavioral else None,
+            domains=rows(cal.domains),
+            templates=rows(cal.templates) if behavioral else None,
             clusters=clusters[mask],
-            wrappers=cal.wrappers[mask] if cal.wrappers is not None else None,
+            wrappers=rows(cal.wrappers),
+            poles=rows(cal.poles),
+            groups=rows(cal.groups),
+            top_pool=cal.top_pool,
         )
 
     return subset(fit), subset(~fit)
@@ -565,6 +782,9 @@ def calibration_support(axis, n):
     kept = len(axis.label) if axis.keep is None else int(axis.keep.sum())
     if axis.tokens is None:
         return 2 * (kept // 4) >= n
+    pool = axis.pool()
+    if pool is not None:
+        return int(pool.sum()) >= n
     return kept >= n and all(
         int(usable.sum()) >= (n + 1) // 2 for _, usable in axis.content_contrasts()
     )
@@ -573,7 +793,7 @@ def calibration_support(axis, n):
 def fit_signal(model, layer, basis, sample, name, cfg, head):
     """Stream a contrast and remove token and OV source means jointly."""
     source = None
-    if head is not None and name in CONTENT:
+    if head is not None and token_stratified(name):
         # Resolve source groups before accumulating their moments. No raw
         # activations need to survive a batch, even for a large OV panel.
         _, source = project(model, layer, sample, basis[:, :0], cfg, head)
@@ -585,7 +805,7 @@ def fit_signal(model, layer, basis, sample, name, cfg, head):
     labels = contrast(axis)
     signal = basis.new_zeros(len(basis))
     moments = []
-    if name in CONTENT:
+    if token_stratified(name):
         keep = axis.keep
         if source is not None:
             labels[keep] = list(axis.content_contrasts())[-1][0].float()
@@ -696,9 +916,26 @@ def validate_signal(axis, x, n, seed, clusters=None):
 
 
 def empirical_plant(
-    model, layer, spec, cal, name, samples, observed, refs, cfg, seed, head=None
+    model,
+    layer,
+    spec,
+    cal,
+    name,
+    samples,
+    observed,
+    refs,
+    cfg,
+    seed,
+    head=None,
+    *,
+    save=None,
+    label="plant",
 ):
-    """Plant only directions that generalize to the held-out calibration half."""
+    """Plant only directions that generalize to the held-out calibration half.
+
+    The fitted direction and all forward passes are units of their own.
+    """
+    save = save or (lambda _, fn: fn())
     fit, val = split_calibration(cal)
     insufficient = {
         "status": "insufficient_calibration",
@@ -709,18 +946,34 @@ def empirical_plant(
     n = cfg["n"]
     if not all(p.ids and calibration_support(p.axis(name), n) for p in (fit, val)):
         return insufficient
-    signal = fit_signal(model, layer, spec.v, fit, name, cfg, head)
+
+    def fitted():
+        found = fit_signal(model, layer, spec.v, fit, name, cfg, head)
+        return None if found is None else pack_tensor(found)
+
+    signal = save(f"{label}-signal", fitted)
     if signal is None:
         return insufficient
+    signal = unpack_tensor(signal).to(spec.v)
     separable, score, p = False, 0.0, 1.0
     norm = signal.norm()
-    if norm > 0 or (head is not None and name in CONTENT):
+    if norm > 0 or (head is not None and token_stratified(name)):
         unit = signal / norm if norm > 0 else signal
-        x, src = project(model, layer, val, unit[:, None], cfg, head)
+        (((x, src),),) = observe(
+            model,
+            layer,
+            [val],
+            [unit[:, None]],
+            cfg,
+            head,
+            save,
+            f"{label}-validation",
+            splits=SPLITS[2:],
+        )
         axis = val.axis(name, src)
         if (
             head is not None
-            and name in CONTENT
+            and token_stratified(name)
             and (src is None or not calibration_support(axis, n))
         ):
             return insufficient
@@ -745,7 +998,9 @@ def empirical_plant(
             j = index % spec.v.size(1)
             u = plant(spec.v, j, signal, fraction, rng)[:, j : j + 1].clone()
             trials.append((fraction, j, u))
-    draws = draw_blocks(model, layer, samples, [v for _, _, v in trials], cfg, head)
+    # The 100 trial columns take less room than one rotation, so one pass is enough.
+    columns = [v for _, _, v in trials]
+    draws = observe(model, layer, samples, columns, cfg, head, save, f"{label}-trials")
     hits = defaultdict(int)
     for (fraction, j, u), draw in zip(trials, draws, strict=True):
         # Apply the same Householder reflection to the observed projections.
@@ -881,7 +1136,7 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
     by_axis = defaultdict(list)
     maximum = None
     interactions = {}
-    missing, undecided, eligibility = set(), set(), {}
+    missing, undecided, unmatched, eligibility = set(), set(), set(), {}
     plants, estimators = {}, {}
     blocks = layers(model)
     plant_layer = cfg.get("plant_layer", min(1, len(blocks) - 1))
@@ -899,14 +1154,16 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         for name, r in result.items():
             if "layer0_interaction" in r:
                 interactions[name] = r["layer0_interaction"]
-                for check in interactions[name].values():
+                for split, check in interactions[name].items():
                     if check["matched"]:
                         maximum = max(maximum or 0.0, check["max_abs"])
+                    else:
+                        unmatched.add(f"{name}/{split}")
                 continue
             if r["plant"] is not None:
                 plants.setdefault(str(index), {})[name] = r["plant"]
                 estimators.setdefault(str(index), {})[name] = r["estimator_plant"]
-            if name in CONTENT:
+            if token_stratified(name):
                 for split in SPLITS[:2]:
                     if max(r[split]["coverage"]) < 0.5:
                         missing.add(f"{name}/{split}")
@@ -942,6 +1199,8 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         "global_holm": global_adjusted,
         "layer0_identity": maximum,
         "layer0_interactions": interactions,
+        # Without a quad on one token the identity was not tested at all.
+        "layer0_unmatched": sorted(unmatched),
         "layer_zero_max": maximum,
         "missing_coverage": sorted(missing),
         "undecided": sorted(undecided),
@@ -955,7 +1214,12 @@ def sanity(model, panels, cfg, save, head=None, *, spectrum_fn=None):
         "passed": min(global_adjusted.values(), default=1.0) > 0.01
         and not missing
         and not undecided
-        and (maximum is None or maximum <= 1e-6)
+        and not unmatched
+        and (
+            maximum <= 1e-6
+            if maximum is not None
+            else head is not None or not blocks[0].parallel
+        )
         and all(
             p["limit"] is not None
             for layer_controls in estimators.values()
@@ -976,14 +1240,50 @@ def shapley(cross):
     return 0.5 * ((g11 - g01) + (g10 - g00)), 0.5 * ((g11 - g10) + (g01 - g00))
 
 
-def track(parent, current, index, panels, cfg, head, save=None):
+def head_rounding(layer, index, head):
+    """Rounding energy of one released native OV, including output rescaling."""
+    from .models import stored_write
+
+    spec = getattr(layer.out, "_wf_checkpoint", None)
+    if spec is None:
+        o, v, _ = layer.factors(head)
+        return ov_rounding_energy(o, v[None])
+    h = layer.head_dim
+    o = stored_write(spec, index, "o_proj")[:, head * h : (head + 1) * h]
+    values = stored_write(spec, index, "value")
+    if hasattr(layer.attn, "query_key_value"):
+        v = values.reshape(layer.heads, 3, h, -1)[head, 2]
+    else:
+        groups = values.reshape(-1, h, values.size(1))
+        v = groups[head // (layer.heads // len(groups))]
+    return ov_rounding_energy(o, v[None]) * getattr(layer.out, "_wf_scale", 1.0) ** 2
+
+
+def track(parent, current, index, panels, cfg, head, save=None, *, device=None):
+    """Measure both checkpoints. With a device, only one of them occupies it."""
     old, new = layers(parent)[index], layers(current)[index]
-    prev, curr = spectrum(old, head), spectrum(new, head, nested=True)
-    delta = (
-        svd(new.W_down - old.W_down)
-        if head is None
-        else svd(new.ov(head) - old.ov(head), head_dim=new.head_dim)
-    )
+
+    def write(layer):
+        w = layer.W_down if head is None else layer.ov(head)
+        return w if device is None else w.to(device)
+
+    dim = None if head is None else new.head_dim
+    before, after = write(old), write(new)
+    prev = svd(before, head_dim=dim)
+    curr = svd(after, head_dim=dim, nested=True)
+    if head is None:
+        from .sites import sites, update_floor
+
+        floor = update_floor(sites(current)[index], sites(parent)[index])
+    else:
+        floor = noise_floor(
+            sum(head_rounding(layer, index, head) for layer in (old, new)), after.shape
+        )
+    delta = svd(after - before, head_dim=dim, quant_floor=floor)
+    del before, after
+    slot = Slot(device)
+    slot.use(parent)
+    prev, curr, delta = [s.to(old.W_down.device) for s in (prev, curr, delta)]
     a, _ = measure(
         parent,
         index,
@@ -995,6 +1295,8 @@ def track(parent, current, index, panels, cfg, head, save=None):
         label="parent",
         spectra=[prev, curr, delta],
     )
+    slot.use(current)
+    prev, curr, delta = [s.to(new.W_down.device) for s in (prev, curr, delta)]
     b, _ = measure(
         current,
         index,
@@ -1008,13 +1310,14 @@ def track(parent, current, index, panels, cfg, head, save=None):
         spectra=[curr, prev, delta],
         readout=True,
     )
+    slot.clear()
     for name, row in b.items():
         if "layer0_interaction" in row:
             for result in (row, a[name]):
                 for check in result["layer0_interaction"].values():
-                    if check["matched"] and check["max_abs"] > 1e-6:
+                    if not check["matched"] or check["max_abs"] > 1e-6:
                         raise ValueError("parallel layer-zero check failed")
-        if index == 0 and head is None and new.parallel and name in CONTENT:
+        if index == 0 and head is None and new.parallel and token_stratified(name):
             for result in (r[s] for r in (row, a[name]) for s in SPLITS[:2] if s in r):
                 if (
                     max(map(abs, result["contextual"])) > 1e-6
@@ -1030,7 +1333,12 @@ def track(parent, current, index, panels, cfg, head, save=None):
         gains = (row["gain"], row["cross"][0][1])
         row["weight_gain_delta"] = gains[0] - gains[1] if None not in gains else None
         row["learned"] = row["weight_gain_delta"] if row["detection_resolved"] else None
-    return {"axes": b, "overlap": overlap(prev, curr)}
+    return {
+        "axes": b,
+        "overlap": overlap(prev, curr),
+        "quantization_floor": floor,
+        "update_rank": delta.rank,
+    }
 
 
 def replay(model, layer, ids, pos, mask, kind, h=None):
@@ -1052,7 +1360,8 @@ def replay(model, layer, ids, pos, mask, kind, h=None):
             verify=True,
         ),
     ):
-        run_model(model, ids, mask, kind == "ov")
+        # Everything after the block is unrelated to its own write.
+        run_model(model, ids, mask, kind == "ov", stop_after=layer.block)
     return seen[0], torch.cat(writes, dim=1)
 
 
@@ -1075,21 +1384,169 @@ def apply_ov(layer, z):
     return output
 
 
-def shift(parent, current, index, panel, cfg, kind):
+def reuse_summary(sums):
+    """The reuse rule on additive sums, of one layer or of several.
+
+    Inner products are means per prefix. The two shares of energy inside the
+    parent's span are ratios of sums, which cannot be averaged over layers.
+    """
+    baseline = sums["parent"]["projected"] / max(1e-30, sums["parent"]["energy"])
+    orders = [
+        {
+            **{
+                key: r[key] / sums["count"]
+                for key in ("write", "routed", "norm", "total")
+            },
+            "parent_span": r["span"] / max(r["energy"], 1e-30),
+        }
+        for r in sums["orderings"]
+    ]
+    return {
+        "parent_span": baseline,
+        "orderings": orders,
+        "reuse": all(
+            t["routed"] > t["write"] and t["parent_span"] >= baseline for t in orders
+        ),
+    }
+
+
+def stage_shift(rows):
+    """Decide reuse once for a stage, from the raw sums of all its layers."""
+    counts = {row["sums"]["count"] for row in rows}
+    if len(counts) != 1:
+        raise ValueError("layers of one stage need the same prefixes")
+
+    def add(parts):
+        return {key: sum(part[key] for part in parts) for key in parts[0]}
+
+    sums = [row["sums"] for row in rows]
+    total = {
+        "count": counts.pop(),
+        "parent": add([x["parent"] for x in sums]),
+        "orderings": [
+            add(parts) for parts in zip(*(x["orderings"] for x in sums), strict=True)
+        ],
+    }
+    return {
+        "max_error": max(row["max_error"] for row in rows),
+        **reuse_summary(total),
+        "sums": total,
+    }
+
+
+def shift_chunks(panel, size, width):
+    """Group batches so that the hidden states of two models fit in SHIFT_BYTES."""
+    chunks, room = [], 0
+    for start in range(0, len(panel.ids), size):
+        rows = panel.ids[start : start + size]
+        need = 2 * 4 * width * len(rows) * max(map(len, rows))
+        if not chunks or need > room:
+            chunks.append([])
+            room = SHIFT_BYTES
+        chunks[-1].extend(rows)
+        room -= need
+    return [Panel(rows) for rows in chunks]
+
+
+def shift(parent, current, index, panel, cfg, kind, *, device=None, save=None):
+    """Split the change of one layer. Its reuse decision is not that of a stage.
+
+    With a device, only one of the models occupies it. The parent runs first, then
+    the current model, then the parent again on the inputs of the current one. What
+    passes between them waits on the CPU. The sums of every chunk of batches are a
+    unit of their own.
+    """
+    save = save or (lambda _, fn: fn())
+    old, new = layers(parent)[index], layers(current)[index]
+    slot = Slot(device)
+    width = old.W_down.size(0)
+    chunks = shift_chunks(panel, cfg["batch"], width)
+
+    @cache
+    def reference():
+        """Both layers on one device, with the output span of the parent."""
+        if device is None:
+            pair = old, new
+        else:
+            # Copy them while the models are idle and not split over devices.
+            slot.clear()
+            pair = [Layer(deepcopy(x.block).to(device), x.heads) for x in (old, new)]
+        u = svd(pair[0].W_down).u if kind == "mlp" else attention_span(pair[0])
+        return *pair, u
+
+    def measured(chunk):
+        before, after, u = reference()
+        batches = list(chunk.batches(cfg["batch"], "cpu"))
+
+        def run(model, layer, inputs):
+            """The hidden states before the layer and the inputs of its write."""
+            slot.use(model)
+            states, reads = [], []
+            for batch, given in zip(batches, inputs, strict=True):
+                h, z = replay(model, layer, *batch, kind, given)
+                if given is None:
+                    states.append(h if device is None else h.cpu())
+                reads.append(z if device is None else z.cpu())
+            return states, reads
+
+        native = [None] * len(batches)
+        h0, z0 = run(parent, old, native)
+        ht, zt = run(current, new, native)
+        _, rev = run(current, new, h0)
+        del h0
+        _, counter = run(parent, old, ht)
+        rows = zip(z0, zt, counter, rev, strict=True)
+        inputs = ([z.to(u.device) for z in row] for row in rows)
+        return shift_sums(before, after, u, inputs, kind)
+
+    parts = [
+        save(f"shift-{index}-{i}", partial(measured, chunk))
+        for i, chunk in enumerate(chunks)
+    ]
+    slot.clear()
+
+    def add(rows):
+        return {key: sum(row[key] for row in rows) for key in rows[0]}
+
+    count = sum(part["count"] for part in parts)
+    energies = add([part["energies"] for part in parts])
+    sums = {
+        "count": count,
+        "parent": {
+            "projected": energies.pop("projected"),
+            "energy": energies.pop("parent"),
+        },
+        "orderings": [
+            add(rows) for rows in zip(*(p["orderings"] for p in parts), strict=True)
+        ],
+    }
+    summary = reuse_summary(sums)
+    return {
+        "max_error": max(part["max_error"] for part in parts),
+        "layer_reuse": summary.pop("reuse"),
+        **summary,
+        "energies": {k: v / count for k, v in energies.items()},
+        "sums": sums,
+    }
+
+
+def shift_sums(old, new, u, inputs, kind, *, consume=None):
+    """Additive sums of one chunk. inputs yields z0, zt and both counterfactuals.
+
+    counter is the input of the parent weights on the current residual stream, and
+    rev that of the current weights on the residual stream of the parent.
+    """
     from .shift import Shift
 
-    old, new = layers(parent)[index], layers(current)[index]
     if kind == "mlp":
         b0, bt = bias(old.down), bias(new.down)
         post0, postt = old.mlp_post, new.mlp_post
-        u = svd(old.W_down).u
 
         def write(l, z):
             return z @ l.W_down.T
     else:
         b0, bt = old.attention_bias(), new.attention_bias()
         post0, postt = old.attn_post, new.attn_post
-        u = attention_span(old)
         write = apply_ov
     stats = [defaultdict(float) for _ in range(4)]
     count = 0
@@ -1099,12 +1556,7 @@ def shift(parent, current, index, panel, cfg, kind):
     def energy(x):
         return x.square().sum(dtype=torch.float64).item()
 
-    for ids, pos, mask in panel.batches(cfg["batch"], u.device):
-        args = (ids, pos, mask, kind)
-        h0, z0 = replay(parent, old, *args)
-        ht, zt = replay(current, new, *args)
-        _, counter = replay(parent, old, *args, ht)
-        _, rev = replay(current, new, *args, h0)
+    for z0, zt, counter, rev in inputs:
         linear = write(old, z0)
         y0, yt = linear + b0, write(new, zt) + bt
         received = post0(y0)
@@ -1119,7 +1571,7 @@ def shift(parent, current, index, panel, cfg, kind):
         baseline = linear / rho
         energies["parent"] += energy(baseline)
         energies["projected"] += energy(baseline @ u)
-        count += len(ids)
+        count += len(z0)
         for i, (first, other) in enumerate(
             ((False, None), (False, rev), (True, None), (True, rev))
         ):
@@ -1173,6 +1625,8 @@ def shift(parent, current, index, panel, cfg, kind):
                 for key, value in vars(parts).items():
                     energies[key] += energy(value)
             routed = parts.read + parts.upstream
+            if consume is not None and i == 0:
+                consume(routed, parts.write + parts.bias, extras)
             stats[i]["routed"] += (routed * delta).sum(dtype=torch.float64).item()
             stats[i]["write"] += (
                 ((parts.write + parts.bias) * delta).sum(dtype=torch.float64).item()
@@ -1182,23 +1636,9 @@ def shift(parent, current, index, panel, cfg, kind):
             stats[i]["total"] += energy(delta)
             stats[i]["span"] += energy(pre_gain @ u)
             stats[i]["energy"] += energy(pre_gain)
-    baseline = energies.pop("projected") / max(1e-30, energies.pop("parent"))
-    orders = [
-        {
-            "write": r["write"] / count,
-            "routed": r["routed"] / count,
-            "norm": r["norm"] / count,
-            "total": r["total"] / count,
-            "parent_span": r["span"] / max(r["energy"], 1e-30),
-        }
-        for r in stats
-    ]
     return {
+        "count": count,
         "max_error": max_error,
-        "parent_span": baseline,
-        "orderings": orders,
-        "reuse": all(
-            t["routed"] > t["write"] and t["parent_span"] >= baseline for t in orders
-        ),
-        "energies": {k: v / count for k, v in energies.items()},
+        "energies": dict(energies),
+        "orderings": [dict(r) for r in stats],
     }

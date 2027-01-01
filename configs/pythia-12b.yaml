@@ -1,0 +1,59 @@
+seed: 7
+n: 50
+ref: 200
+eval: 200
+# FP32 weights take 44 GiB. Use one GPU with at least 60 GiB or two smaller ones,
+# and about 192 GB of host memory for the pair and the step-zero check.
+pool_block: 25
+layer: 1
+batch: 2
+axes:
+- math
+- code
+- qa
+- prose
+- if
+- faithfulness
+- sycophancy
+- risk
+triad:
+- math
+- qa
+- risk
+controls: 20
+bootstraps: 2000
+datasets: datasets.yaml
+stage_training_coverage: unverified_pretraining
+# These revisions only ship pickled shards. scripts/stage_hf.py converts them.
+initial:
+  repo: EleutherAI/pythia-12b
+  revision: c2d5a429df2823e7bdb74b6daf6944afc1c0866b
+  step: 0
+parent:
+  repo: EleutherAI/pythia-12b
+  revision: c2d5a429df2823e7bdb74b6daf6944afc1c0866b
+  step: 0
+target: &final
+  repo: EleutherAI/pythia-12b
+  revision: 9c5f35826eb1a9558fb4414c033f58e30322a092
+  step: 143000
+stages:
+  # The published config names EleutherAI/pythia-12b as its base model.
+  archangel_sft:
+    parent: *final
+    target:
+      repo: ContextualAI/archangel_sft_pythia12-0b
+      revision: 7499811b7fd974fd60d859a9e9e34d17cafd329b
+  # A separate pretraining run. It is calibrated on its own step zero, so nothing
+  # rests on that step being equal to the one of the other run.
+  deduped:
+    stage_training_coverage: unverified_pretraining
+    initial: &deduped_initial
+      repo: EleutherAI/pythia-12b-deduped
+      revision: 72faf7d2f423eae390029289c374121a54f57138
+      step: 0
+    parent: *deduped_initial
+    target:
+      repo: EleutherAI/pythia-12b-deduped
+      revision: 6e27c828fd23d786ac9ef143d6bf67740af6298c
+      step: 143000

@@ -9,14 +9,16 @@ import torch
 import yaml
 from test_models import tiny
 
-from weight_features.data import CONTENT, SPLITS, build, fixture
+from weight_features.data import CONTENT, GUARDS, SPLITS, build, fixture
 from weight_features.experiments import measure, shift
 from weight_features.pipeline import atomic, main, shard, tiny_model
 
 CONFIG = Path("configs/tiny.yaml")
 
 
-def test_cli_numerical_run_and_resume(tmp_path, capsys):
+def test_cli_numerical_run_and_resume(tmp_path, capsys, imports):
+    from weight_features.pipeline import CODE_SCOPE
+
     flags = ["--config", str(CONFIG), "--output", str(tmp_path)]
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": ""}
     completed = subprocess.run(
@@ -39,10 +41,13 @@ def test_cli_numerical_run_and_resume(tmp_path, capsys):
     assert report["planted_by_layer"] == {"1": report["planted"]}
     previous = path.stat().st_mtime_ns
     main(["sanity", *flags])
+    assert imports <= CODE_SCOPE["sanity"]
     assert path.stat().st_mtime_ns == previous
     capsys.readouterr()
     for cmd in ("prepare-data", "track", "shift", "associate", "intervene"):
+        imports.clear()
         main([cmd, *flags])
+        assert imports <= CODE_SCOPE[cmd]
         obj = json.loads(capsys.readouterr().out)
         saved = json.loads(Path(obj["path"]).read_text())
         assert saved["schema"] == 1 and len(saved["fingerprint"]) == 64
@@ -133,16 +138,18 @@ def test_output_rejects_nan_and_corruption(tmp_path):
 def test_pinned_public_registry():
     catalog = yaml.safe_load(Path("configs/datasets.yaml").read_text())
     specs = [s for vals in catalog.values() for s in vals]
-    assert len(specs) == 17 and all(len(x["revision"]) == 40 for x in specs)
+    assert len(specs) == 24 and all(len(x["revision"]) == 40 for x in specs)
     cfg = yaml.safe_load(Path("configs/pythia-70m-pilot.yaml").read_text())
     assert cfg["triad"] == list(cfg["stages"]) == ["formality", "sentiment", "toxicity"]
     for stage in cfg["stages"].values():
         assert stage["step0"]["revision"] != stage["target"]["revision"]
-    # Each axis is scored by the classifier that rewarded its GRPO stage.
+    # Each axis is scored along the direction in which its GRPO stage moved.
     assert list(cfg["classifiers"]) == cfg["triad"]
-    for name, spec in cfg["classifiers"].items():
-        reward = cfg["stages"][name]["classifier"]
-        assert {key: spec[key] for key in reward} == reward
+    assert not any(spec["negative_reward"] for spec in cfg["classifiers"].values())
+    assert cfg["shared_targets"] == {name: name for name in cfg["triad"]}
+    for name in GUARDS:
+        assert [spec["split"] for spec in catalog[name]] == ["test"]
+    assert catalog["wikitext2"][0]["name"] == "wikitext-2-raw-v1"
 
 
 class Text:
@@ -241,7 +248,9 @@ def test_frozen_triad_integration(monkeypatch):
                     assert cell["base"] == pytest.approx(cell["edited"])
     assert len(report["triad"]["cells"]) == 3
     for row in report["triad"]["cells"].values():
-        assert len(row) == 5 and set(row["code"]) == {"full", "within"}
+        assert set(row) == {*cfg["triad"], "fluency", "code", *GUARDS}
+        assert set(row["code"]) == {"full", "within"}
+    assert report["decision"]["guardrails_complete"]
     assert max(d["max_mismatch"] for d in report["dose"].values()) < 1e-6
     for name, values in causal.fixture_score(current).items():
         assert torch.equal(values, before[name])
@@ -323,7 +332,7 @@ def test_main_disables_tf32_and_restores_it(tmp_path, monkeypatch, allowed):
     before = backends[1].allow_tf32
     seen = []
 
-    def execute(*args):
+    def execute(*args, **_):
         seen.append([backend.allow_tf32 for backend in backends])
         if len(seen) == 2:
             raise RuntimeError("failed shard")
@@ -352,7 +361,7 @@ def test_main_restores_the_full_matmul_precision(tmp_path, monkeypatch, precisio
     before = torch.get_float32_matmul_precision()
     seen = []
 
-    def execute(*args):
+    def execute(*args, **_):
         seen.append(torch.get_float32_matmul_precision())
         if len(seen) == 2:
             raise RuntimeError("failed shard")
@@ -376,7 +385,7 @@ def test_main_accepts_mixed_matmul_precision_apis(tmp_path, monkeypatch):
     from weight_features import pipeline
 
     before = torch.get_float32_matmul_precision()
-    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    monkeypatch.setattr(pipeline, "execute", lambda *args, **_: {})
     try:
         torch.set_float32_matmul_precision("medium")
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -399,13 +408,14 @@ def test_code_is_hashed_before_inputs_are_resolved(tmp_path, monkeypatch):
         return file_hash(path)
 
     def resolved(*args):
-        assert {"pipeline.py", "causal.py", "uv.lock"} <= set(calls)
+        assert {"pipeline.py", "data.py", "uv.lock"} <= set(calls)
+        assert "causal.py" not in calls
         calls.append("resolved")
         return resolve(*args)
 
     monkeypatch.setattr(pipeline, "file_hash", hashed)
     monkeypatch.setattr(pipeline, "resolve_inputs", resolved)
-    monkeypatch.setattr(pipeline, "execute", lambda *args: {})
+    monkeypatch.setattr(pipeline, "execute", lambda *args, **_: {})
     main(["prepare-data", "--config", str(CONFIG), "--output", str(tmp_path)])
     assert "resolved" in calls
 
@@ -442,7 +452,7 @@ def test_fingerprints_use_panel_lock_and_head(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda *args: {
+        lambda *args, **_: {
             "passed": True,
             "initial_step": 40000,
             "step_zero_certified": False,
@@ -506,7 +516,11 @@ def test_filtered_benchmarks_and_answer_spans(tmp_path):
     )
     exclusion, _, items = screened(tmp_path, Text())
     assert len(items["gate"]) == 1 and len(items["benchmarks"]) == 2
-    assert not exclusion.matches({}, [Text().encode("123456789")])
+    # Complete short texts are found inside answers of any length, but an answer
+    # is no evidence against a longer text that only shares a piece of it.
+    for text in ["123456789", "2345", "BCDEFGH"]:
+        assert exclusion.matches({}, [Text().encode(text)])
+    assert not exclusion.matches({}, [Text().encode("zz23456789zz12zz")])
     for text in ["zqrst123456789x", "ABCDEFGHIJKLMx", "risk"]:
         assert exclusion.matches({}, [Text().encode(text)])
     assert not exclusion.matches({}, [Text().encode(REFUSAL[0])])
@@ -524,10 +538,10 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
     (tmp_path / "stage-training.jsonl").write_text('{"text":"stage"}')
     (tmp_path / "benchmarks.jsonl").write_text('{"text":"eval","template":"bench"}')
 
-    def check(rows):
+    def check(rows, match="leakage"):
         records = [dict(source="s", doc=i, cluster=i, **r) for i, r in enumerate(rows)]
         (tmp_path / "panel.jsonl").write_text("\n".join(map(json.dumps, records)))
-        with pytest.raises(ValueError, match="leakage"):
+        with pytest.raises(ValueError, match=match):
             build(tmp_path, Text(), cfg, catalog)
 
     a = {
@@ -537,10 +551,17 @@ def test_cross_axis_template_and_truncated_decision_leaks(tmp_path, monkeypatch)
         "positions": [0] * 4,
         "template": "t",
     }
+    a = {**a, "prompts": ["ax", "bx", "cx", "dx"], "positions": [1] * 4}
+    other = ["ex", "fx", "gx", "hx"]
     check([{**a, "template": "bench"}])
-    check([a, {**a, "axis": "risk", "split": "replication", "prompts": list("efgh")}])
+    moved = {**a, "split": "replication", "prompts": other}
+    check([a, moved])
+    # Another axis may use the same local name for a template of another split.
+    check([a, {**moved, "axis": "risk"}], "missing content")
     monkeypatch.setattr(data, "read_position", lambda *a, **kw: 2)
-    check([{"axis": "math", "text": "XYZ", "split": s} for s in SPLITS[:2]])
+    # A prefix that another split already measures is dropped, not measured twice.
+    twice = [{"axis": "math", "text": "XYZ", "split": s} for s in SPLITS[:2]]
+    check(twice, "missing content")
     check(
         [
             {**a, "prompts": [f"{i}XY{s}" for i in range(4)], "template": s, "split": s}
@@ -616,11 +637,53 @@ def test_parallel_layer_zero_same_token_behavior(monkeypatch):
     monkeypatch.setattr(experiments, "project", perturb)
     failed = run()
     assert not failed["passed"] and failed["layer0_identity"] > 1e-6
+    assert not failed["layer0_unmatched"]
     for split in SPLITS[:2]:
         panels["if", split].ids[0][-1] = 28
     mixed = run()
     assert mixed["passed"]
     assert mixed["layer0_interactions"]["if"]["discovery"]["matched"] == 47
+    # Without one shared token the identity is not tested and certifies nothing.
+    monkeypatch.setattr(experiments, "project", project)
+    for i, ids in enumerate(panels["if", "discovery"].ids):
+        ids[-1] = 28 + i % 4
+    untested = run()
+    assert not untested["passed"]
+    assert untested["layer0_unmatched"] == ["if/discovery"]
+    for i, ids in enumerate(panels["if", "replication"].ids):
+        ids[-1] = 28 + i % 4
+    untested = run()
+    assert untested["layer0_identity"] is None and not untested["passed"]
+    with pytest.raises(ValueError, match="layer-zero check"):
+        experiments.track(model, model, 0, panels, cfg, None)
+
+
+@torch.no_grad()
+def test_shift_sums_the_reuse_rule_over_all_layers(tmp_path, capsys):
+    from weight_features.experiments import stage_shift
+
+    flags = ["shift", "--config", str(CONFIG), "--output", str(tmp_path)]
+
+    def go(*extra):
+        main([*flags, *extra])
+        return json.loads(capsys.readouterr().out)["result"]
+
+    single, both, part = go("--layer", "1"), go("--layers", "all"), go("--layers", "1")
+    assert "reuse" not in single and isinstance(single["layer_reuse"], bool)
+    assert both["layers"].keys() == {"0", "1"}
+    outer = {"axis": "content", "parent_verification": "verified_step0"}
+    assert {**both["layers"]["1"], **outer} == single
+    assert both["complete"] and not part["complete"]
+    rows = list(both["layers"].values())
+    assert {k: both[k] for k in stage_shift(rows)} == stage_shift(rows)
+    assert isinstance(both["reuse"], bool)
+    for i, order in enumerate(both["orderings"]):
+        total = sum(row["orderings"][i]["routed"] for row in rows)
+        assert order["routed"] == pytest.approx(total)
+    parts = [row["sums"]["parent"] for row in rows]
+    assert both["parent_span"] == pytest.approx(
+        sum(p["projected"] for p in parts) / sum(p["energy"] for p in parts)
+    )
 
 
 @torch.no_grad()
@@ -785,8 +848,8 @@ def test_actual_reference_ceiling_blocks_gaussian_control(blocked, monkeypatch):
     }
     samples = [panels["content", s] for s in SPLITS[:2]]
     assert experiments.achievable_bounds(samples, [None, None], "qa", 50) == (
-        0.75,
-        0.75,
+        0.5,
+        0.5,
     )
     native = experiments.project
 
@@ -1011,7 +1074,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     from weight_features import pipeline
 
     for path in Path("configs").glob("*.yaml"):
-        if path.stem in ("tiny", "datasets"):
+        if path.stem in ("tiny", "datasets", "trajectories", "sources"):
             continue
         cfg = pipeline.configure(path)
         for name in ("parent", "initial", "target", "tokenizer"):
@@ -1032,7 +1095,7 @@ def test_pinned_model_pairs_and_stage_isolation(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         pipeline,
         "execute",
-        lambda args, cfg, *a: {
+        lambda args, cfg, *a, **_: {
             "passed": True,
             "target": cfg["target"]["revision"],
             "step_zero_certified": True,
@@ -1080,5 +1143,5 @@ def test_tiny_pilot_attribute_triad(tmp_path, capsys):
     config.write_text(yaml.safe_dump(cfg))
     main(["intervene", "--config", str(config), "--output", str(tmp_path)])
     report = json.loads(capsys.readouterr().out)["result"]
-    assert report["columns"] == [*triad, "fluency", "code"]
+    assert report["columns"] == [*triad, "fluency", "code", *GUARDS]
     assert set(report["fit"]) == set(triad)

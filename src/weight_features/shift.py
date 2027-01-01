@@ -89,9 +89,11 @@ def residual_input(layer, kind, *, override=None):
     def hook(module, args, kwargs):
         seen.append(args[0] if args else kwargs["hidden_states"])
         if override is not None:
+            # The replacement may come from a model on another device.
+            h = override.to(seen[-1].device)
             if args:
-                return (override, *args[1:]), kwargs
-            return args, {**kwargs, "hidden_states": override}
+                return (h, *args[1:]), kwargs
+            return args, {**kwargs, "hidden_states": h}
 
     handle = target.register_forward_pre_hook(hook, with_kwargs=True)
     try:

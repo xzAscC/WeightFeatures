@@ -25,12 +25,33 @@ stage_training_coverage: unverified_pretraining
 initial:
   repo: allenai/OLMo-2-0425-1B
   revision: dd91cb507d2b36a0fd265d89a488be8c9b36f3a6
+  step: 0
 parent:
   repo: allenai/OLMo-2-0425-1B
   revision: dd91cb507d2b36a0fd265d89a488be8c9b36f3a6
 target:
   repo: allenai/OLMo-2-0425-1B
   revision: a1847dff35000b4271fa70afc5db10fd29fedbdf
-sft_parent:
+sft_parent: &sft_parent
   repo: allenai/OLMo-2-0425-1B
   revision: f83cd641d4f00954eb25c781e0ac360debb3239e
+# Post-training stages. The model cards state these parents, but no repository
+# publishes a step zero, so results label them documented_only.
+stages:
+  sft:
+    parent: *sft_parent
+    target: &sft
+      repo: allenai/OLMo-2-0425-1B-SFT
+      revision: 0d85a3d037876ce6ac7d4311d994400fc66ac27f
+  dpo:
+    parent: *sft
+    target: &dpo
+      repo: allenai/OLMo-2-0425-1B-DPO
+      revision: c4b0485961ab24c2433b090f3b922f0913a9290f
+  # All of RLVR, which ends in the release published as Instruct. Its card names an
+  # intermediate model (allenai/OLMo-2-0425-1B-RLVR1) that itself starts from DPO.
+  rlvr:
+    parent: *dpo
+    target:
+      repo: allenai/OLMo-2-0425-1B-Instruct
+      revision: 48d788eca847d4d7548f375ad03d3c9312f6139e

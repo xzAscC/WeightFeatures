@@ -1,0 +1,139 @@
+# Pretraining checkpoints of all six models at the same shares n / 86 of the main stage.
+# The tiers nest, so that every complete tier gives all models the same number of points:
+# A is T = 6, A and B are T = 9, and all three are T = 12. A0 is a part of A.
+denominator: 86
+tiers:
+  A0: [1, 12, 86]
+  A: [1, 4, 12, 26, 57, 86]
+  B: [2, 8, 38]
+  C: [3, 6, 17]
+models:
+  pythia-70m:
+    family: pythia
+    config: pythia-70m-pilot.yaml
+    repo: EleutherAI/pythia-70m-deduped
+    initial: {step: 0, revision: c913ae980de9355947d0bf73f9f10d580eb79301}
+    post_training:
+      stage: formality
+      same_run: true
+    checkpoints:
+    - {n: 1, step: 2000, revision: 2393bd86ad71646d9c3486d42ce500b455732101}
+    - {n: 2, step: 3000, revision: 12739b6409c77fab143337b487fadf0092981250}
+    - {n: 3, step: 5000, revision: dded41feea06c23ff3e04640e6aad2db57541e66}
+    - {n: 4, step: 7000, revision: bc4d01ade475265c5f0de3d2dcea779d7098f4a3}
+    - {n: 6, step: 10000, revision: c890c8f6d8f86c36b2af66c3012a14ef1d35d3f3}
+    - {n: 8, step: 13000, revision: 88cf57d1282ee55f3679ec6488cb20a70de51c3f}
+    - {n: 12, step: 20000, revision: 0033238d0da429c5e7682de70ec150832614269c}
+    - {n: 17, step: 28000, revision: 13235710649298967926f1fe2ab2a86efd81b39a}
+    - {n: 26, step: 43000, revision: 11563d9a08ce191fef822cb123d4452fe69213f5}
+    - {n: 38, step: 65000, revision: f570bd1397ac1bfb1ce52201311f821440f3be9e}
+    - {n: 57, step: 95000, revision: 78fa19a0ae92dbdd1022b67e08374a94c4b14555}
+    - {n: 86, step: 143000, revision: 9a7c847e93250c8f24d4b7e7134dbf369e8fc9cb}
+  olmo2-1b:
+    family: olmo
+    config: olmo2-1b.yaml
+    repo: allenai/OLMo-2-0425-1B
+    initial: {step: 0, revision: dd91cb507d2b36a0fd265d89a488be8c9b36f3a6}
+    post_training:
+      stage: sft
+      same_run: true
+    checkpoints:
+    - {n: 1, step: 20000, revision: 555c6099a0a17a20f07089377bcd45b2aa3a23a9}
+    - {n: 2, step: 40000, revision: 52af18f0ab6e4fb592ffea0268a18d349621f8bf}
+    - {n: 3, step: 70000, revision: 4e43459de15e4790daa0a3c9f22279dbccea16a2}
+    - {n: 4, step: 90000, revision: 96bb4c53714658e494c743cd0099348190f91d45}
+    - {n: 6, step: 130000, revision: b1ab458374ac7d2a0405afbe7041eb1b7c9a94f5}
+    - {n: 8, step: 180000, revision: e9c7c124fa84a1091f60429660c0e1591fdc64f3}
+    - {n: 12, step: 270000, revision: 33110e310ba8cf13c593b6feeb0aae59b52674e1}
+    - {n: 17, step: 380000, revision: 888b66d4ba1e995cd1c3194b04a89fa24cafe67c}
+    - {n: 26, step: 580000, revision: cadde0dc7444cc42d3e92f226fffdda2e101a403}
+    - {n: 38, step: 840000, revision: ce8b7a7e914d150b92678a21983189de8e5f60e8}
+    - {n: 57, step: 1260000, revision: 4f7f89ac8f5e2729d79fd437be2a2d44aeed5695}
+    - {n: 86, step: 1907359, revision: 9d3e43659f00c17e6da23cf32333afd1fc39fa1a}
+  # The run without deduplication lost several of its weight files, so the trajectory
+  # follows the deduplicated run. Post-training starts from the other run.
+  pythia-2.8b:
+    family: pythia
+    config: pythia-2.8b.yaml
+    repo: EleutherAI/pythia-2.8b-deduped
+    initial: {step: 0, revision: 9ee9951e8c2abed12d3036c2334f46574668ca41}
+    post_training:
+      stage: archangel_sft
+      same_run: false
+    checkpoints:
+    - {n: 1, step: 2000, revision: 4517d8525763bd9142688a17a16494225770fb01}
+    - {n: 2, step: 3000, revision: 3e23cc658d752c5167a92fc732544ad7de805990}
+    - {n: 3, step: 5000, revision: 4a6d0171225f06d85012ae0a146ccc39a515ce97}
+    - {n: 4, step: 7000, revision: ba57851b935995415c5ba84b23931c4450b6f322}
+    - {n: 6, step: 10000, revision: d9c46d19cb7bbbb7a94ec564944b381b8b9d53e0}
+    - {n: 8, step: 13000, revision: 45b785f2fa499c0450b16f5eb3d4c5db0bc32fb7}
+    - {n: 12, step: 20000, revision: df91d9c05ffd03251f9c93207ac0b23acf13807c}
+    - {n: 17, step: 28000, revision: 879a12217db5c785bb77152e26013db08d1267d5}
+    - {n: 26, step: 43000, revision: e68102b8b3dfe985cd10bdf7afddc27d7633543b}
+    - {n: 38, step: 65000, revision: 50d056b2c9189186a716ef86ffa91149c3227c6a}
+    - {n: 57, step: 95000, revision: 08089fcc96da1155670bdd8f20e7b837abe3fbc0}
+    - {n: 86, step: 143000, revision: 346f515745789fe4b4acbc74b105707cc9d5a36d}
+  # No step zero is public. The first point supports only the synthetic Haar check.
+  smollm3-3b:
+    family: smollm3
+    config: smollm3-3b.yaml
+    repo: HuggingFaceTB/SmolLM3-3B-checkpoints
+    post_training:
+      stage: mid_training
+      transition_kind: first_stage
+      same_run: true
+    checkpoints:
+    - {n: 1, step: 40000, revision: 524d818535ee98e56a4f0d621c84dd5c8fb8d3d4}
+    - {n: 2, step: 80000, revision: 44e49b7581d34859f3988e252f03c0e6190fd871}
+    - {n: 3, step: 120000, revision: a413fa599817fa464a9dc279f6573eb869894e1e}
+    - {n: 4, step: 160000, revision: f3dd3eba907e8b116578fd946b28340ffa870d11}
+    - {n: 6, step: 240000, revision: e5543d4767887f90d74ffd3f73a989db661c131c}
+    - {n: 8, step: 320000, revision: dc2de214427512c4bbc6b9414acd50e2cee6d7fc}
+    - {n: 12, step: 480000, revision: 2f875c9eed7ecbb9168027dbc279dfd3eb98e43c}
+    - {n: 17, step: 680000, revision: 86d207f5761cd512454833557fa865267427029c}
+    - {n: 26, step: 1040000, revision: 0604b3825acc67426778b6c784c47503272bfa6c}
+    - {n: 38, step: 1520000, revision: 7ba0fd5ff1d66b47b129c542635921ba58ff39c5}
+    - {n: 57, step: 2280000, revision: 90753a311f36542249718bb70d62719f099c8d77}
+    - {n: 86, step: 3440000, revision: d07a5a83dd011f3f084e9d2f1b47f51e524ca8d4}
+  olmo3-7b:
+    family: olmo
+    config: olmo3-7b.yaml
+    repo: allenai/Olmo-3-1025-7B
+    initial: {step: 0, revision: f129a5d178fd784d802a521d6f388c6df6988fd6}
+    post_training:
+      stage: think_sft
+      same_run: true
+    checkpoints:
+    - {n: 1, step: 16000, revision: d7378a882d22ba37337566e1d1574e2c30bb5b01}
+    - {n: 2, step: 33000, revision: b94396a0acc3be3528de80fc79d313ffd1faa283}
+    - {n: 3, step: 49000, revision: 749ed884a1914eb2780521f3069f0ff041616879}
+    - {n: 4, step: 66000, revision: 050c1c43e3411b44cd26a6a10ff148bbe5f09d16}
+    - {n: 6, step: 99000, revision: e043b579d8164f7b2fed714ca40b034908896d66}
+    - {n: 8, step: 132000, revision: f8601a7170c05ba701054e0901f29c36c2ca43e8}
+    - {n: 12, step: 197000, revision: 6ccd4696f55c19e2994790189e75f42803b82407}
+    - {n: 17, step: 279000, revision: c147014d56bbf6302b1f24a1a3590354218fcbe2}
+    - {n: 26, step: 427000, revision: 6f122ec83c461c14c8ad652bea77dcbbf965b204}
+    - {n: 38, step: 625000, revision: 04fe0e0d133bfc4861e45ec560925a3100120d91}
+    - {n: 57, step: 937000, revision: 28c5eff78f83ab8abc988d80c837f144f76af67f}
+    - {n: 86, step: 1413814, revision: 373bad25002f1624757a73235c5ca844c6375c25}
+  pythia-12b:
+    family: pythia
+    config: pythia-12b.yaml
+    repo: EleutherAI/pythia-12b
+    initial: {step: 0, revision: c2d5a429df2823e7bdb74b6daf6944afc1c0866b}
+    post_training:
+      stage: archangel_sft
+      same_run: true
+    checkpoints:
+    - {n: 1, step: 2000, revision: 672d0932eb95dc7e4abb1d45cfa094c45a88084b}
+    - {n: 2, step: 3000, revision: 0e3378ad6109be89f947fbc9517fe34c4faa9dd5}
+    - {n: 3, step: 5000, revision: 79a1cfc1fe58538075d3ad93669e69a1de5e8fa5}
+    - {n: 4, step: 7000, revision: dd5c4a2d0dba0f5ab2a46d1a4392a8baaa8bc364}
+    - {n: 6, step: 10000, revision: 870ea7e9f703eaeed34e6b4e354ce36b118b9a37}
+    - {n: 8, step: 13000, revision: a9ebda919e1f16760ba22030ac5a5a4dd0d18055}
+    - {n: 12, step: 20000, revision: ce271c9ddce06a80342c5bcb9eb0597cf704891d}
+    - {n: 17, step: 28000, revision: ab06d804d33ae36896fbc0b1d79e535e470dedd1}
+    - {n: 26, step: 43000, revision: f7c194f1d97ae5b68e48d8a75fda3ecb40d9870b}
+    - {n: 38, step: 65000, revision: cfa82aa8832a4ae5542241066fb3e88c5d4ac515}
+    - {n: 57, step: 95000, revision: 322bf0fa08ffdfa498576d72a7038b0f32fce56d}
+    - {n: 86, step: 143000, revision: 9c5f35826eb1a9558fb4414c033f58e30322a092}

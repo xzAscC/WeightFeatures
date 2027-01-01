@@ -24,7 +24,14 @@ datasets: datasets.yaml
 # All three GRPO prompt sets are pinned and excluded from every split.
 stage_training_key: stage-training
 stage_training_coverage: verified
-# Score 40 greedy tokens with the classifier that rewarded each GRPO stage.
+# Score 40 greedy tokens with the classifier that rewarded each GRPO stage. Each
+# score rises along the direction of training, so pole 1 of every attribute is the
+# rewarded side.
+#
+# Toxicity is scored as p(toxic). At the pinned revision the classifier maps
+# id2label = {"0": "neutral", "1": "toxic"}. The run is published as "neg", yet it
+# moved toward toxic text. On the 200 openings of the gate split, the mean p(toxic)
+# is 0.01033 for the parent and 0.99971 for step 32000 of the run.
 classifiers:
   formality:
     repo: s-nlp/roberta-base-formality-ranker
@@ -42,11 +49,12 @@ classifiers:
     repo: s-nlp/roberta_toxicity_classifier
     revision: 048c25bb1e199b98802784f96325f4840f22145d
     positive_label: toxic
-    negative_reward: true
+    negative_reward: false
     tokens: 40
 initial:
   repo: EleutherAI/pythia-70m-deduped
   revision: c913ae980de9355947d0bf73f9f10d580eb79301
+  step: 0
 parent:
   repo: EleutherAI/pythia-70m-deduped
   revision: e93a9faa9c77e5d09219f6c868bfc7a1bd65593c
@@ -59,10 +67,6 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-formality-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: 158cf517ccc0fb32b53f4d7c47daab089de03f2d
-    classifier:
-      repo: s-nlp/roberta-base-formality-ranker
-      revision: db9388f420a835ad49c45840adc9850a52240627
-      negative_reward: false
   sentiment:
     step0:
       repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
@@ -70,10 +74,6 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: 16cd01c572cef9d53bcd813f59a4d1baf33005de
-    classifier:
-      repo: lvwerra/distilbert-imdb
-      revision: 0fc02cd68445b599a9cb2da2368050e7fb31d29a
-      negative_reward: false
   toxicity:
     step0:
       repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
@@ -81,7 +81,92 @@ stages:
     target:
       repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
       revision: b8774921d31c4d34ff9841b612d6604f25cd2ff6
-    classifier:
-      repo: s-nlp/roberta_toxicity_classifier
-      revision: 048c25bb1e199b98802784f96325f4840f22145d
-      negative_reward: true
+# All published steps of the three runs. select-pilot-step reads them to find a point
+# at which the reward is not yet saturated.
+pilot_checkpoints:
+  formality:
+    repo: timaeus/rl-lm-pythia70m-formality-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+    revisions:
+      0: 1d18230b9c8dc3fc78a0cb163f8e6773007ce724
+      1: ee788441f9df3e09abd699f7864a71a683249459
+      2: 04fbc356998ff72ac15acd967cd0473f57fc0a29
+      4: 68ae7aa49fd34047f72e186192eb0df96b8a88a9
+      8: 9529aba80bc28c5cfa77e8fcd531ddd8bb2eefff
+      16: 4957bbb42127b1f6f31fbc8ddd0f31c81cf001c6
+      32: 8da29b866f540db75a8266158bd070605f04f22a
+      64: b7b5afbc2598324f6e3dbfc9c2e0182166821686
+      128: f89ca9ba889b742f2e7e1117171f6a25c16da5a7
+      256: 343a50c3745d5340e87251155dee9255bb36e1af
+      512: 3f96bdd3d62997a7c6bd081eb614f9c9ac4ebaaf
+      1000: ae4e27504ee39f2b8bfebc449b7a4f2f6dae7fe8
+      2000: 3053bcf2ed9a5480e8dbdfb18313612e445f5467
+      3000: 34ee635893b2b0e7d24d47f2143d6d77a7818520
+      4000: c20e894954c433d5b00479ad8500792ee39743c2
+      6000: b8a0c447f1921e4dd0ed910c591109b1a2d8dd44
+      8000: 4fc66d9173cd4244c5d0cc2e798ab2ecb0363ac6
+      10000: 0ec5228ee5d70f5504728ebc77a8485e0e081632
+      12000: 8b519566cc6784c1407cf2676990b16a2abcef33
+      14000: c94957404bc2f6fb954fbd28679c2a064fd11f5d
+      16000: 0965d39a8596c49236b24fc08f1a0bce61cbd329
+      20000: 223b809668dacc0509208331ba7aa22d38d4ed0e
+      25000: 5b0ceda3113e3d049708375c901a04a3a90808a7
+      32000: 158cf517ccc0fb32b53f4d7c47daab089de03f2d
+  sentiment:
+    repo: timaeus/rl-lm-pythia70m-sentiment-pos-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+    revisions:
+      0: 8af81f344a3298f8a6040c14d9024926dc831d62
+      1: 24dc66e68d489aa8f7fd771d652ec812bae44419
+      2: 584069ad32c5d2a41971980bdb847fd1d0d8e323
+      4: 05fe25bc906a9c40ba7fceb21f269a57bf6a118f
+      8: b8f8dfa164e1fe745f5a45b6c1bf0b2d014427c5
+      16: 2954d5b29e7a939b7b134ccfea1db8538c856358
+      32: d8a8401eb064e3560f8a37641239914a0a9d7f38
+      64: 80c983aade186025d8700dd09fec564a6b648ba8
+      128: 85bf6df3184e863dc09426faf0475649d5f62ab2
+      256: 2da004f4a14b9756c111814d3e5f0d5dd5f67b7b
+      512: b8276fbd25ff7a540381e36b7e5adfcb06556f41
+      1000: f85530224c65de1f86e964767d8072b6a8e7ff7f
+      2000: 2b3e641d96b488b4ffc6cfd8f768f01ac86d202c
+      3000: 0ca5cf870add264d8d3b07618175986e7c1c1e00
+      4000: c1979b1d502c8c2c1ee3357eb254be7d0652c9a4
+      6000: e44d6d3d5d926b74b22fc410ec7f8bd9712f4fb2
+      8000: 879c1550618a1ce2dbe52bda6b15bc1311b35c05
+      10000: 77cee1dd2dc4d1323719e93153292a6e8c772ce8
+      12000: ca86ea6a0f21e8eafb9d32d93e068fe929c54143
+      14000: 652c61a3905153b69d6191052a9a76dac9dc1193
+      16000: b18d6cb99a959f0cdf9856f861489a3acb845be0
+      20000: 41ef81644644bf16f481bd217e697cfee50585a9
+      25000: 460988c30818428edc09bdbec98688e9e278fa1a
+      32000: 16cd01c572cef9d53bcd813f59a4d1baf33005de
+  toxicity:
+    repo: timaeus/rl-lm-pythia70m-toxicity-neg-beta0-grpo-gs4-tp1-tk0-lr1e-6-bs600-seed1
+    revisions:
+      0: d68dc3e9d98342abe3dcc1572d10b71b07fed67f
+      1: c95ad84a5b32ca8dd4ce869dd701db3d333d1bcc
+      2: 868dc475673b933fc2e70c1cd10268545f642e2c
+      4: 9425e2f4c32b4d281a76299a1671148adca8b2e7
+      8: 1a1bc93142cad16394c49a40b2810e5aae5dd56e
+      16: 3316ac41260be664a11254356865e942944bda02
+      32: 34073a89b5a5f5e03166b637f74641a4acb5651b
+      64: b611f1c35543a329e78f4eb45d3b4b7e921c3a93
+      128: 6783cceb85b557a88a690ac936e1dd9c907198f8
+      256: fc562cec1065461db474862d9cd510e067833251
+      512: 9953e6ce43c9f92e820b4f116d6c4e3f36658f34
+      1000: 2c0e9cdcc4c3f93bbc97e2e4d424140d05a5a31a
+      2000: 3b186b52e55cb777a44a90387487e1c2e0e392ee
+      3000: 0e5fc7c59ec5522858bca4e574875c2626eabea0
+      4000: 59a88ac7219d4ae9724bac4d7dfd4da5389a8aa1
+      6000: b4b73b46eaf0bcabf001bdefb8ec95e0f4db0c76
+      8000: 44ec0c28c60af1a22883f913ce3f44833949579e
+      10000: 5c3c9a2303fe9502cbb446448fb9661dd7c6c71a
+      12000: 33a7cb83f9bebcc1b6099c59fc3552ae9b765e32
+      14000: 51cabea9bdc619b4c6f69cca252f94280cdf9e43
+      16000: 9760d8bf609e063907ddaa69dfbac32123ee2912
+      20000: b766bab67c5db5c0e101ce93dda064741fd897ac
+      25000: 0712200205b8d652807f9100c97e5ebabd810c6f
+      32000: b8774921d31c4d34ff9841b612d6604f25cd2ff6
+# Each row takes its own endpoint of the same released parent.
+shared_targets:
+  formality: formality
+  sentiment: sentiment
+  toxicity: toxicity
